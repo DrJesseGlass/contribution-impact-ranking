@@ -25,9 +25,9 @@ Everything is built in Rust.
 ## Status
 
 Milestone 1 in progress. The development path (milestones, M1 steps, and the
-plan for other Hugging Face repositories) is in
+plans for other Hugging Face repositories and the Linux kernel) is in
 [docs/design.md](docs/design.md#milestones). Implemented so far: `check-config`
-(M1 step 1).
+(M1 step 1) and `record-fixtures` (step 2a).
 
 ## Documents
 

@@ -9,8 +9,11 @@ description = "Ranks a GitHub repository's open pull requests and issues by impa
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 globset = "0.4.22"
+jiff = { version = "1.0.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 toml = "1.2.3"
+ureq = { version = "3.5.2", features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

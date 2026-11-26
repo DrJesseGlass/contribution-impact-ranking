@@ -206,3 +206,30 @@ hand-labeled set for checking the type classifier and the cluster detection.
 | #3458 | Qwen3-Embedding | +818/-63 | 9 | 2026-04-09 | model-add (+ stray gemma4 edits) |
 | #3450 | Granite Docling + Granite Vision 4 | +3304/-15 | 15 | 2026-04-07 | model-add |
 | #3325 | TranslateGemma + Gemma module reorg | +1100/-3 | 8 | 2026-01-23 | model-add + refactor |
+
+## Recorded fixture (2026-11-26)
+
+Every item named above is frozen in
+[`tests/fixtures/huggingface-candle.json`](../../tests/fixtures/huggingface-candle.json),
+and `tests/candle_fixture.rs` checks the facts in this document against it.
+To re-record the same items:
+
+```sh
+cargo run -- record-fixtures --target targets/huggingface-candle.toml \
+    --out tests/fixtures/huggingface-candle.json
+```
+
+Recording all 47 items cost 17 GraphQL points of the hourly 5,000. All of
+the numbers above matched. Recording also turned up three things that
+manual searching missed:
+
+- **`ops.rs` is edited by 12 of the recorded PRs, not 6.** Besides the
+  fused-backward cluster, the backend PRs (#3379 wgpu, #3424 and #3801 ROCm,
+  #3974 SYCL, #4110 Vulkan) and #3216 (pinned memory) edit it too. Clustering
+  by file would merge new backends into the fused-backward cluster, so step 5
+  has to compare hunks or functions.
+- **#4079 and #4082 both close #4064.** A shared closing reference is direct
+  evidence of a duplicate, cheaper than comparing text.
+- **GitHub lists at most 250 commits per PR.** #4110 has 287. The fixture
+  keeps the true count (`commit_count`), and the local clone (step 4)
+  provides the full list.
