@@ -39,6 +39,8 @@ paths = [
 #   match = "all"    every changed file matches `paths` or `allow_edits`
 #   files = "new"    the files matching `paths` are added by the PR
 #   files = "existing"  the files matching `paths` already exist
+#   allow_edits      files that may also change, with any status; this wins
+#                    over `paths`, so model-add may edit models/mod.rs
 #
 # Two types from the design are not path rules and are decided in code:
 # `cpu-perf` (op-kernel plus a perf claim) and `backend` (a new *_backend

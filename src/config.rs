@@ -4,7 +4,8 @@
 //! Patterns are globs relative to the repository root, matched against both
 //! files and directories. `*` stays inside one path component; `**` crosses
 //! components. Every pattern must match something at the checked revision,
-//! so the config can't silently go stale as the target's code moves.
+//! and every exclude must remove something its `paths` reach, so the config
+//! can't silently go stale as the target's code moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -55,6 +56,8 @@ pub struct TypeRule {
     #[serde(default)]
     pub files: FileStatus,
     /// With `match = "all"`: paths a PR may also change, with any status.
+    /// Takes precedence over `paths`, so a file matching both is not held to
+    /// `files`.
     #[serde(default)]
     pub allow_edits: Vec<String>,
 }
@@ -112,18 +115,42 @@ impl Config {
         let mut problems = Vec::new();
         let mut endpoints = Endpoints::new();
 
+        let all: Vec<&str> = tree.entries().collect();
+        let anywhere = Some(all.as_slice());
+
         if self.endpoints.is_empty() {
             problems.push(problem("endpoints", "no end point kinds are defined"));
         }
         for (kind, rule) in &self.endpoints {
             let at = format!("endpoints.{kind}");
-            let include = compile_all(&at, "paths", &rule.paths, tree, &mut problems);
-            let exclude = compile_all(&at, "exclude", &rule.exclude, tree, &mut problems);
+            let include = compile_all(&at, "paths", &rule.paths, anywhere, NOTHING, &mut problems);
+            // An exclude is stale unless it removes something `paths` reaches:
+            // a match, or a directory containing one. When `paths` matched
+            // nothing, that is already reported, so skip the check.
+            let included: Vec<&str> = all
+                .iter()
+                .copied()
+                .filter(|entry| any_match(&include, entry))
+                .collect();
+            let reach: Vec<&str> = included
+                .iter()
+                .flat_map(|&entry| ancestors(entry).chain([entry]))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let exclude = compile_all(
+                &at,
+                "exclude",
+                &rule.exclude,
+                (!reach.is_empty()).then_some(reach.as_slice()),
+                "excludes nothing that `paths` matches",
+                &mut problems,
+            );
             if rule.paths.is_empty() {
                 problems.push(problem(format!("{at}.paths"), "is empty"));
             }
-            let found = resolve(tree, &include, &exclude);
-            if found.is_empty() && !include.is_empty() {
+            let found = resolve(&all, &include, &exclude);
+            if found.is_empty() && !included.is_empty() {
                 problems.push(problem(at, "every match is excluded"));
             }
             endpoints.insert(kind.clone(), found);
@@ -131,8 +158,9 @@ impl Config {
 
         for (name, rule) in &self.types {
             let at = format!("types.{name}");
-            compile_all(&at, "paths", &rule.paths, tree, &mut problems);
-            compile_all(&at, "allow_edits", &rule.allow_edits, tree, &mut problems);
+            compile_all(&at, "paths", &rule.paths, anywhere, NOTHING, &mut problems);
+            let allow = &rule.allow_edits;
+            compile_all(&at, "allow_edits", allow, anywhere, NOTHING, &mut problems);
             if rule.paths.is_empty() {
                 problems.push(problem(format!("{at}.paths"), "is empty"));
             }
@@ -152,6 +180,8 @@ impl Config {
     }
 }
 
+const NOTHING: &str = "matches nothing";
+
 fn problem(location: impl Into<String>, message: impl Into<String>) -> Problem {
     Problem {
         location: location.into(),
@@ -159,13 +189,15 @@ fn problem(location: impl Into<String>, message: impl Into<String>) -> Problem {
     }
 }
 
-/// Compiles each pattern and checks that it matches something in `tree`.
+/// Compiles each pattern, reporting malformed ones. With `candidates`, also
+/// reports each pattern that matches none of them, saying `unmatched`.
 /// Returns the patterns that compiled, whether or not they matched.
 fn compile_all(
     at: &str,
     key: &str,
     patterns: &[String],
-    tree: &Tree,
+    candidates: Option<&[&str]>,
+    unmatched: &str,
     problems: &mut Vec<Problem>,
 ) -> Vec<GlobMatcher> {
     let mut matchers = Vec::new();
@@ -173,8 +205,10 @@ fn compile_all(
         let location = format!("{at}.{key}[{i}]");
         match compile(pattern) {
             Ok(matcher) => {
-                if !tree.entries().any(|entry| matcher.is_match(entry)) {
-                    problems.push(problem(location, format!("`{pattern}` matches nothing")));
+                if let Some(candidates) = candidates
+                    && !candidates.iter().any(|entry| matcher.is_match(entry))
+                {
+                    problems.push(problem(location, format!("`{pattern}` {unmatched}")));
                 }
                 matchers.push(matcher);
             }
@@ -204,19 +238,28 @@ fn compile(pattern: &str) -> Result<GlobMatcher, String> {
         .map_err(|err| format!("is not a valid glob: {}", err.kind()))
 }
 
-/// The entries matched by `include` and not by `exclude`, keeping only the
-/// outermost: an entry inside an already matched directory is skipped.
-fn resolve(tree: &Tree, include: &[GlobMatcher], exclude: &[GlobMatcher]) -> Vec<String> {
+/// The entries matched by `include`, keeping only the outermost: anything
+/// inside a kept directory belongs to it. Excluding a directory excludes
+/// everything inside it.
+fn resolve(entries: &[&str], include: &[GlobMatcher], exclude: &[GlobMatcher]) -> Vec<String> {
     let mut kept = BTreeSet::new();
-    // Sorted order visits every directory before its contents.
-    for entry in tree.entries() {
-        let matched =
-            include.iter().any(|g| g.is_match(entry)) && !exclude.iter().any(|g| g.is_match(entry));
-        if matched && !ancestors(entry).any(|dir| kept.contains(dir)) {
+    let mut excluded = BTreeSet::new();
+    // `entries` is sorted, so every directory comes before its contents.
+    for &entry in entries {
+        if ancestors(entry).any(|dir| kept.contains(dir) || excluded.contains(dir)) {
+            continue;
+        }
+        if any_match(exclude, entry) {
+            excluded.insert(entry);
+        } else if any_match(include, entry) {
             kept.insert(entry);
         }
     }
     kept.into_iter().map(String::from).collect()
+}
+
+fn any_match(globs: &[GlobMatcher], path: &str) -> bool {
+    globs.iter().any(|glob| glob.is_match(path))
 }
 
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
@@ -401,5 +444,58 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.to_string().contains("missing field `match`"), "{err}");
+    }
+
+    #[test]
+    fn excluding_a_directory_excludes_its_contents() {
+        let endpoints = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/**\"]
+            exclude = [\"models/whisper\", \"models/mod.rs\"]"
+        ))
+        .unwrap();
+        assert_eq!(endpoints["models"], ["models/llama.rs"]);
+    }
+
+    #[test]
+    fn excluding_an_ancestor_of_a_match_is_not_stale() {
+        let endpoints = check(&format!(
+            "{HEADER}
+            [endpoints.modules]
+            paths = [\"**/mod.rs\"]
+            exclude = [\"models\"]"
+        ))
+        .unwrap();
+        assert_eq!(endpoints["modules"], ["core/src/cpu_backend/mod.rs"]);
+    }
+
+    #[test]
+    fn exclude_must_remove_something_paths_matches() {
+        // `core/src/backprop.rs` exists, but `models/*` never reaches it.
+        let problems = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/*\"]
+            exclude = [\"core/src/backprop.rs\"]"
+        ))
+        .unwrap_err();
+        assert_eq!(locations(&problems), ["endpoints.models.exclude[0]"]);
+        assert_eq!(
+            problems[0].message,
+            "`core/src/backprop.rs` excludes nothing that `paths` matches"
+        );
+    }
+
+    #[test]
+    fn unmatched_paths_are_reported_once() {
+        let problems = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"model/*\"]
+            exclude = [\"models/mod.rs\"]"
+        ))
+        .unwrap_err();
+        assert_eq!(locations(&problems), ["endpoints.models.paths[0]"]);
     }
 }

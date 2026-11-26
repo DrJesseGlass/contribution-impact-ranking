@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
 
@@ -58,19 +58,24 @@ impl Tree {
 
 /// Resolves `rev` (a branch, tag or commit) to a full commit id.
 pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String> {
+    // Rejected here so git never reads `rev` as an option.
+    if rev.starts_with('-') {
+        bail!("revision `{rev}` starts with `-`");
+    }
+    let out = run(repo, &["rev-parse", "--git-dir"])?;
+    if !out.status.success() {
+        bail!(
+            "{} is not a git repository{}",
+            repo.display(),
+            detail(&out.stderr)
+        );
+    }
     let spec = format!("{rev}^{{commit}}");
-    let out = git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &spec,
-        ],
-    )
-    .with_context(|| format!("`{rev}` is not a commit in {}", repo.display()))?;
-    let commit = String::from_utf8(out).context("git rev-parse printed non-UTF-8")?;
+    let out = run(repo, &["rev-parse", "--verify", "--quiet", &spec])?;
+    if !out.status.success() {
+        bail!("`{rev}` is not a commit in {}", repo.display());
+    }
+    let commit = String::from_utf8(out.stdout).context("git rev-parse printed non-UTF-8")?;
     Ok(commit.trim().to_string())
 }
 
@@ -91,26 +96,36 @@ pub fn tree_at(repo: &Path, commit: &str) -> Result<Tree> {
     Ok(Tree::from_files(files))
 }
 
+/// Runs git and returns its stdout, failing if git exits non-zero.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = run(repo, args)?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed in {}{}",
+            args.join(" "),
+            repo.display(),
+            detail(&output.stderr)
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Runs git, failing only if it can't be started.
+fn run(repo: &Path, args: &[&str]) -> Result<Output> {
+    Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(args)
         .output()
-        .context("failed to run git; is it installed and on PATH?")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = match stderr.trim() {
-            "" => String::new(),
-            text => format!(": {text}"),
-        };
-        bail!(
-            "git {} failed in {}{detail}",
-            args.join(" "),
-            repo.display()
-        );
+        .context("failed to run git; is it installed and on PATH?")
+}
+
+/// git's stderr as a `: ...` suffix for an error message, or nothing.
+fn detail(stderr: &[u8]) -> String {
+    match String::from_utf8_lossy(stderr).trim() {
+        "" => String::new(),
+        text => format!(": {text}"),
     }
-    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -172,5 +187,20 @@ mod tests {
         git_isolated(dir.path(), &["init", "-q"]);
         let err = resolve_commit(dir.path(), "no-such-branch").unwrap_err();
         assert!(err.to_string().contains("`no-such-branch` is not a commit"));
+    }
+
+    #[test]
+    fn missing_repository_is_not_reported_as_a_missing_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = resolve_commit(&dir.path().join("absent"), "HEAD").unwrap_err();
+        assert!(err.to_string().contains("is not a git repository"), "{err}");
+    }
+
+    #[test]
+    fn revision_starting_with_a_dash_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        git_isolated(dir.path(), &["init", "-q"]);
+        let err = resolve_commit(dir.path(), "--all").unwrap_err();
+        assert!(err.to_string().contains("starts with `-`"), "{err}");
     }
 }
