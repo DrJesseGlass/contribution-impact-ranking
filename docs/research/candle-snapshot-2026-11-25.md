@@ -123,6 +123,11 @@ grep -rlE 'rms_norm|RmsNorm' $M | sed -E "s#$M/([^/.]+).*#\1#" | sort -u | wc -l
 under-counts models that reach an op indirectly, e.g. through a shared wrapper
 module. The symbol-level graph (see [design](../design.md)) replaces it.
 
+The 128 entries come from a local feature branch's working tree. Upstream
+`main` (e91e4659) has 125 entries. Excluding `mod.rs` and `with_tracing.rs`,
+which aren't models, leaves 123 model end points, which is what
+`check-config` reports.
+
 **Contrast:** #3666 (fused RoPE, one file, `quantized_qwen3.rs`) reaches one
 model. #4059 edits code that 58 or more models reference.
 

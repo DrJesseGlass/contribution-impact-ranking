@@ -24,7 +24,10 @@ Everything is built in Rust.
 
 ## Status
 
-Research and design. Nothing is implemented yet.
+Milestone 1 in progress. The development path (milestones, M1 steps, and the
+plan for other Hugging Face repositories) is in
+[docs/design.md](docs/design.md#milestones). Implemented so far: `check-config`
+(M1 step 1).
 
 ## Documents
 
