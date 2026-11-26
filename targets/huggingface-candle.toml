@@ -1,0 +1,90 @@
+# Target config for huggingface/candle. Validate it with:
+#
+#   cargo run -- check-config targets/huggingface-candle.toml \
+#       --repo ../candle --rev upstream/main
+#
+# Patterns are globs relative to the repository root, matched against files
+# and directories. `*` stays inside one directory; `**` crosses directories.
+# Every pattern must match something at the checked revision.
+
+[repository]
+owner = "huggingface"
+name = "candle"
+
+# End points: the units blast radius is counted in. Each path a pattern
+# matches (a file or a directory) is one end point, and anything inside a
+# matched directory belongs to it.
+
+[endpoints.models]
+paths = ["candle-transformers/src/models/*"]
+# Registration and a shared helper, not models.
+exclude = [
+  "candle-transformers/src/models/mod.rs",
+  "candle-transformers/src/models/with_tracing.rs",
+]
+
+[endpoints.examples]
+paths = ["candle-examples/examples/*"]
+
+[endpoints.backends]
+paths = [
+  "candle-core/src/cpu_backend",
+  "candle-core/src/cuda_backend",
+  "candle-core/src/metal_backend",
+]
+
+# Types, assigned by path rules (M1 step 3). A PR can have several.
+#
+#   match = "any"    at least one changed file matches `paths`
+#   match = "all"    every changed file matches `paths` or `allow_edits`
+#   files = "new"    the files matching `paths` are added by the PR
+#   files = "existing"  the files matching `paths` already exist
+#   allow_edits      files that may also change, with any status; this wins
+#                    over `paths`, so model-add may edit models/mod.rs
+#
+# Two types from the design are not path rules and are decided in code:
+# `cpu-perf` (op-kernel plus a perf claim) and `backend` (a new *_backend
+# directory or a new kernel crate).
+
+[types.model-add]
+match = "all"
+files = "new"
+paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
+allow_edits = ["candle-transformers/src/models/mod.rs"]
+
+[types.model-change]
+match = "all"
+files = "existing"
+paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
+
+[types.op-kernel]
+match = "any"
+paths = [
+  "candle-core/src/op.rs",
+  "candle-core/src/cpu/**",
+  "candle-core/src/cpu_backend/**",
+  "candle-core/src/quantized/**",
+  "candle-kernels/**",
+  "candle-metal-kernels/**",
+  "candle-nn/src/ops.rs",
+]
+
+[types.autograd-training]
+match = "any"
+paths = [
+  "candle-core/src/backprop.rs",
+  "candle-nn/src/optim.rs",
+  "candle-nn/src/var_map.rs",
+]
+
+[types.datasets]
+match = "any"
+paths = ["candle-datasets/**"]
+
+[types.infra]
+match = "all"
+paths = [".github/**", "**/Cargo.toml"]
+
+[types.docs]
+match = "all"
+paths = ["candle-book/**", "**/*.md"]

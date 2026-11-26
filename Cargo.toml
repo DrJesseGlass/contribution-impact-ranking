@@ -6,3 +6,11 @@ license = "MIT OR Apache-2.0"
 description = "Ranks a GitHub repository's open pull requests and issues by impact: blast radius (risk), measured value, and relations to other open work."
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+globset = "0.4.22"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"

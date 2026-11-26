@@ -54,8 +54,9 @@ reachable from its changed items, reported per kind, e.g. "models 58/128,
 backends 2/6, examples 41/120". In labels, use buckets as nixpkgs does
 (`reach-models: 51-100`).
 
-Other languages later: SCIP indexers exist for several languages, and
-tree-sitter can stand in for `syn` at L2.
+Other languages (M4): SCIP indexers exist for several languages, and
+tree-sitter can stand in for `syn` at L2. Python comes first, because most of
+the Hugging Face backlog is Python.
 
 ### 2. Work graph
 
@@ -74,7 +75,7 @@ Clusters are connected components over `overlaps` and `duplicates`.
 
 ## Scores
 
-Each score is shown with its parts. Weights are config values, and milestone 5
+Each score is shown with its parts. Weights are config values, and M6
 calibrates them against measured regression history.
 
 **Effective size.** Lines changed, weighted by kind: core source 1.0, tests
@@ -130,7 +131,8 @@ measured.
 
 Assigned by path rules. A PR can have several types; the LLM only breaks ties
 the rules leave open, and only above a confidence threshold, as VS Code's
-classifier does.
+classifier does. `cpu-perf` and `backend` are not pure path rules (one needs a
+perf claim, the other a new directory), so they are decided in code.
 
 | Type | Rule (sketch) |
 |---|---|
@@ -235,7 +237,8 @@ settle.
 | `order` | Lanes and review order |
 | `report` | Static HTML, CSV/JSON; Projects v2 sync |
 
-CLI subcommands: `snapshot`, `analyze`, `report`, `sync-project`.
+CLI subcommands: `check-config`, `snapshot`, `analyze`, `report`,
+`sync-project`.
 
 Candidate dependencies (not yet evaluated):
 
@@ -252,55 +255,110 @@ Candidate dependencies (not yet evaluated):
 | HTML report | `askama` or `maud` |
 | Stage 2 server | `axum` |
 
-## Target config (sketch)
+## Target config
 
 Configs for repositories we don't maintain live in this repo under
 `targets/<owner>-<name>.toml`. A maintainer who adopts the tool can move theirs
 into their own repo.
 
+The Candle config is
+[`targets/huggingface-candle.toml`](../targets/huggingface-candle.toml), and
+its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
+`paths` and `exclude`, and `[types.<name>]` with `match`, `files`, `paths` and
+`allow_edits`. `check-config` validates it against a revision of a local clone:
+
+```sh
+cargo run -- check-config targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main
+```
+
+Sections still to come, added by the step that first reads them:
+
 ```toml
-[repository]
-owner = "huggingface"
-name = "candle"
-
-[endpoints]
-models   = ["candle-transformers/src/models/*"]
-examples = ["candle-examples/examples/*"]
-backends = [
-  "candle-core/src/cpu_backend",
-  "candle-core/src/cuda_backend",
-  "candle-core/src/metal_backend",
-]
-
-[size_weights]
+[size_weights]   # M1 step 6
 source    = 1.0
 tests     = 0.25
 examples  = 0.5
 generated = 0.0
 
-[types.model-add]
-new_files_only = true
-paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
-allow_edits = ["candle-transformers/src/models/mod.rs"]
-
-[types.autograd-training]
-paths = ["candle-core/src/backprop.rs", "candle-nn/src/optim.rs", "candle-nn/src/var_map.rs"]
-
-[machines]
+[machines]       # M5
 "MacBook Air M1 8GB" = "cpu-aarch64-neon"
 ```
 
 ## Milestones
 
+Order: get Candle right, give it an interface people use, then widen to the
+rest of Hugging Face. Everything after M4 applies to every configured target.
+
 | # | Milestone | Done when |
 |---|---|---|
 | M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
-| M2 | Function-level code graph (`syn`, then SCIP) | Blast radius for the snapshot PRs matches a manual check |
-| M3 | Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention |
-| M4 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
-| M5 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published |
-| M6 | Second target repository | Works with only a new TOML file |
+| M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 can add Python | Blast radius for the snapshot PRs matches a manual check |
+| M3 | **Interface.** Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention, and a Candle maintainer can act on the report without an explanation from us |
+| M4 | **Other Hugging Face repositories** (see [below](#m4-hugging-face-repositories)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend |
+| M5 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
+| M6 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
 | M7 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
+
+### M1 steps
+
+Each step is one PR and leaves `cargo test` green.
+
+**Fixtures are frozen.** The snapshot describes live data, and PRs merge and
+close over time. Tests run against recorded API responses for the snapshot
+PRs (and the commits they need), committed under `tests/fixtures/`. They never
+call GitHub. Live runs produce the report; they are not tests.
+
+| Step | Scope | Done when |
+|---|---|---|
+| 1 | CLI skeleton; `config` module; `targets/huggingface-candle.toml`; `check-config`, which validates every path pattern against a git revision of a local clone, as `tidy` does for `triagebot.toml` | Passes on Candle `main` and prints endpoint counts; a config with a misspelled path or unknown key fails and names every problem |
+| 2 | `ingest` + `store`: GraphQL fetch of open PRs and issues (files, commits, reactions, closing references) into SQLite, incremental by `updatedAt`; `snapshot` subcommand; fixture recorder | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items |
+| 3 | Path-rule types; file-to-end-point mapping (L0 reach) | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model |
+| 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size | #3668 is stacked on #3664-#3667 with 8 new commits |
+| 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, the conv_transpose1d pair and the #3723/#3667 overlap |
+| 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
+| 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
+
+### M4: Hugging Face repositories
+
+Open backlog on 2026-11-25 (GraphQL `totalCount`):
+
+| Repository | Language | Open PRs | Open issues |
+|---|---|---|---|
+| transformers | Python | 769 | 391 |
+| datasets | Python | 727 | 985 |
+| lerobot | Python | 725 | 302 |
+| diffusers | Python | 672 | 967 |
+| candle | Rust | 465 | 547 |
+| tokenizers | Rust | 128 | 85 |
+| smolagents | Python | 123 | 457 |
+| trl | Python | 122 | 156 |
+| safetensors | Rust | 88 | 57 |
+| text-embeddings-inference | Rust | 46 | 155 |
+| peft | Python | 42 | 71 |
+
+`text-generation-inference` is archived.
+
+The large backlogs are all Python, so the second language matters more than
+the second repository. Plan:
+
+1. **`tokenizers` first.** Rust, so it tests whether the config schema
+   generalizes without any new code. Its Python, Node and WASM bindings live
+   in the same repository (`bindings/`), which makes it a first test of
+   mixed-language end points.
+2. **`transformers` next.** The largest PR backlog, and its layout
+   (`src/transformers/models/*`, one directory per model) matches Candle's
+   end-point model directly. It needs:
+   - a Python code-graph backend: tree-sitter for L2 and `scip-python` for L3
+     (to evaluate). L1 becomes the package/import graph instead of
+     `cargo metadata`;
+   - generated-code handling: `modeling_*.py` files generated from
+     `modular_*.py`, and `# Copied from` blocks kept in sync by a script, are
+     one logical change spread across many files. Weight the generated side as
+     `generated` (0) and attribute reach to the source. Verify this in a
+     snapshot before designing it.
+3. **`diffusers`, `datasets`, `lerobot`** after that. Each one gets a snapshot
+   like Candle's first, so its fixtures exist before its config does.
 
 ## Open questions
 
