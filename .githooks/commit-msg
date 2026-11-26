@@ -1,0 +1,15 @@
+#!/bin/sh
+# Reject commit messages that carry Claude attribution or non-ASCII text.
+# Bypass for a single commit with: git commit --no-verify
+msg="$1"
+
+if grep -v '^#' "$msg" | grep -iqE 'co-authored-by:.*(claude|anthropic)|noreply@anthropic\.com|generated with \[?claude|^claude-session:'; then
+    echo "commit-msg: commit message contains Claude attribution; remove it." >&2
+    exit 1
+fi
+
+perl -ne '
+    next if /^#/;
+    if (/[^\x09\x0A\x0D\x20-\x7E]/) { print STDERR "commit-msg: non-ASCII on line $.: $_"; $bad = 1 }
+    END { exit($bad ? 1 : 0) }
+' "$msg" || exit 1

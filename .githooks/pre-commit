@@ -1,0 +1,13 @@
+#!/bin/sh
+# Reject staged changes that add non-ASCII characters.
+# Only added lines are checked, so existing text elsewhere in a file is left alone.
+# Bypass for a single commit with: git commit --no-verify
+
+git diff --cached --no-color --no-ext-diff -U0 --diff-filter=ACMR | perl -ne '
+    if (/^\+\+\+ (?:b\/)?(.*)$/) { $file = $1; next }
+    if (/^\+/ && /[^\x09\x0A\x0D\x20-\x7E]/) { print STDERR "pre-commit: non-ASCII in $file: $_"; $bad = 1 }
+    END { exit($bad ? 1 : 0) }
+' || {
+    echo "pre-commit: replace non-ASCII characters with ASCII equivalents." >&2
+    exit 1
+}

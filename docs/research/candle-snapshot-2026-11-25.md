@@ -1,0 +1,203 @@
+# Candle backlog snapshot - 2026-11-25
+
+Evidence gathered by hand from
+[huggingface/candle](https://github.com/huggingface/candle) with the `gh` CLI
+and a local checkout. Each finding below should become a **test fixture** for
+the first milestone: the tool must rediscover it automatically.
+
+## Backlog size
+
+| | Open |
+|---|---|
+| Pull requests | 468 |
+| Issues | 547 |
+
+```sh
+gh pr list -R huggingface/candle --state open --limit 500 --json number | jq length
+gh issue list -R huggingface/candle --state open --limit 1000 --json number | jq length
+```
+
+## Overlap and duplicate clusters
+
+Found by keyword search (`gh search prs --repo huggingface/candle "<term>"`),
+then confirmed by comparing changed files
+(`gh api repos/huggingface/candle/pulls/<n>/files`).
+
+### Fused-op backward passes - `candle-nn/src/ops.rs`
+
+Related issue: **#2168** "No backward pass for `RmsNorm` if tensor is
+contiguous" (open).
+
+| PR | Author | Changes | Files |
+|---|---|---|---|
+| #3526 | Gravirus | Fix RmsNorm backward (cites #2168) | `ops.rs` +40/-1, `layer_norm.rs` +1/-5 |
+| #3613 | NahButch | Backward for fused layer_norm | `ops.rs` +44/-1, `tests/layer_norm.rs` +61 |
+| #3724 | teddytennant | Backward for softmax_last_dim | `ops.rs` +10/-1, `tests/ops.rs` +42/-1 |
+| #3823 | PCfVW | Analytic backward for softmax_last_dim and layer_norm | `ops.rs` +74/-2, `tests/fused_grad_tests.rs` +156 |
+| #4059 | DrJesseGlass | Backward for rms_norm, layer_norm and softmax_last_dim, plus CUDA | `ops.rs` +266/-6, `layer_norm.rs` +4/-1, `candle-kernels/src/reduce.cu` +102/-50, `tests/ops_bwd.rs` +231 |
+
+Also editing `ops.rs`: #4060 (gelu_tanh op with forward and backward; +252/-1
+in `ops.rs`). Related by topic, files not checked: #3612 (backward for fused
+RoPE kernels).
+
+**What the tool should say:** one cluster, six PRs, all conflicting in one
+file. #4059 covers all three ops and CUDA, so it is the candidate to keep; the
+others become "superseded by" or "fold tests into" it. A maintainer reviews one
+PR instead of five.
+
+### conv_transpose1d backward pass
+
+| PR | Files |
+|---|---|
+| #4079 | `backprop.rs` +29/-3, `cpu_backend/mod.rs` +3/-2, `tests/conv_tests.rs` +138, `tests/matmul_tests.rs` +28 (also fixes a CPU matmul bug) |
+| #4082 | `backprop.rs` +34/-3, `cpu_backend/mod.rs` +2/-2, `tests/conv_tests.rs` +83 |
+
+Same three files, same feature. A textbook duplicate.
+
+### New device backends
+
+| Topic | Issues (+1) | PRs |
+|---|---|---|
+| AMD / ROCm | #346 (60) | #3424, #3801 (two competing backends) |
+| Vulkan | #1810 (35), #3272, #3985 | #4110 (same author also has #4160, FP8 storage crate switch) |
+| WebGPU / wgpu | #344 (37) | #3379 |
+| Intel GPU / SYCL | - | #3974 |
+
+These are the highest-demand items in the repository and also the highest
+risk. Votes sit on the issues, and none of them reach the PRs.
+
+### Overlap inside one author's PRs
+
+#3723 (packed Q8_0 SDOT) and #3667 (lane=row Q4_K + packed Q6_K) both edit
+`candle-core/src/quantized/mod.rs`, `candle-core/src/quantized/neon.rs` and
+`candle-core/src/utils.rs`. #3664 also edits `candle-core/src/utils.rs`.
+Whichever merges first will force rebases on the others. The tool should
+surface "these conflict; suggested merge order" even when one person wrote
+them all.
+
+## Stacked series - f16 KV cache (#3664-#3668)
+
+#3668 ("wire f16kv changes to Qwen3 ... remove feature toggles for PR
+3664-3667") is +2,770/-28 across 18 files. Comparing commit SHAs:
+
+| Base PR | Commits in base | Same SHAs found in #3668 |
+|---|---|---|
+| #3664 parallel f32 elementwise | 4 | 4 |
+| #3665 f16 KV cache in CPU flash attention | 2 | 2 |
+| #3666 fused neox RoPE | 5 | 4 |
+| #3667 lane=row Q4_K + packed Q6_K | 10 | 8 |
+| **Total** | | **18 of #3668's 26** |
+
+```sh
+gh api "repos/huggingface/candle/pulls/<n>/commits?per_page=100" --jq '.[].sha'
+comm -12 <(sort c3668.txt) <(sort c<n>.txt) | wc -l
+```
+
+**What the tool should say:** "#3668 is stacked on #3664, #3665, #3666 and
+#3667. Review it after them; the new work is 8 commits." Showing reviewers
+2,770 lines grossly overstates the review cost.
+
+**Design note:** #3666 and #3667 match only partially. Branches were probably
+amended after #3668 was cut, so exact SHA matching misses rebased commits.
+Also compare `git patch-id` values, which stay stable across rebases.
+
+## Blast radius - how many models reference each shared op
+
+Counted over the 128 entries (files and directories) in
+`candle-transformers/src/models`:
+
+| Op / type | Model entries referencing it |
+|---|---|
+| `softmax_last_dim` | 85 |
+| `layer_norm` / `LayerNorm` | 81 |
+| `rms_norm` / `RmsNorm` | 58 |
+| RoPE (`rotary_emb::rope`, `rope_i`, `rope_thd`) | 43 |
+| `QMatMul` / `quantized_nn` | 28 |
+
+```sh
+M=candle-transformers/src/models
+grep -rlE 'rms_norm|RmsNorm' $M | sed -E "s#$M/([^/.]+).*#\1#" | sort -u | wc -l
+```
+
+**Caveats:** this is a text match. It over-counts mentions in comments, and it
+under-counts models that reach an op indirectly, e.g. through a shared wrapper
+module. The symbol-level graph (see [design](../design.md)) replaces it.
+
+**Contrast:** #3666 (fused RoPE, one file, `quantized_qwen3.rs`) reaches one
+model. #4059 edits code that 58 or more models reference.
+
+## Size alone misleads
+
+- **#3741** (wasm32 + simd128 build fix) is only +38/-76, but it touches 15
+  files across `candle-core`, `candle-transformers`, `tensor-tools` and 10
+  examples. Most of the example edits are mechanical.
+- **#3458** (Add Qwen3-Embedding) looks like a self-contained model addition,
+  but it also edits five `gemma4/` files (`audio.rs`, `config.rs`, `mod.rs`,
+  `text.rs`, `vision.rs`) and `examples/gemma4/main.rs`. These are probably
+  leftover commits from another branch. The tool should flag "model-add PR
+  edits a different model".
+
+## Votes
+
+Open issues by +1 count:
+
+| Issue | +1 | Opened | Title |
+|---|---|---|---|
+| #346 | 60 | 2023-08-08 | AMD hardware support for training and Inference |
+| #344 | 37 | 2023-08-08 | WebGPU support |
+| #1810 | 35 | 2024-03-07 | Vulkan support |
+| #1177 | 9 | 2023-10-25 | Model Wishlist |
+| #2609 | 8 | 2024-11-11 | Model support: wav2vec2 |
+
+Open PRs by +1 count:
+
+| PR | +1 | Opened | Title |
+|---|---|---|---|
+| #2745 | 16 | 2025-01-27 | Implement DeepSeek V3/R1 |
+| #2998 | 3 | 2025-06-20 | GLU activation variants |
+| #3082 | 3 | 2025-09-10 | 2 ONNX operators and constant mode to Pad |
+| #3216 | 3 | 2025-11-27 | Pinned memory |
+| #3379 | 2 | 2026-02-19 | Experimental wgpu backend |
+
+**388 of the 468 open PRs have zero reactions.**
+
+```sh
+gh api -X GET search/issues -f q='repo:huggingface/candle is:issue is:open' \
+  -f sort=reactions-+1 -f order=desc --jq '.items[] | [.number, .reactions["+1"], .title]'
+gh api -X GET search/issues -f q='repo:huggingface/candle is:pr is:open reactions:0' --jq .total_count
+```
+
+## Keyword search doesn't find series
+
+Searching open PRs for "speculative" returned loosely related PRs (#4113 KV
+cache truncate, #3768 paged KV cache, #3797 Metal MoE dispatch, #3236 Qwen2 KV
+cache management, ...). A speculative-decoding series has to be found through
+structure (shared commits, `fixes` links, the same functions edited, the same
+author's branch prefix) rather than words.
+
+## A labeled set to test against: DrJesseGlass's open PRs
+
+These are PRs whose intent is known first-hand, which makes them a good
+hand-labeled set for checking the type classifier and the cluster detection.
+"Proposed type" is a first guess to be corrected.
+
+| PR | Title (short) | +/- | Files | Opened | Proposed type |
+|---|---|---|---|---|---|
+| #4137 | Bump minijinja to 3 | +6/-6 | 4 | 2026-11-18 | infra/deps |
+| #4060 | gelu_tanh op, forward + backward | +341/-1 | 3 | 2026-10-22 | op + autograd |
+| #4059 | Backward for fused rms_norm, layer_norm, softmax | +603/-57 | 4 | 2026-10-22 | autograd |
+| #3741 | Fix wasm32+simd128 build | +38/-76 | 15 | 2026-07-15 | build fix (wasm) |
+| #3723 | aarch64 packed Q8_0 SDOT gemm/gemv | +439/-0 | 4 | 2026-07-07 | cpu-perf (aarch64) |
+| #3722 | Vectorized tanh-GELU for aarch64 | +133/-0 | 1 | 2026-07-07 | cpu-perf (aarch64) |
+| #3684 | Quantized Qwen3/SmolLM3 resident memory 1.7->0.6 GB | +626/-151 | 16 | 2026-06-29 | model memory |
+| #3682 | WASM Qwen3-0.6B 3.5x decode | +284/-82 | 14 | 2026-06-29 | wasm perf |
+| #3668 | Wire f16 KV into Qwen3 (series head) | +2770/-28 | 18 | 2026-06-27 | series head |
+| #3667 | lane=row Q4_K + packed Q6_K | +1594/-0 | 9 | 2026-06-27 | cpu-perf (aarch64), series |
+| #3666 | Fused CPU neox RoPE for decode | +133/-0 | 1 | 2026-06-27 | model perf, series |
+| #3665 | f16 KV cache in CPU flash attention | +728/-2 | 5 | 2026-06-27 | cpu-perf, series |
+| #3664 | Parallel contiguous f32 elementwise | +208/-10 | 3 | 2026-06-27 | cpu-perf, series |
+| #3482 | GradAccumulator for optimizer | +296/-5 | 2 | 2026-04-20 | training |
+| #3466 | candle-datasets helpers | +844/-0 | 5 | 2026-04-15 | datasets |
+| #3458 | Qwen3-Embedding | +818/-63 | 9 | 2026-04-09 | model-add (+ stray gemma4 edits) |
+| #3450 | Granite Docling + Granite Vision 4 | +3304/-15 | 15 | 2026-04-07 | model-add |
+| #3325 | TranslateGemma + Gemma module reorg | +1100/-3 | 8 | 2026-01-23 | model-add + refactor |

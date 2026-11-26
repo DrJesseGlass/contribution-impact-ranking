@@ -1,0 +1,65 @@
+# contribution-impact-ranking
+
+Ranks a GitHub repository's open pull requests and issues by **impact**, so
+maintainers can review in an order based on risk and value rather than age or
+noise.
+
+For every open contribution it answers four questions:
+
+- **How far does this change reach?** Which functions it modifies, and how many
+  models, backends and examples depend on them. This blast radius is also the
+  risk.
+- **What is it worth?** Measured speedups x models affected x machines
+  measured, plus demand (thumbs-up reactions) carried over from the issues it fixes.
+- **How does it relate to other open work?** Duplicates, PRs that edit the same
+  code, stacked series, and the issues it closes.
+- **What should be reviewed first?** Base PRs before the PRs stacked on them,
+  one chosen PR per duplicate cluster, and a fast lane for low-impact changes
+  such as a single new model.
+
+The first target is [huggingface/candle](https://github.com/huggingface/candle).
+The tool is meant to run against any repository, including ones you don't
+maintain. Repository-specific knowledge lives in a config file, not in code.
+Everything is built in Rust.
+
+## Status
+
+Research and design. Nothing is implemented yet.
+
+## Documents
+
+| Document | Contents |
+|---|---|
+| [docs/design.md](docs/design.md) | The model (two graphs, separate scores), review ordering, GitHub integration, Rust architecture, milestones, open questions |
+| [docs/research/prior-art.md](docs/research/prior-art.md) | What nixpkgs, Rust, Kubernetes, Linux, llama.cpp, VS Code, GitHub and others already do, and the gap this project fills |
+| [docs/research/candle-snapshot-2026-11-25.md](docs/research/candle-snapshot-2026-11-25.md) | Evidence from Candle's open backlog: duplicate clusters, stacks, blast radius, votes |
+
+## Why
+
+On 2026-11-25 Candle had 468 open pull requests and 547 open issues. A few
+queries showed:
+
+- Five open PRs add backward passes to overlapping sets of fused ops
+  (`rms_norm`, `layer_norm`, `softmax_last_dim`) in the same file,
+  `candle-nn/src/ops.rs`. The related issue, #2168, is still open.
+- One 2,770-line PR (#3668) is mostly four other open PRs: 18 of its 26 commits
+  come from them.
+- 388 of the 468 open PRs have no reactions at all, so voting can't order the
+  review queue.
+- `rms_norm` is referenced by 58 of 128 model entries. A one-file RoPE change
+  in `quantized_qwen3.rs` reaches one model. Line counts don't show that
+  difference.
+
+## Contributing
+
+The repo ships git hooks that reject non-ASCII text and Claude attribution in
+commits. Enable them once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

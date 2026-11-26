@@ -1,0 +1,8 @@
+[package]
+name = "contribution-impact-ranking"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Ranks a GitHub repository's open pull requests and issues by impact: blast radius (risk), measured value, and relations to other open work."
+
+[dependencies]

@@ -1,0 +1,318 @@
+# Design
+
+Status: draft, 2026-11-25. Grounded in
+[prior art](research/prior-art.md) and the
+[Candle snapshot](research/candle-snapshot-2026-11-25.md).
+
+## Principles
+
+1. **Impact is both risk and value.** A change that reaches 58 models is risky
+   to review *and* valuable if it makes all 58 faster. Report both sides, never
+   one blended number.
+2. **Explain every ranking.** PRioritizer's users asked *why* a PR ranked where
+   it did. Every score comes with its components and the evidence behind them
+   (which functions, which models, which benchmarks).
+3. **Read-only first.** The first target is a repository we don't maintain.
+   Everything must work with public data plus a local clone, with no bot
+   installed on the target.
+4. **Deterministic first, LLM last.** Paths, commits, diffs and code references
+   produce reproducible results. An LLM only handles what those can't
+   (ambiguous types, perf claims written as prose).
+5. **Repository knowledge lives in config, not code.** Each target repository
+   gets a TOML file. This is what lets the tool generalize.
+6. **Rust throughout.**
+
+## Inputs
+
+| Source | Data |
+|---|---|
+| GitHub GraphQL/REST | PRs and issues: title, body, author, dates, state, labels, reactions, comments; PR files with patches, commits, head/base refs, closing-issue references |
+| Local clone of the target | Code at the base commit for the dependency graph; history for blame and commit ancestry |
+| PR bodies and comments | Benchmark blocks (format below), `Fixes` / `Closes` references |
+| Target config | Where the end points are (models, backends, examples), type rules, machine classes, weights |
+
+Ingestion is incremental: re-fetch only items whose `updatedAt` changed since
+the last snapshot.
+
+## Two graphs
+
+### 1. Code dependency graph
+
+Answers: *if this hunk changes, what depends on it?* Built in levels, each
+replacing the previous one's guesses with facts:
+
+| Level | Method | Precision |
+|---|---|---|
+| L0 | Path rules from config (`candle-transformers/src/models/*` = a model) | Coarse |
+| L1 | Crate graph from `cargo metadata` | Crate-level |
+| L2 | Parse changed files with `syn`, map each hunk to the item it sits in (fn, impl, struct), then find references by name | Function-level, approximate |
+| L3 | rust-analyzer SCIP index: exact definitions and references across crates | Function-level, exact |
+
+**End points** are nodes the config declares as meaningful units: models,
+examples, device backends. A PR's **blast radius** is the set of end points
+reachable from its changed items, reported per kind, e.g. "models 58/128,
+backends 2/6, examples 41/120". In labels, use buckets as nixpkgs does
+(`reach-models: 51-100`).
+
+Other languages later: SCIP indexers exist for several languages, and
+tree-sitter can stand in for `syn` at L2.
+
+### 2. Work graph
+
+Nodes are PRs and issues. Edges:
+
+| Edge | Detected by |
+|---|---|
+| `fixes` | GraphQL `closingIssuesReferences`; "fixes/closes #N" in body or commits; issue number mentioned in title |
+| `stacked-on` | PR B contains PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases); B's base branch is A's head branch |
+| `overlaps` | Both PRs change the same items (L2/L3) or the same hunks (L0 fallback); predicts merge conflicts |
+| `duplicates` | `overlaps` plus similar title and body (token or shingle similarity; embeddings optional later) |
+| `supersedes` | A's changed items are a superset of B's, with tests at least as complete |
+| `series` | `stacked-on` chains plus the same author and branch prefix (`cpu-optimized/*`) |
+
+Clusters are connected components over `overlaps` and `duplicates`.
+
+## Scores
+
+Each score is shown with its parts. Weights are config values, and milestone 5
+calibrates them against measured regression history.
+
+**Effective size.** Lines changed, weighted by kind: core source 1.0, tests
+0.25, examples 0.5, generated or vendored code 0. For a stacked PR, use the
+**incremental** diff over its bases. That turns #3668 from 2,770 lines into
+the 8 commits that are actually new. Display it as an estimated review time,
+following gitStream.
+
+**Risk.** Blast radius x effective size in shared code x coverage gaps x
+regression history of the touched area. Shown as a tier (low / medium / high)
+plus its parts. Initial rules:
+
+- *Low:* only new files under end-point directories (a new model) plus a
+  one-line registration; or reach <= 1 end point; or infra/docs only.
+- *High:* reach >= 10% of end points of any kind; or touches autograd core,
+  device dispatch or a backend's storage layer.
+- *Medium:* everything else.
+
+The nixpkgs criticism applies: a small, well-tested fix to widely used code
+shouldn't be marked high just because of reach, so size and tests reduce the
+tier.
+
+**Value.**
+
+- *Measured performance:* the sum over benchmark entries of speedup x the
+  models it reaches. For performance PRs, the blast radius is the value.
+- *Demand:* thumbs-up on the PR plus thumbs-up flowing in through `fixes` edges and across
+  duplicate issues, with age decay.
+- *Unblocking:* number of PRs stacked on it and issues it closes.
+
+**Coverage.** A matrix of machine classes the PR touches (from paths and `cfg`
+attributes in the diff, e.g. `target_arch = "aarch64"`) against the classes
+that have benchmark or test evidence. A gap is a class that is touched but not
+measured.
+
+## Review order
+
+1. **Collapse clusters.** Each overlap/duplicate cluster becomes one item with
+   a chosen PR (superset of changed items, best tests, most recent activity).
+   The others are listed as "fold into" or "superseded by".
+2. **Order stacks.** Topological order: bases first; heads show the
+   incremental size.
+3. **Assign lanes,** following bors rollups and nixpkgs `staging`:
+   - *Fast lane:* low risk (new models, infra, docs). Can be reviewed in
+     batches.
+   - *Standard lane.*
+   - *Careful lane:* high risk (new backends, autograd core, dispatch).
+   - Performance PRs are never batched, because they need isolated
+     measurements.
+4. **Within a lane,** sort by value per minute of review time.
+
+## Type taxonomy (Candle config)
+
+Assigned by path rules. A PR can have several types; the LLM only breaks ties
+the rules leave open, and only above a confidence threshold, as VS Code's
+classifier does.
+
+| Type | Rule (sketch) |
+|---|---|
+| `model-add` | Only new files under `candle-transformers/src/models/**` and `candle-examples/examples/**`, plus registration in `models/mod.rs` |
+| `model-change` | Edits existing model files only |
+| `op-kernel` | `candle-core/src/{op.rs,cpu,cpu_backend,quantized}`, `candle-kernels`, `candle-metal-kernels`, `candle-nn/src/ops.rs` |
+| `cpu-perf` | `op-kernel` plus a perf claim; subtype by `cfg(target_arch)` in the diff: aarch64, x86_64, wasm32 |
+| `backend` | New device backends: new `*_backend` directories or new kernel crates |
+| `autograd-training` | `candle-core/src/backprop.rs`, backward implementations, `candle-nn/src/{optim,var_map}.rs` |
+| `datasets` | `candle-datasets/**` |
+| `infra` | `.github/**`, dependency-only `Cargo.toml` changes |
+| `docs` | `candle-book/**`, `*.md` |
+
+"Speculative decoding", "f16 KV" and similar are **topics**, derived from
+`series` edges and clusters, not types.
+
+## Machine coverage and benchmark blocks
+
+Machine classes (config): `cpu-aarch64-neon`, `cpu-x86_64-avx2`,
+`cpu-x86_64-avx512`, `cuda`, `metal`, `wasm32-simd128`, `vulkan`, `wgpu`. The
+config maps concrete machines (e.g. "MacBook Air M1") to a class.
+
+Benchmark evidence comes from a fenced block in the PR body or a comment, so
+the coverage matrix doesn't depend on parsing prose:
+
+````markdown
+```impact-bench
+[[bench]]
+model = "Qwen3-0.6B Q4_K_M"
+machine = "MacBook Air M1 8GB"
+backend = "cpu"
+threads = 4
+metric = "prefill tok/s, 512 tokens"
+before = 100.0   # illustrative numbers
+after = 120.0
+```
+````
+
+Until projects adopt the block, an optional LLM pass pulls claims from prose
+("prefill up to 1.9x") into the same structure, marked as *extracted* rather
+than *declared*.
+
+## Bugs raised
+
+1. **Declared:** `Fixes #N` / `Fixes: <sha>` in merged PRs and commits.
+2. **Inferred (SZZ):** for each merged bug-fix PR (closes an issue labelled as
+   a bug, or classified as a fix), `git blame` the lines it changed at its
+   parent commit. Map the commits that introduced them to their PRs.
+
+Outputs:
+
+- regression rate per area and type, which calibrates the risk weights;
+- per PR, "touches code with N prior fixes" (hotspots, as CodeScene does).
+
+## GitHub integration
+
+| Stage | Runs where | Output | Needs |
+|---|---|---|---|
+| 0 | Local CLI | SQLite snapshot, static HTML report, CSV/JSON | A token with public read access |
+| 1 | Scheduled GitHub Actions workflow in this repo | Report on GitHub Pages; a Projects v2 board on your account with custom fields (Type, Risk tier, Value, Cluster, Stack, Machines, Lane) | A personal access token or GitHub App token stored as a secret; the default `GITHUB_TOKEN` can't write to projects |
+| 2 | GitHub App installed by the target's maintainers (opt-in) | One updated comment per PR (reach, overlaps, stack position, coverage gaps); labels; a check run | A webhook endpoint |
+
+Projects v2 accepts PRs and issues from other organizations through the
+`addProjectV2ItemById` mutation, so stage 1 works without any access to the
+target repository.
+
+**Decision: no Lambda or server until stage 2.** Polling is the only option
+anyway: webhooks need something installed on the target, which we don't have.
+A cron workflow in GitHub Actions is the poller and costs nothing for public
+repositories. It also suits the heavy step (cloning and indexing Candle with
+rust-analyzer) better than a function with a 15-minute limit. Stage 2 needs an
+HTTP endpoint; in Rust that is an `axum` service, deployable as a container or
+via `cargo-lambda`.
+
+**Gotcha:** GitHub disables scheduled workflows in public repositories after
+60 days without repository activity. Committing each snapshot keeps the
+workflow alive and gives a history of the backlog.
+
+## LLM use (optional, last)
+
+- Only where rules can't decide: ambiguous types, perf claims written as
+  prose, one-paragraph cluster summaries.
+- Called over HTTP from Rust; provider chosen later.
+- Results cached by (item, head SHA), so a PR is processed again only when it
+  changes.
+- Every LLM-derived field is marked as such in the output.
+
+## Rust architecture
+
+Start as one crate with modules. Split into a workspace when boundaries
+settle.
+
+| Module | Responsibility |
+|---|---|
+| `config` | Load and validate the target's TOML. Fail if a configured path doesn't exist in the repository, as Rust's `tidy` checks `triagebot.toml` |
+| `ingest` | GitHub GraphQL/REST, paginated and incremental |
+| `store` | SQLite snapshot: items, files, commits, edges, scores |
+| `repo` | Local clone: commit ancestry, `patch-id`, blame, diffs |
+| `codegraph` | Levels L0-L3, end points, blast radius |
+| `workgraph` | Edges, clusters, stacks, series |
+| `score` | Effective size, risk, value, coverage |
+| `order` | Lanes and review order |
+| `report` | Static HTML, CSV/JSON; Projects v2 sync |
+
+CLI subcommands: `snapshot`, `analyze`, `report`, `sync-project`.
+
+Candidate dependencies (not yet evaluated):
+
+| Need | Crates |
+|---|---|
+| CLI | `clap` |
+| GitHub | `octocrab`, or `reqwest` + `graphql_client` |
+| Async runtime | `tokio` |
+| Storage | `rusqlite` |
+| Git | `gix` (gitoxide) or `git2` |
+| Rust code graph | `cargo_metadata`, `syn`, `scip` (reads rust-analyzer's SCIP output) |
+| Other languages (later) | `tree-sitter` |
+| Serialization | `serde`, `serde_json`, `toml` |
+| HTML report | `askama` or `maud` |
+| Stage 2 server | `axum` |
+
+## Target config (sketch)
+
+Configs for repositories we don't maintain live in this repo under
+`targets/<owner>-<name>.toml`. A maintainer who adopts the tool can move theirs
+into their own repo.
+
+```toml
+[repository]
+owner = "huggingface"
+name = "candle"
+
+[endpoints]
+models   = ["candle-transformers/src/models/*"]
+examples = ["candle-examples/examples/*"]
+backends = [
+  "candle-core/src/cpu_backend",
+  "candle-core/src/cuda_backend",
+  "candle-core/src/metal_backend",
+]
+
+[size_weights]
+source    = 1.0
+tests     = 0.25
+examples  = 0.5
+generated = 0.0
+
+[types.model-add]
+new_files_only = true
+paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
+allow_edits = ["candle-transformers/src/models/mod.rs"]
+
+[types.autograd-training]
+paths = ["candle-core/src/backprop.rs", "candle-nn/src/optim.rs", "candle-nn/src/var_map.rs"]
+
+[machines]
+"MacBook Air M1 8GB" = "cpu-aarch64-neon"
+```
+
+## Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
+| M2 | Function-level code graph (`syn`, then SCIP) | Blast radius for the snapshot PRs matches a manual check |
+| M3 | Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention |
+| M4 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
+| M5 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published |
+| M6 | Second target repository | Works with only a new TOML file |
+| M7 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
+
+## Open questions
+
+- **Name.** `contribution-impact-ranking` for now. Alternatives considered:
+  `pull-request-impact-ranking` (leaves out issues), `review-queue-ranking`
+  (leaves out impact), `change-impact-ranking`.
+- **License.** Decided: dual MIT / Apache-2.0, matching Candle and most of
+  the Rust ecosystem.
+- **When to show Candle's maintainers.** After M1 produces a report worth
+  reading, ask what they would want from stage 2.
+- **Benchmark block format.** TOML as above; YAML; or parse `llama-bench`
+  style tables directly.
+- **Choosing the PR to keep in a cluster.** Rule only, or rule plus a human
+  confirmation stored in the target config.
+- **Demand decay.** Half-life for thumbs-up on old issues.
