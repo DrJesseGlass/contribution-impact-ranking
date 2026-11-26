@@ -26,8 +26,8 @@ Status: draft, 2026-11-25. Grounded in
 
 | Source | Data |
 |---|---|
-| GitHub GraphQL/REST | PRs and issues: title, body, author, dates, state, labels, reactions, comments; PR files with patches, commits, head/base refs, closing-issue references |
-| Local clone of the target | Code at the base commit for the dependency graph; history for blame and commit ancestry |
+| GitHub GraphQL | PRs and issues: title, body, author, dates, state, labels, reactions, comment counts; PR files (path, status, line counts), commits, head/base refs, closing-issue references. GitHub lists at most 250 commits per PR, so the true counts are kept too |
+| Local clone of the target | Code at the base commit for the dependency graph; PR diffs (with rename detection), full commit lists, blame and ancestry |
 | PR bodies and comments | Benchmark blocks (format below), `Fixes` / `Closes` references |
 | Target config | Where the end points are (models, backends, examples), type rules, machine classes, weights |
 
@@ -67,7 +67,7 @@ Nodes are PRs and issues. Edges:
 | `fixes` | GraphQL `closingIssuesReferences`; "fixes/closes #N" in body or commits; issue number mentioned in title |
 | `stacked-on` | PR B contains PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases); B's base branch is A's head branch |
 | `overlaps` | Both PRs change the same items (L2/L3) or the same hunks (L0 fallback); predicts merge conflicts |
-| `duplicates` | `overlaps` plus similar title and body (token or shingle similarity; embeddings optional later) |
+| `duplicates` | `overlaps` plus similar title and body (token or shingle similarity; embeddings optional later), or both close the same issue (#4079 and #4082 both close #4064) |
 | `supersedes` | A's changed items are a superset of B's, with tests at least as complete |
 | `series` | `stacked-on` chains plus the same author and branch prefix (`cpu-optimized/*`) |
 
@@ -228,7 +228,9 @@ settle.
 | Module | Responsibility |
 |---|---|
 | `config` | Load and validate the target's TOML. Fail if a configured path doesn't exist in the repository, as Rust's `tidy` checks `triagebot.toml` |
-| `ingest` | GitHub GraphQL/REST, paginated and incremental |
+| `model` | `Item`: the source-neutral record every later stage reads |
+| `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M8) sits beside it |
+| `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, files, commits, edges, scores |
 | `repo` | Local clone: commit ancestry, `patch-id`, blame, diffs |
 | `codegraph` | Levels L0-L3, end points, blast radius |
@@ -237,21 +239,22 @@ settle.
 | `order` | Lanes and review order |
 | `report` | Static HTML, CSV/JSON; Projects v2 sync |
 
-CLI subcommands: `check-config`, `snapshot`, `analyze`, `report`,
-`sync-project`.
+CLI subcommands: `check-config`, `record-fixtures`, `snapshot`, `analyze`,
+`report`, `sync-project`.
 
-Candidate dependencies (not yet evaluated):
+Dependencies. Chosen ones are marked; the rest are candidates.
 
 | Need | Crates |
 |---|---|
-| CLI | `clap` |
-| GitHub | `octocrab`, or `reqwest` + `graphql_client` |
-| Async runtime | `tokio` |
+| CLI | `clap` (chosen) |
+| GitHub | `ureq` + hand-written queries deserialized with `serde` (chosen). GitHub asks clients to send requests one at a time, so there is no async runtime |
+| Time | `jiff` (chosen) |
+| Path globs | `globset` (chosen) |
 | Storage | `rusqlite` |
 | Git | `gix` (gitoxide) or `git2` |
 | Rust code graph | `cargo_metadata`, `syn`, `scip` (reads rust-analyzer's SCIP output) |
 | Other languages (later) | `tree-sitter` |
-| Serialization | `serde`, `serde_json`, `toml` |
+| Serialization | `serde`, `serde_json`, `toml` (chosen) |
 | HTML report | `askama` or `maud` |
 | Stage 2 server | `axum` |
 
@@ -289,6 +292,8 @@ generated = 0.0
 
 Order: get Candle right, give it an interface people use, then widen to the
 rest of Hugging Face. Everything after M4 applies to every configured target.
+The long-term goal is the Linux kernel (M8), which needs a mailing-list
+source instead of GitHub.
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -299,23 +304,26 @@ rest of Hugging Face. Everything after M4 applies to every configured target.
 | M5 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
 | M6 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
 | M7 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
+| M8 | **Linux kernel** (long term; see [below](#m8-linux-kernel-long-term)) | Ranks one subsystem's open patch series from lore.kernel.org |
 
 ### M1 steps
 
 Each step is one PR and leaves `cargo test` green.
 
 **Fixtures are frozen.** The snapshot describes live data, and PRs merge and
-close over time. Tests run against recorded API responses for the snapshot
-PRs (and the commits they need), committed under `tests/fixtures/`. They never
-call GitHub. Live runs produce the report; they are not tests.
+close over time. `record-fixtures` fetches the snapshot's items once,
+converts them to `Item`s and commits them as ASCII-only JSON under
+`tests/fixtures/`. Tests never call GitHub. Live runs produce the report;
+they are not tests.
 
 | Step | Scope | Done when |
 |---|---|---|
-| 1 | CLI skeleton; `config` module; `targets/huggingface-candle.toml`; `check-config`, which validates every path pattern against a git revision of a local clone, as `tidy` does for `triagebot.toml` | Passes on Candle `main` and prints endpoint counts; a config with a misspelled path or unknown key fails and names every problem |
-| 2 | `ingest` + `store`: GraphQL fetch of open PRs and issues (files, commits, reactions, closing references) into SQLite, incremental by `updatedAt`; `snapshot` subcommand; fixture recorder | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items |
+| 1 (done) | CLI skeleton; `config` module; `targets/huggingface-candle.toml`; `check-config`, which validates every path pattern against a git revision of a local clone, as `tidy` does for `triagebot.toml` | Passes on Candle `main` and prints endpoint counts; a config with a misspelled path or unknown key fails and names every problem |
+| 2a (done) | `model`: the source-neutral `Item`; `github`: GraphQL client (batched by number, nested pages followed, retries); `record-fixtures` | The snapshot's 47 items are in `tests/fixtures/huggingface-candle.json`, and tests check the snapshot's facts against it offline |
+| 2b | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items |
 | 3 | Path-rule types; file-to-end-point mapping (L0 reach) | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model |
 | 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size | #3668 is stacked on #3664-#3667 with 8 new commits |
-| 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, the conv_transpose1d pair and the #3723/#3667 overlap |
+| 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
 | 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
 
@@ -359,6 +367,33 @@ the second repository. Plan:
      snapshot before designing it.
 3. **`diffusers`, `datasets`, `lerobot`** after that. Each one gets a snapshot
    like Candle's first, so its fixtures exist before its config does.
+
+### M8: Linux kernel (long term)
+
+The kernel is the hardest test of running from outside, and the furthest from
+Candle's shape:
+
+- **No pull requests.** `torvalds/linux` on GitHub has no pull requests and
+  no issues (checked 2026-11-26). Patches go to mailing lists, which are
+  archived on lore.kernel.org and tracked per subsystem in patchwork. Ingest
+  needs a mailing-list source next to `github`. A patch series becomes an
+  `Item` of kind `change`, with a non-numeric id (the cover letter's
+  Message-ID) in place of `number`. This is why nothing GitHub-shaped leaves
+  `github.rs`.
+- **Versions instead of force-pushes.** A resent series (v2, v3) replaces the
+  previous one. `patch-id` links versions the same way it links rebased
+  commits.
+- **End points from `MAINTAINERS`.** Its `F:` patterns map paths to
+  subsystems, so the target config can be generated rather than written by
+  hand. Architectures (`arch/*`) are the machine-coverage axis.
+- **Reach depends on the build config.** Whether code is compiled depends on
+  Kconfig, so reach needs a set of reference configs. For L3, `scip-clang`
+  (to evaluate) indexes from `compile_commands.json`.
+- **Ground truth for bugs raised.** `Fixes:` trailers are standard (see
+  [prior art](research/prior-art.md#linux-kernel-general-knowledge)), so M6
+  has years of declared regressions to calibrate against.
+- **Scale.** Far more traffic than any GitHub target. Ingest has to be
+  incremental from the first run.
 
 ## Open questions
 

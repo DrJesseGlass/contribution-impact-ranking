@@ -2,4 +2,7 @@
 //! and issues by impact (risk and value). See `docs/design.md`.
 
 pub mod config;
+pub mod fixtures;
+pub mod github;
+pub mod model;
 pub mod repo;

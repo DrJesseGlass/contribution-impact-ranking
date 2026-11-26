@@ -3,8 +3,12 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use contribution_impact_ranking::config::Config;
+use contribution_impact_ranking::config::{Config, Repository};
+use contribution_impact_ranking::fixtures::Fixture;
+use contribution_impact_ranking::github::{self, GitHub, Http};
+use contribution_impact_ranking::model::ItemKind;
 use contribution_impact_ranking::repo;
+use jiff::Timestamp;
 
 /// Ranks a GitHub repository's open pull requests and issues by impact.
 #[derive(Parser)]
@@ -34,6 +38,22 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Record issues and pull requests from GitHub as a frozen test fixture.
+    ///
+    /// Fetches each item with all of its files and commits and writes them
+    /// as ASCII-only JSON. With no numbers, re-records the numbers already in
+    /// the output file. Reads the token from GITHUB_TOKEN, or else from
+    /// `gh auth token`.
+    RecordFixtures {
+        /// The target's TOML file; its [repository] says where to fetch from.
+        #[arg(long)]
+        target: PathBuf,
+        /// The fixture file to write, e.g. tests/fixtures/huggingface-candle.json.
+        #[arg(long)]
+        out: PathBuf,
+        /// Issue and pull request numbers.
+        numbers: Vec<u64>,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -44,7 +64,57 @@ fn main() -> Result<ExitCode> {
             rev,
             list,
         } => check_config(&config, &repo, &rev, list),
+        Command::RecordFixtures {
+            target,
+            out,
+            numbers,
+        } => record_fixtures(&target, &out, numbers),
     }
+}
+
+fn record_fixtures(target: &Path, out: &Path, numbers: Vec<u64>) -> Result<ExitCode> {
+    let config = Config::load(target)?;
+    let Repository { owner, name } = &config.repository;
+    let numbers = Fixture::numbers_to_record(out, &format!("{owner}/{name}"), numbers)?;
+
+    let github = GitHub::new(Http::new(github::token()?), owner, name);
+    let items = github.items(&numbers)?;
+    for item in &items {
+        if let Some(change) = &item.change
+            && change.is_truncated()
+        {
+            eprintln!(
+                "warning: #{} lists {} of {} files and {} of {} commits; GitHub caps these lists",
+                item.number,
+                change.files.len(),
+                change.file_count,
+                change.commits.len(),
+                change.commit_count
+            );
+        }
+    }
+    let changes = items.iter().filter(|i| i.kind == ItemKind::Change).count();
+    let issues = items.len() - changes;
+    let fixture = Fixture {
+        repository: format!("{owner}/{name}"),
+        recorded_at: Timestamp::now(),
+        items,
+    };
+    fixture.save(out)?;
+
+    println!(
+        "{}: {changes} pull requests and {issues} issues from {owner}/{name}",
+        out.display()
+    );
+    let usage = github.usage();
+    let remaining = usage
+        .remaining
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    println!(
+        "GitHub GraphQL cost: {} points, {remaining} left this hour",
+        usage.cost
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn check_config(config_path: &Path, repo_path: &Path, rev: &str, list: bool) -> Result<ExitCode> {
