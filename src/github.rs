@@ -9,7 +9,7 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,15 +23,25 @@ const ENDPOINT: &str = "https://api.github.com/graphql";
 const BATCH: usize = 10;
 const ATTEMPTS: u32 = 4;
 const MAX_RESPONSE: u64 = 64 << 20;
+/// GitHub's advice when a secondary rate limit gives no `retry-after`.
+const RATE_LIMIT_WAIT: u64 = 60;
+/// Longer waits than this fail instead of stalling the command.
+const MAX_WAIT: u64 = 300;
 
 const FILE_FIELDS: &str = "path additions deletions changeType";
 const COMMIT_FIELDS: &str = "commit { oid messageHeadline authoredDate author { user { login } } }";
+const LABEL_FIELDS: &str = "name";
+const CLOSING_FIELDS: &str = "number repository { nameWithOwner }";
+
+/// The GraphQL fields that hold one pull request or issue by number.
+const PR: &str = "pullRequest";
+const ISSUE: &str = "issue";
 
 /// Sends GraphQL queries. [`Http`] talks to GitHub; tests substitute canned
 /// responses.
 pub trait Transport {
     /// Sends one query and returns its `data`. Fails if the response reports
-    /// any error.
+    /// an error, except `NOT_FOUND`, which leaves its field null.
     fn query(&self, query: &str, variables: &Value) -> Result<Value>;
 }
 
@@ -74,74 +84,125 @@ impl Http {
             token,
         }
     }
+
+    /// One request and response. Transport failures are worth retrying.
+    fn attempt(&self, request: &Value, backoff: Duration) -> Attempt {
+        let mut response = match self
+            .agent
+            .post(ENDPOINT)
+            .header("Authorization", &format!("bearer {}", self.token))
+            .send_json(request)
+        {
+            Ok(response) => response,
+            Err(err) => return Attempt::Retry(backoff, err.to_string()),
+        };
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let mut reply = Reply {
+            status: response.status().as_u16(),
+            remaining: header("x-ratelimit-remaining"),
+            reset: header("x-ratelimit-reset"),
+            retry_after: header("retry-after").and_then(|s| s.parse().ok()),
+            body: Vec::new(),
+        };
+        match response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE)
+            .read_to_vec()
+        {
+            Ok(body) => reply.body = body,
+            Err(err) => return Attempt::Retry(backoff, format!("reading response: {err}")),
+        }
+        classify(&reply, backoff)
+    }
 }
 
 impl Transport for Http {
     fn query(&self, query: &str, variables: &Value) -> Result<Value> {
         let request = json!({ "query": query, "variables": variables });
-        for attempt in 1..=ATTEMPTS {
+        let mut attempt = 1;
+        loop {
             let backoff = Duration::from_secs(2u64.pow(attempt));
-            let last = attempt == ATTEMPTS;
-            let mut response = match self
-                .agent
-                .post(ENDPOINT)
-                .header("Authorization", &format!("bearer {}", self.token))
-                .send_json(&request)
-            {
-                Ok(response) => response,
-                Err(err) if !last => {
-                    eprintln!("github: {err}; retrying in {}s", backoff.as_secs());
-                    sleep(backoff);
-                    continue;
+            match self.attempt(&request, backoff) {
+                Attempt::Done(result) => return result,
+                Attempt::Retry(wait, why) if attempt < ATTEMPTS => {
+                    eprintln!(
+                        "github: {why}; retrying in {}s (attempt {attempt} of {ATTEMPTS})",
+                        wait.as_secs()
+                    );
+                    sleep(wait);
+                    attempt += 1;
                 }
-                Err(err) => return Err(err).context("GitHub request failed"),
-            };
-
-            let status = response.status().as_u16();
-            let header = |name: &str| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            let exhausted = header("x-ratelimit-remaining").as_deref() == Some("0");
-            let reset = header("x-ratelimit-reset");
-            let retry_after = header("retry-after").and_then(|s| s.parse::<u64>().ok());
-            let body = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE)
-                .read_to_vec()
-                .context("reading GitHub response")?;
-
-            match status {
-                200 => {
-                    let body: Value =
-                        serde_json::from_slice(&body).context("GitHub response is not JSON")?;
-                    return into_data(body);
+                Attempt::Retry(_, why) => {
+                    bail!("GitHub request failed after {ATTEMPTS} attempts: {why}")
                 }
-                502..=504 if !last => {
-                    eprintln!("github: HTTP {status}; retrying in {}s", backoff.as_secs());
-                    sleep(backoff);
-                }
-                401 => bail!("GitHub rejected the token (HTTP 401)"),
-                403 | 429 if exhausted => {
-                    let reset = reset
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .and_then(|secs| Timestamp::from_second(secs).ok())
-                        .map_or_else(|| "unknown".to_string(), |t| t.to_string());
-                    bail!("GitHub rate limit exhausted; it resets at {reset}")
-                }
-                403 | 429 if !last && retry_after.is_some_and(|secs| secs <= 120) => {
-                    let secs = retry_after.unwrap_or_default();
-                    eprintln!("github: secondary rate limit; waiting {secs}s");
-                    sleep(Duration::from_secs(secs));
-                }
-                _ => bail!("GitHub returned HTTP {status}: {}", excerpt(&body)),
             }
         }
-        bail!("GitHub request failed after {ATTEMPTS} attempts")
+    }
+}
+
+/// What came back from one HTTP request.
+struct Reply {
+    status: u16,
+    remaining: Option<String>,
+    reset: Option<String>,
+    retry_after: Option<u64>,
+    body: Vec<u8>,
+}
+
+enum Attempt {
+    Done(Result<Value>),
+    /// Wait this long, then try again.
+    Retry(Duration, String),
+}
+
+/// Decides what a reply means, following GitHub's guidance on rate limits:
+/// an exhausted quota waits for its reset; a secondary limit waits for
+/// `retry-after`, or a minute without one.
+fn classify(reply: &Reply, backoff: Duration) -> Attempt {
+    let status = reply.status;
+    let rate_limited = status == 429
+        || String::from_utf8_lossy(&reply.body)
+            .to_lowercase()
+            .contains("rate limit");
+    match status {
+        200 => Attempt::Done(
+            serde_json::from_slice(&reply.body)
+                .context("GitHub response is not JSON")
+                .and_then(into_data),
+        ),
+        500..=504 => Attempt::Retry(backoff, format!("HTTP {status}")),
+        401 => Attempt::Done(Err(anyhow!("GitHub rejected the token (HTTP 401)"))),
+        403 | 429 if reply.remaining.as_deref() == Some("0") => {
+            let reset = reply
+                .reset
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|secs| Timestamp::from_second(secs).ok())
+                .map_or_else(|| "unknown".to_string(), |t| t.to_string());
+            Attempt::Done(Err(anyhow!(
+                "GitHub rate limit exhausted; it resets at {reset}"
+            )))
+        }
+        403 | 429 if rate_limited => match reply.retry_after.unwrap_or(RATE_LIMIT_WAIT) {
+            secs if secs <= MAX_WAIT => Attempt::Retry(
+                Duration::from_secs(secs),
+                format!("secondary rate limit (HTTP {status})"),
+            ),
+            secs => Attempt::Done(Err(anyhow!(
+                "GitHub secondary rate limit; it asks to wait {secs}s"
+            ))),
+        },
+        _ => Attempt::Done(Err(anyhow!(
+            "GitHub returned HTTP {status}: {}",
+            excerpt(&reply.body)
+        ))),
     }
 }
 
@@ -155,19 +216,24 @@ fn excerpt(body: &[u8]) -> String {
 }
 
 /// The `data` of a GraphQL response, or an error listing its `errors`.
+/// `NOT_FOUND` errors are let through: the missing field is null in `data`,
+/// and the caller says which item it was.
 fn into_data(mut body: Value) -> Result<Value> {
-    if let Some(errors) = body.get("errors").and_then(Value::as_array)
-        && !errors.is_empty()
-    {
-        let messages: Vec<&str> = errors
-            .iter()
-            .map(|e| {
-                e.get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(no message)")
-            })
-            .collect();
-        bail!("GitHub GraphQL error: {}", messages.join("; "));
+    let fatal: Vec<String> = body
+        .get("errors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
+        .map(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("(no message)")
+                .to_string()
+        })
+        .collect();
+    if !fatal.is_empty() {
+        bail!("GitHub GraphQL error: {}", fatal.join("; "));
     }
     match body.get_mut("data").map(Value::take) {
         Some(data) if !data.is_null() => Ok(data),
@@ -205,22 +271,38 @@ impl<T: Transport> GitHub<T> {
     }
 
     /// Fetches the given issues and pull requests, each complete with every
-    /// file and commit. Returns them in the order given.
+    /// label, closing reference, file and commit GitHub lists. Returns them
+    /// in the order given.
     pub fn items(&self, numbers: &[u64]) -> Result<Vec<Item>> {
         let mut items = Vec::with_capacity(numbers.len());
         for batch in numbers.chunks(BATCH) {
-            let data = self.query(&batch_query(batch), json!({}))?;
-            for number in batch {
+            let fetched = self.batch(batch).with_context(|| {
+                format!(
+                    "fetching the batch starting at #{} ({} of {} items fetched before it)",
+                    batch[0],
+                    items.len(),
+                    numbers.len()
+                )
+            })?;
+            items.extend(fetched);
+        }
+        Ok(items)
+    }
+
+    fn batch(&self, numbers: &[u64]) -> Result<Vec<Item>> {
+        let data = self.query(&batch_query(numbers), json!({}))?;
+        numbers
+            .iter()
+            .map(|number| {
                 let raw = data
                     .pointer(&format!("/repository/n{number}"))
                     .filter(|v| !v.is_null())
                     .with_context(|| format!("#{number} not found"))?;
-                let raw: RawItem = RawItem::deserialize(raw)
+                let raw = RawItem::deserialize(raw)
                     .with_context(|| format!("unexpected shape for #{number}"))?;
-                items.push(self.complete(raw)?);
-            }
-        }
-        Ok(items)
+                self.complete(raw)
+            })
+            .collect()
     }
 
     fn query(&self, query: &str, mut variables: Value) -> Result<Value> {
@@ -240,21 +322,37 @@ impl<T: Transport> GitHub<T> {
         format!("{}/{}", self.owner, self.name)
     }
 
-    /// Converts a raw item, fetching files and commits past the first page.
+    /// Converts a raw item, fetching every connection past its first page.
     fn complete(&self, raw: RawItem) -> Result<Item> {
         let pr = match raw {
-            RawItem::Issue(issue) => return Ok(RawIssue::into_item(*issue, self.repo())),
+            RawItem::Issue(issue) => {
+                let mut issue = *issue;
+                let labels = self.rest_of(
+                    issue.number,
+                    ISSUE,
+                    "labels",
+                    LABEL_FIELDS,
+                    issue.labels.take(),
+                )?;
+                return Ok(issue.into_item(self.repo(), labels));
+            }
             RawItem::PullRequest(pr) => *pr,
         };
-        let files = match pr.files {
-            Some(page) => self.rest_of(pr.number, "files", FILE_FIELDS, page)?,
-            None => Vec::new(),
-        };
+        let number = pr.number;
+        let labels = self.rest_of(number, PR, "labels", LABEL_FIELDS, pr.labels)?;
+        let closes = self.rest_of(
+            number,
+            PR,
+            "closingIssuesReferences",
+            CLOSING_FIELDS,
+            pr.closing_issues_references,
+        )?;
+        let files = self.rest_of(number, PR, "files", FILE_FIELDS, pr.files)?;
         let commit_count = pr.commits.total_count.unwrap_or_default();
-        let commits = self.rest_of(pr.number, "commits", COMMIT_FIELDS, pr.commits)?;
+        let commits = self.rest_of(number, PR, "commits", COMMIT_FIELDS, Some(pr.commits))?;
         Ok(Item {
             repo: self.repo(),
-            number: pr.number,
+            number,
             kind: ItemKind::Change,
             url: pr.url,
             title: pr.title,
@@ -265,9 +363,7 @@ impl<T: Transport> GitHub<T> {
             created_at: pr.created_at,
             updated_at: pr.updated_at,
             closed_at: pr.closed_at,
-            labels: flat(pr.labels.and_then(|l| l.nodes))
-                .map(|l| l.name)
-                .collect(),
+            labels: labels.into_iter().map(|l| l.name).collect(),
             thumbs_up: pr.thumbs_up.total_count,
             comment_count: pr.comments.total_count,
             change: Some(Change {
@@ -287,7 +383,8 @@ impl<T: Transport> GitHub<T> {
                     .into_iter()
                     .map(|c| c.commit.into_commit())
                     .collect(),
-                closes: flat(pr.closing_issues_references.and_then(|r| r.nodes))
+                closes: closes
+                    .into_iter()
                     .map(|r| ItemRef {
                         repo: r.repository.name_with_owner,
                         number: r.number,
@@ -297,27 +394,39 @@ impl<T: Transport> GitHub<T> {
         })
     }
 
-    /// Every node of a pull request's connection, starting from its first
-    /// page and following `endCursor` until the last.
+    /// Every node of an item's connection: its first page, then each later
+    /// page by `endCursor`. `object` is [`PR`] or [`ISSUE`].
     fn rest_of<N: DeserializeOwned>(
         &self,
         number: u64,
+        object: &str,
         connection: &str,
         fields: &str,
-        first: Page<N>,
+        first: Option<Page<N>>,
     ) -> Result<Vec<N>> {
+        let Some(first) = first else {
+            return Ok(Vec::new());
+        };
         let mut nodes: Vec<N> = flat(first.nodes).collect();
         let mut info = first.page_info;
         while info.has_next_page {
-            let variables = json!({ "number": number, "after": info.end_cursor });
-            let data = self.query(&follow_up_query(connection, fields), variables)?;
+            // A missing or repeated cursor would ask for the same page again
+            // forever.
+            let cursor = info.end_cursor.take().with_context(|| {
+                format!("#{number}: GitHub says {connection} has more pages but gave no cursor")
+            })?;
+            let variables = json!({ "number": number, "after": cursor });
+            let data = self.query(&follow_up_query(object, connection, fields), variables)?;
             let page = data
-                .pointer(&format!("/repository/pullRequest/{connection}"))
+                .pointer(&format!("/repository/{object}/{connection}"))
                 .with_context(|| format!("#{number}: no {connection} in follow-up page"))?;
-            let page: Page<N> = Page::deserialize(page)
+            let page = Page::deserialize(page)
                 .with_context(|| format!("#{number}: unexpected {connection} page"))?;
             nodes.extend(flat(page.nodes));
             info = page.page_info;
+            if info.has_next_page && info.end_cursor.as_deref() == Some(cursor.as_str()) {
+                bail!("#{number}: the {connection} cursor did not advance");
+            }
         }
         Ok(nodes)
     }
@@ -327,7 +436,15 @@ fn flat<N>(nodes: Option<Vec<Option<N>>>) -> impl Iterator<Item = N> {
     nodes.into_iter().flatten().flatten()
 }
 
+/// A connection's first page, selecting `fields` on each node.
+fn first_page(connection: &str, fields: &str, extra: &str) -> String {
+    format!(
+        "{connection}(first: 100) {{ {extra}pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }}"
+    )
+}
+
 fn fragments() -> String {
+    let labels = first_page("labels", LABEL_FIELDS, "");
     format!(
         "fragment Pr on PullRequest {{
   number title body url state isDraft createdAt updatedAt closedAt mergedAt
@@ -337,19 +454,22 @@ fn fragments() -> String {
   additions deletions changedFiles
   thumbsUp: reactions(content: THUMBS_UP) {{ totalCount }}
   comments {{ totalCount }}
-  labels(first: 100) {{ nodes {{ name }} }}
-  closingIssuesReferences(first: 100) {{ nodes {{ number repository {{ nameWithOwner }} }} }}
-  files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {FILE_FIELDS} }} }}
-  commits(first: 100) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ {COMMIT_FIELDS} }} }}
+  {labels}
+  {closing}
+  {files}
+  {commits}
 }}
 fragment Issue on Issue {{
   number title body url state stateReason createdAt updatedAt closedAt
   author {{ login }}
   thumbsUp: reactions(content: THUMBS_UP) {{ totalCount }}
   comments {{ totalCount }}
-  labels(first: 100) {{ nodes {{ name }} }}
+  {labels}
 }}
-"
+",
+        closing = first_page("closingIssuesReferences", CLOSING_FIELDS, ""),
+        files = first_page("files", FILE_FIELDS, ""),
+        commits = first_page("commits", COMMIT_FIELDS, "totalCount "),
     )
 }
 
@@ -369,12 +489,12 @@ fn batch_query(numbers: &[u64]) -> String {
     query
 }
 
-fn follow_up_query(connection: &str, fields: &str) -> String {
+fn follow_up_query(object: &str, connection: &str, fields: &str) -> String {
     format!(
         "query($owner: String!, $name: String!, $number: Int!, $after: String) {{
   rateLimit {{ cost remaining }}
   repository(owner: $owner, name: $name) {{
-    pullRequest(number: $number) {{
+    {object}(number: $number) {{
       {connection}(first: 100, after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }}
     }}
   }}
@@ -416,8 +536,8 @@ struct RawPr {
     changed_files: u64,
     thumbs_up: Count,
     comments: Count,
-    labels: Option<Nodes<Label>>,
-    closing_issues_references: Option<Nodes<RawRef>>,
+    labels: Option<Page<Label>>,
+    closing_issues_references: Option<Page<RawRef>>,
     files: Option<Page<RawFile>>,
     commits: Page<RawCommitNode>,
 }
@@ -437,11 +557,12 @@ struct RawIssue {
     author: Option<Login>,
     thumbs_up: Count,
     comments: Count,
-    labels: Option<Nodes<Label>>,
+    labels: Option<Page<Label>>,
 }
 
 impl RawIssue {
-    fn into_item(self, repo: String) -> Item {
+    /// `labels` is the complete list, fetched past the first page.
+    fn into_item(self, repo: String, labels: Vec<Label>) -> Item {
         Item {
             repo,
             number: self.number,
@@ -455,9 +576,7 @@ impl RawIssue {
             created_at: self.created_at,
             updated_at: self.updated_at,
             closed_at: self.closed_at,
-            labels: flat(self.labels.and_then(|l| l.nodes))
-                .map(|l| l.name)
-                .collect(),
+            labels: labels.into_iter().map(|l| l.name).collect(),
             thumbs_up: self.thumbs_up.total_count,
             comment_count: self.comments.total_count,
             change: None,
@@ -498,11 +617,6 @@ struct NameWithOwner {
 #[serde(rename_all = "camelCase")]
 struct Count {
     total_count: u64,
-}
-
-#[derive(Deserialize)]
-struct Nodes<N> {
-    nodes: Option<Vec<Option<N>>>,
 }
 
 #[derive(Deserialize)]
@@ -648,15 +762,24 @@ mod tests {
         }})
     }
 
-    fn page(has_next: bool, cursor: &str, nodes: Vec<Value>) -> Value {
+    fn page(has_next: bool, cursor: Option<&str>, nodes: Vec<Value>) -> Value {
         json!({ "pageInfo": { "hasNextPage": has_next, "endCursor": cursor }, "nodes": nodes })
+    }
+
+    /// A last page: no more after it.
+    fn only(nodes: Vec<Value>) -> Value {
+        page(false, Some("end"), nodes)
     }
 
     /// A first page of commits, which also carries the total.
     fn commits(total: u64, has_next: bool, cursor: &str, nodes: Vec<Value>) -> Value {
-        let mut page = page(has_next, cursor, nodes);
+        let mut page = page(has_next, Some(cursor), nodes);
         page["totalCount"] = json!(total);
         page
+    }
+
+    fn closing(number: u64) -> Value {
+        json!({ "number": number, "repository": { "nameWithOwner": "o/n" } })
     }
 
     fn pr(number: u64, changed_files: u64, files: Value, commits: Value) -> Value {
@@ -673,16 +796,14 @@ mod tests {
             "headRepository": { "nameWithOwner": "someone/n" },
             "additions": 266, "deletions": 6, "changedFiles": changed_files,
             "thumbsUp": { "totalCount": 2 }, "comments": { "totalCount": 5 },
-            "labels": { "nodes": [{ "name": "autograd" }, null] },
-            "closingIssuesReferences": { "nodes": [
-                { "number": 2168, "repository": { "nameWithOwner": "o/n" } }
-            ]},
+            "labels": only(vec![json!({ "name": "autograd" }), Value::Null]),
+            "closingIssuesReferences": only(vec![closing(2168)]),
             "files": files,
             "commits": commits,
         })
     }
 
-    fn issue(number: u64) -> Value {
+    fn issue(number: u64, labels: Value) -> Value {
         json!({
             "__typename": "Issue",
             "number": number, "title": "AMD support", "body": "",
@@ -692,7 +813,7 @@ mod tests {
             "closedAt": "2026-11-01T00:00:00Z",
             "author": null,
             "thumbsUp": { "totalCount": 60 }, "comments": { "totalCount": 12 },
-            "labels": { "nodes": [] },
+            "labels": labels,
         })
     }
 
@@ -704,10 +825,10 @@ mod tests {
                 "n4059": pr(
                     4059,
                     1,
-                    page(false, "f1", vec![file("candle-nn/src/ops.rs", "MODIFIED")]),
+                    only(vec![file("candle-nn/src/ops.rs", "MODIFIED")]),
                     commits(2, false, "c1", vec![commit("aaa", Some("someone")), commit("bbb", None)]),
                 ),
-                "n346": issue(346),
+                "n346": issue(346, only(vec![json!({ "name": "enhancement" })])),
             }
         })]);
         let github = GitHub::new(&canned, "o", "n");
@@ -743,6 +864,7 @@ mod tests {
         );
         assert_eq!(issue.state_reason.as_deref(), Some("not_planned"));
         assert_eq!((issue.author.as_deref(), issue.thumbs_up), (None, 60));
+        assert_eq!(issue.labels, ["enhancement"]);
         assert!(issue.change.is_none());
 
         assert_eq!(
@@ -767,14 +889,14 @@ mod tests {
             json!({ "repository": { "n3668": pr(
                 3668,
                 3,
-                page(true, "f1", vec![file("a.rs", "ADDED")]),
+                page(true, Some("f1"), vec![file("a.rs", "ADDED")]),
                 commits(2, true, "c1", vec![commit("c-one", None)]),
             )}}),
             json!({ "repository": { "pullRequest": { "files":
-                page(false, "f2", vec![file("b.rs", "RENAMED"), file("c.rs", "DELETED")])
+                only(vec![file("b.rs", "RENAMED"), file("c.rs", "DELETED")])
             }}}),
             json!({ "repository": { "pullRequest": { "commits":
-                page(false, "c2", vec![commit("c-two", None)])
+                only(vec![commit("c-two", None)])
             }}}),
         ]);
         let github = GitHub::new(&canned, "o", "n");
@@ -797,12 +919,78 @@ mod tests {
     }
 
     #[test]
+    fn follows_closing_reference_and_issue_label_pages() {
+        let mut long = pr(4082, 1, only(vec![]), commits(0, false, "c", vec![]));
+        long["closingIssuesReferences"] = page(true, Some("r1"), vec![closing(1)]);
+        let canned = Canned::new([
+            json!({ "repository": {
+                "n4082": long,
+                "n7": issue(7, page(true, Some("l1"), vec![json!({ "name": "bug" })])),
+            }}),
+            json!({ "repository": { "pullRequest": { "closingIssuesReferences":
+                only(vec![closing(2)])
+            }}}),
+            json!({ "repository": { "issue": { "labels":
+                only(vec![json!({ "name": "cuda" })])
+            }}}),
+        ]);
+        let items = GitHub::new(&canned, "o", "n").items(&[4082, 7]).unwrap();
+        let closes: Vec<u64> = items[0]
+            .change
+            .as_ref()
+            .unwrap()
+            .closes
+            .iter()
+            .map(|r| r.number)
+            .collect();
+        assert_eq!(closes, [1, 2]);
+        assert_eq!(items[1].labels, ["bug", "cuda"]);
+        let asked = canned.asked.borrow();
+        assert!(
+            asked[2].0.contains("issue(number: $number)"),
+            "{}",
+            asked[2].0
+        );
+    }
+
+    #[test]
+    fn a_page_without_a_cursor_stops_instead_of_looping() {
+        let canned = Canned::new([json!({ "repository": { "n1": pr(
+            1,
+            1,
+            page(true, None, vec![file("a.rs", "ADDED")]),
+            commits(0, false, "c", vec![]),
+        )}})]);
+        let err = GitHub::new(&canned, "o", "n").items(&[1]).unwrap_err();
+        assert!(format!("{err:#}").contains("gave no cursor"), "{err:#}");
+        assert_eq!(canned.asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_cursor_that_does_not_advance_stops_instead_of_looping() {
+        let canned = Canned::new([
+            json!({ "repository": { "n1": pr(
+                1,
+                2,
+                page(true, Some("same"), vec![file("a.rs", "ADDED")]),
+                commits(0, false, "c", vec![]),
+            )}}),
+            json!({ "repository": { "pullRequest": { "files":
+                page(true, Some("same"), vec![file("b.rs", "ADDED")])
+            }}}),
+        ]);
+        let err = GitHub::new(&canned, "o", "n").items(&[1]).unwrap_err();
+        assert!(format!("{err:#}").contains("did not advance"), "{err:#}");
+        assert_eq!(canned.asked.borrow().len(), 2);
+    }
+
+    #[test]
     fn a_capped_commit_list_is_marked_truncated() {
         // GitHub stops listing a PR's commits at 250, with no next page.
         let canned = Canned::new([json!({ "repository": { "n4110": pr(
             4110,
             1,
-            page(false, "f1", vec![file("a.rs", "ADDED")]),
+            only(vec![file("a.rs", "ADDED")]),
             commits(287, false, "c1", vec![commit("only", None)]),
         )}})]);
         let items = GitHub::new(&canned, "o", "n").items(&[4110]).unwrap();
@@ -812,17 +1000,43 @@ mod tests {
     }
 
     #[test]
-    fn missing_item_is_an_error() {
-        let canned = Canned::new([json!({ "repository": { "n1": null } })]);
-        let err = GitHub::new(&canned, "o", "n").items(&[1]).unwrap_err();
-        assert_eq!(err.to_string(), "#1 not found");
+    fn missing_item_is_named() {
+        // GitHub reports a missing number as NOT_FOUND beside partial data;
+        // `into_data` lets that through so `items` can name the number.
+        let data = into_data(json!({
+            "data": { "repository": { "n999999": null } },
+            "errors": [{
+                "type": "NOT_FOUND",
+                "path": ["repository", "n999999"],
+                "message": "Could not resolve to an issue or pull request with the number of 999999."
+            }]
+        }))
+        .unwrap();
+        let canned = Canned::new([data]);
+        let err = GitHub::new(&canned, "o", "n").items(&[999999]).unwrap_err();
+        assert!(format!("{err:#}").contains("#999999 not found"), "{err:#}");
     }
 
     #[test]
-    fn graphql_errors_fail_the_query() {
+    fn a_failed_batch_says_how_far_it_got() {
+        let first: serde_json::Map<String, Value> = (1..=10)
+            .map(|n| (format!("n{n}"), issue(n, only(vec![]))))
+            .collect();
+        let canned = Canned::new([json!({ "repository": first })]);
+        let numbers: Vec<u64> = (1..=11).collect();
+        let err = GitHub::new(&canned, "o", "n").items(&numbers).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("batch starting at #11 (10 of 11 items fetched before it)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn graphql_errors_other_than_not_found_fail_the_query() {
         let err = into_data(json!({
             "data": null,
-            "errors": [{ "message": "Could not resolve" }, { "message": "Timeout" }]
+            "errors": [{ "message": "Could not resolve" }, { "type": "NOT_FOUND", "message": "gone" }, { "message": "Timeout" }]
         }))
         .unwrap_err();
         assert_eq!(
@@ -833,5 +1047,83 @@ mod tests {
             into_data(json!({ "data": { "a": 1 } })).unwrap(),
             json!({ "a": 1 })
         );
+    }
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            remaining: None,
+            reset: None,
+            retry_after: None,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn retry_wait(attempt: Attempt) -> Option<u64> {
+        match attempt {
+            Attempt::Retry(wait, _) => Some(wait.as_secs()),
+            Attempt::Done(_) => None,
+        }
+    }
+
+    fn error(attempt: Attempt) -> String {
+        match attempt {
+            Attempt::Done(Err(err)) => err.to_string(),
+            Attempt::Done(Ok(_)) => panic!("expected an error"),
+            Attempt::Retry(..) => panic!("expected no retry"),
+        }
+    }
+
+    const BACKOFF: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn server_errors_are_retried_with_backoff() {
+        for status in [500, 502, 503, 504] {
+            assert_eq!(
+                retry_wait(classify(&reply(status, ""), BACKOFF)),
+                Some(2),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_rate_limit_waits_a_minute_without_retry_after() {
+        let limited = reply(
+            403,
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+        );
+        assert_eq!(retry_wait(classify(&limited, BACKOFF)), Some(60));
+
+        let mut told = reply(429, "");
+        told.retry_after = Some(5);
+        assert_eq!(retry_wait(classify(&told, BACKOFF)), Some(5));
+
+        told.retry_after = Some(3600);
+        assert!(error(classify(&told, BACKOFF)).contains("asks to wait 3600s"));
+    }
+
+    #[test]
+    fn permission_errors_and_exhausted_quota_are_not_retried() {
+        let forbidden = reply(
+            403,
+            r#"{"message":"Resource not accessible by integration"}"#,
+        );
+        assert!(error(classify(&forbidden, BACKOFF)).contains("HTTP 403"));
+
+        let mut exhausted = reply(403, r#"{"message":"API rate limit exceeded"}"#);
+        exhausted.remaining = Some("0".into());
+        exhausted.reset = Some("1795000000".into());
+        assert!(error(classify(&exhausted, BACKOFF)).contains("resets at 2026-"));
+
+        assert!(error(classify(&reply(401, ""), BACKOFF)).contains("rejected the token"));
+    }
+
+    #[test]
+    fn a_good_reply_yields_its_data() {
+        match classify(&reply(200, r#"{"data":{"ok":true}}"#), BACKOFF) {
+            Attempt::Done(Ok(data)) => assert_eq!(data, json!({ "ok": true })),
+            _ => panic!("expected data"),
+        }
     }
 }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use contribution_impact_ranking::config::{Config, Repository};
 use contribution_impact_ranking::fixtures::Fixture;
@@ -72,15 +72,10 @@ fn main() -> Result<ExitCode> {
     }
 }
 
-fn record_fixtures(target: &Path, out: &Path, mut numbers: Vec<u64>) -> Result<ExitCode> {
+fn record_fixtures(target: &Path, out: &Path, numbers: Vec<u64>) -> Result<ExitCode> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
-    if numbers.is_empty() {
-        numbers = Fixture::numbers_in(out)
-            .context("no numbers given, and no existing fixture to re-record")?;
-    }
-    numbers.sort_unstable();
-    numbers.dedup();
+    let numbers = Fixture::numbers_to_record(out, &format!("{owner}/{name}"), numbers)?;
 
     let github = GitHub::new(Http::new(github::token()?), owner, name);
     let items = github.items(&numbers)?;

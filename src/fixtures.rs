@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -38,24 +38,66 @@ impl Fixture {
         self.items.iter().find(|item| item.number == number)
     }
 
-    /// The item numbers in a fixture file, read without the full schema, so
-    /// a fixture can be re-recorded after `Item` changes shape.
-    pub fn numbers_in(path: &Path) -> Result<Vec<u64>> {
+    /// Which numbers to record into `out` for `repository`: the ones given,
+    /// or, when none are, the ones already in `out`. Refuses to overwrite a
+    /// fixture recorded from a different repository.
+    pub fn numbers_to_record(
+        out: &Path,
+        repository: &str,
+        mut numbers: Vec<u64>,
+    ) -> Result<Vec<u64>> {
+        let existing = if out.exists() {
+            Some(Recorded::peek(out)?)
+        } else {
+            None
+        };
+        if let Some(existing) = &existing
+            && existing.repository != repository
+        {
+            bail!(
+                "{} holds items from {}, not {repository}; choose another --out",
+                out.display(),
+                existing.repository
+            );
+        }
+        if numbers.is_empty() {
+            numbers = existing
+                .context("no numbers given, and no existing fixture to re-record")?
+                .numbers;
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Ok(numbers)
+    }
+}
+
+/// What a fixture file holds, read without the full schema, so a fixture
+/// can be re-recorded after `Item` changes shape.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recorded {
+    pub repository: String,
+    pub numbers: Vec<u64>,
+}
+
+impl Recorded {
+    pub fn peek(path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Loose {
+            repository: String,
+            items: Vec<LooseItem>,
+        }
+        #[derive(Deserialize)]
+        struct LooseItem {
+            number: u64,
+        }
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let value: serde_json::Value =
+        let loose: Loose =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        value
-            .get("items")
-            .and_then(|items| items.as_array())
-            .with_context(|| format!("{}: no `items` list", path.display()))?
-            .iter()
-            .map(|item| {
-                item.get("number")
-                    .and_then(|n| n.as_u64())
-                    .with_context(|| format!("{}: an item has no `number`", path.display()))
-            })
-            .collect()
+        Ok(Self {
+            repository: loose.repository,
+            numbers: loose.items.into_iter().map(|item| item.number).collect(),
+        })
     }
 }
 
@@ -85,6 +127,56 @@ pub fn to_ascii_json<T: Serialize>(value: &T) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixture file in an older shape: extra and missing fields beyond
+    /// `repository` and the item numbers must not matter.
+    fn old_fixture(dir: &Path, repository: &str) -> std::path::PathBuf {
+        let path = dir.join("f.json");
+        let text = format!(
+            r#"{{"repository":"{repository}","recorded_at":"2026-11-26T00:00:00Z",
+               "items":[{{"number":3668,"gone":true}},{{"number":344}}]}}"#
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn re_records_the_numbers_already_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = old_fixture(dir.path(), "huggingface/candle");
+        let numbers = Fixture::numbers_to_record(&out, "huggingface/candle", vec![]).unwrap();
+        assert_eq!(numbers, [344, 3668]);
+    }
+
+    #[test]
+    fn given_numbers_are_sorted_and_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("new.json");
+        let numbers = Fixture::numbers_to_record(&out, "o/n", vec![5, 1, 5]).unwrap();
+        assert_eq!(numbers, [1, 5]);
+    }
+
+    #[test]
+    fn refuses_to_overwrite_another_repositorys_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = old_fixture(dir.path(), "huggingface/candle");
+        for numbers in [vec![], vec![1]] {
+            let err = Fixture::numbers_to_record(&out, "other/repo", numbers).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("holds items from huggingface/candle, not other/repo"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_to_record_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.json");
+        let err = Fixture::numbers_to_record(&absent, "o/n", vec![]).unwrap_err();
+        assert!(err.to_string().contains("no numbers given"), "{err}");
+    }
 
     #[test]
     fn escapes_everything_outside_printable_ascii() {
