@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use globset::{GlobBuilder, GlobMatcher};
+use regex::Regex;
 use serde::Deserialize;
 
 use crate::repo::Tree;
@@ -24,9 +25,10 @@ pub struct Config {
     /// End point kinds (e.g. `models`, `examples`, `backends`): the units
     /// blast radius is counted in.
     pub endpoints: BTreeMap<String, EndpointKind>,
-    /// Contribution types assigned by path rules.
+    /// Contribution types. Each has one or more rules, and applies when any
+    /// of them matches.
     #[serde(default)]
-    pub types: BTreeMap<String, TypeRule>,
+    pub types: BTreeMap<String, Vec<TypeRule>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,19 +49,28 @@ pub struct EndpointKind {
     pub exclude: Vec<String>,
 }
 
+/// One way for a type to apply. It matches when every condition it sets
+/// holds, and it must set at least one: `paths`, `adds` or `title`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypeRule {
+    /// How `paths` must match the changed files; required with `paths`.
     #[serde(rename = "match")]
-    pub match_mode: MatchMode,
+    pub match_mode: Option<MatchMode>,
+    #[serde(default)]
     pub paths: Vec<String>,
+    /// The status the files matching `paths` must have.
     #[serde(default)]
     pub files: FileStatus,
-    /// With `match = "all"`: paths a PR may also change, with any status.
-    /// Takes precedence over `paths`, so a file matching both is not held to
-    /// `files`.
+    /// The change adds an end point of this kind: one the base tree lacks.
+    pub adds: Option<String>,
+    /// Files a change may also touch. With `match = "all"` they need not
+    /// match `paths` (and take precedence, so they are not held to
+    /// `files`); with `adds` they are not reported as also changed.
     #[serde(default)]
     pub allow_edits: Vec<String>,
+    /// A regular expression the title must match.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -149,26 +160,19 @@ impl Config {
             if rule.paths.is_empty() {
                 problems.push(problem(format!("{at}.paths"), "is empty"));
             }
-            let found = resolve(&all, &include, &exclude);
+            let found = resolve(&all, &EndpointMatcher { include, exclude });
             if found.is_empty() && !included.is_empty() {
                 problems.push(problem(at, "every match is excluded"));
             }
             endpoints.insert(kind.clone(), found);
         }
 
-        for (name, rule) in &self.types {
-            let at = format!("types.{name}");
-            compile_all(&at, "paths", &rule.paths, anywhere, NOTHING, &mut problems);
-            let allow = &rule.allow_edits;
-            compile_all(&at, "allow_edits", allow, anywhere, NOTHING, &mut problems);
-            if rule.paths.is_empty() {
-                problems.push(problem(format!("{at}.paths"), "is empty"));
+        for (name, rules) in &self.types {
+            if rules.is_empty() {
+                problems.push(problem(format!("types.{name}"), "has no rules"));
             }
-            if !rule.allow_edits.is_empty() && rule.match_mode == MatchMode::Any {
-                problems.push(problem(
-                    format!("{at}.allow_edits"),
-                    "only applies with match = \"all\"",
-                ));
+            for (i, rule) in rules.iter().enumerate() {
+                self.check_rule(&format!("types.{name}[{i}]"), rule, anywhere, &mut problems);
             }
         }
 
@@ -178,6 +182,123 @@ impl Config {
             Err(problems)
         }
     }
+
+    fn check_rule(
+        &self,
+        at: &str,
+        rule: &TypeRule,
+        anywhere: Option<&[&str]>,
+        problems: &mut Vec<Problem>,
+    ) {
+        compile_all(at, "paths", &rule.paths, anywhere, NOTHING, problems);
+        compile_all(
+            at,
+            "allow_edits",
+            &rule.allow_edits,
+            anywhere,
+            NOTHING,
+            problems,
+        );
+        match (rule.match_mode, rule.paths.is_empty()) {
+            (Some(_), true) => problems.push(problem(format!("{at}.paths"), "is empty")),
+            (None, false) => {
+                problems.push(problem(format!("{at}.match"), "is required with `paths`"))
+            }
+            (None, true) if rule.files != FileStatus::Any => {
+                problems.push(problem(format!("{at}.files"), "only applies with `paths`"));
+            }
+            _ => {}
+        }
+        if !rule.allow_edits.is_empty()
+            && rule.match_mode != Some(MatchMode::All)
+            && rule.adds.is_none()
+        {
+            problems.push(problem(
+                format!("{at}.allow_edits"),
+                "only applies with match = \"all\" or `adds`",
+            ));
+        }
+        if let Some(kind) = &rule.adds
+            && !self.endpoints.contains_key(kind)
+        {
+            problems.push(problem(
+                format!("{at}.adds"),
+                format!("`{kind}` is not an end point kind"),
+            ));
+        }
+        if let Some(title) = &rule.title
+            && let Err(err) = title_regex(title)
+        {
+            problems.push(problem(format!("{at}.title"), err));
+        }
+        if rule.match_mode.is_none()
+            && rule.paths.is_empty()
+            && rule.adds.is_none()
+            && rule.title.is_none()
+        {
+            problems.push(problem(
+                at,
+                "sets no condition; give `paths`, `adds` or `title`",
+            ));
+        }
+    }
+}
+
+/// Finds the end point a path belongs to, by the same rules [`Config::check`]
+/// resolves them with.
+#[derive(Debug, Clone)]
+pub struct EndpointMatcher {
+    include: Vec<GlobMatcher>,
+    exclude: Vec<GlobMatcher>,
+}
+
+impl EndpointMatcher {
+    pub fn new(kind: &EndpointKind) -> Result<Self> {
+        Ok(Self {
+            include: globs(&kind.paths)?,
+            exclude: globs(&kind.exclude)?,
+        })
+    }
+
+    /// The end point containing `path`: the outermost of `path` and its
+    /// ancestors that `paths` matches. `None` if there is none, or if one of
+    /// them is excluded first.
+    pub fn endpoint_of<'a>(&self, path: &'a str) -> Option<&'a str> {
+        for prefix in ancestors(path).chain([path]) {
+            if any_match(&self.exclude, prefix) {
+                return None;
+            }
+            if any_match(&self.include, prefix) {
+                return Some(prefix);
+            }
+        }
+        None
+    }
+}
+
+/// Compiles patterns that [`Config::check`] has accepted.
+pub fn globs(patterns: &[String]) -> Result<Vec<GlobMatcher>> {
+    patterns
+        .iter()
+        .map(|pattern| compile(pattern).map_err(|err| anyhow!("`{pattern}` {err}")))
+        .collect()
+}
+
+pub fn any_match(globs: &[GlobMatcher], path: &str) -> bool {
+    globs.iter().any(|glob| glob.is_match(path))
+}
+
+/// Compiles a `title` pattern. Errors are one line: the regex crate's own
+/// message draws a caret diagram over several.
+pub fn title_regex(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|err| {
+        let message = err.to_string();
+        let last = message.lines().last().unwrap_or_default();
+        format!(
+            "is not a valid regular expression: {}",
+            last.trim_start_matches("error: ")
+        )
+    })
 }
 
 const NOTHING: &str = "matches nothing";
@@ -238,28 +359,14 @@ fn compile(pattern: &str) -> Result<GlobMatcher, String> {
         .map_err(|err| format!("is not a valid glob: {}", err.kind()))
 }
 
-/// The entries matched by `include`, keeping only the outermost: anything
-/// inside a kept directory belongs to it. Excluding a directory excludes
-/// everything inside it.
-fn resolve(entries: &[&str], include: &[GlobMatcher], exclude: &[GlobMatcher]) -> Vec<String> {
-    let mut kept = BTreeSet::new();
-    let mut excluded = BTreeSet::new();
-    // `entries` is sorted, so every directory comes before its contents.
-    for &entry in entries {
-        if ancestors(entry).any(|dir| kept.contains(dir) || excluded.contains(dir)) {
-            continue;
-        }
-        if any_match(exclude, entry) {
-            excluded.insert(entry);
-        } else if any_match(include, entry) {
-            kept.insert(entry);
-        }
-    }
-    kept.into_iter().map(String::from).collect()
-}
-
-fn any_match(globs: &[GlobMatcher], path: &str) -> bool {
-    globs.iter().any(|glob| glob.is_match(path))
+/// The end points among `entries`: each entry that is its own end point,
+/// rather than inside another one or excluded.
+fn resolve(entries: &[&str], matcher: &EndpointMatcher) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|&&entry| matcher.endpoint_of(entry) == Some(entry))
+        .map(|&entry| entry.to_string())
+        .collect()
 }
 
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
@@ -344,7 +451,7 @@ mod tests {
             [endpoints.models]
             paths = [\"model/*\", \"models/*\"]
             exclude = [\"models/gone.rs\"]
-            [types.autograd]
+            [[types.autograd]]
             match = \"any\"
             paths = [\"core/src/backprop.rs\", \"core/src/backprops.rs\"]"
         ))
@@ -354,7 +461,7 @@ mod tests {
             [
                 "endpoints.models.paths[0]",
                 "endpoints.models.exclude[0]",
-                "types.autograd.paths[1]",
+                "types.autograd[0].paths[1]",
             ]
         );
         assert_eq!(problems[0].message, "`model/*` matches nothing");
@@ -390,19 +497,80 @@ mod tests {
     }
 
     #[test]
-    fn allow_edits_requires_match_all() {
+    fn allow_edits_requires_match_all_or_adds() {
         let problems = check(&format!(
             "{HEADER}
             [endpoints.models]
             paths = [\"models/*\"]
-            [types.model-add]
+            [[types.model-add]]
+            adds = \"models\"
+            allow_edits = [\"models/mod.rs\"]
+            [[types.model-add]]
             match = \"any\"
             files = \"new\"
             paths = [\"models/**\"]
             allow_edits = [\"models/mod.rs\"]"
         ))
         .unwrap_err();
-        assert_eq!(locations(&problems), ["types.model-add.allow_edits"]);
+        assert_eq!(locations(&problems), ["types.model-add[1].allow_edits"]);
+    }
+
+    #[test]
+    fn rule_conditions_are_checked() {
+        let problems = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/*\"]
+            [[types.a]]
+            adds = \"modles\"
+            [[types.a]]
+            title = \"(unclosed\"
+            [[types.b]]
+            paths = [\"models/**\"]
+            [[types.b]]
+            files = \"new\"
+            [types]
+            c = []"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            locations(&problems),
+            [
+                "types.a[0].adds",
+                "types.a[1].title",
+                "types.b[0].match",
+                "types.b[1].files",
+                "types.b[1]",
+                "types.c",
+            ]
+        );
+        assert_eq!(problems[0].message, "`modles` is not an end point kind");
+        assert_eq!(
+            problems[1].message,
+            "is not a valid regular expression: unclosed group"
+        );
+    }
+
+    #[test]
+    fn endpoint_of_agrees_with_check() {
+        let kind = EndpointKind {
+            paths: vec!["models/**".into()],
+            exclude: vec!["models/mod.rs".into(), "models/whisper/audio.rs".into()],
+        };
+        let matcher = EndpointMatcher::new(&kind).unwrap();
+        assert_eq!(
+            matcher.endpoint_of("models/llama.rs"),
+            Some("models/llama.rs")
+        );
+        // Inside a matched directory, the outermost match wins, even over an
+        // exclude below it.
+        assert_eq!(
+            matcher.endpoint_of("models/whisper/audio.rs"),
+            Some("models/whisper")
+        );
+        assert_eq!(matcher.endpoint_of("models/new/mod.rs"), Some("models/new"));
+        assert_eq!(matcher.endpoint_of("models/mod.rs"), None);
+        assert_eq!(matcher.endpoint_of("core/src/backprop.rs"), None);
     }
 
     #[test]
@@ -411,14 +579,14 @@ mod tests {
             "{HEADER}
             [endpoints.models]
             paths = []
-            [types.docs]
+            [[types.docs]]
             match = \"all\"
             paths = []"
         ))
         .unwrap_err();
         assert_eq!(
             locations(&problems),
-            ["endpoints.models.paths", "types.docs.paths"]
+            ["endpoints.models.paths", "types.docs[0].paths"]
         );
     }
 
@@ -434,16 +602,17 @@ mod tests {
     }
 
     #[test]
-    fn match_mode_is_required() {
+    fn a_type_is_a_list_of_rules() {
         let err = Config::parse(&format!(
             "{HEADER}
             [endpoints.models]
             paths = [\"models/*\"]
             [types.docs]
+            match = \"all\"
             paths = [\"**/*.md\"]"
         ))
         .unwrap_err();
-        assert!(err.to_string().contains("missing field `match`"), "{err}");
+        assert!(err.to_string().contains("expected a sequence"), "{err}");
     }
 
     #[test]

@@ -142,22 +142,35 @@ measured.
 
 ## Type taxonomy (Candle config)
 
-Assigned by path rules. A PR can have several types; the LLM only breaks ties
-the rules leave open, and only above a confidence threshold, as VS Code's
-classifier does. `cpu-perf` and `backend` are not pure path rules (one needs a
-perf claim, the other a new directory), so they are decided in code.
+Assigned by rules in the target config. A PR can have several types; the LLM
+only breaks ties the rules leave open, and only above a confidence threshold,
+as VS Code's classifier does. Each type is a list of rules and applies when
+any of them matches. A rule sets one or more conditions, all of which must
+hold: changed files matching `paths` (`any` or `all` of them, optionally only
+new or only existing files), `adds` (the PR adds an end point of a kind: one
+the base tree lacks), and `title` (a regular expression).
 
-| Type | Rule (sketch) |
+`adds` turns "a new model" and "a new backend" into one rule each. It also
+reports what else the PR changes besides the addition and its registration,
+which is how #3458 shows up as a model-add that edits Gemma 4.
+
+| Type | Rule |
 |---|---|
-| `model-add` | Only new files under `candle-transformers/src/models/**` and `candle-examples/examples/**`, plus registration in `models/mod.rs` |
-| `model-change` | Edits existing model files only |
-| `op-kernel` | `candle-core/src/{op.rs,cpu,cpu_backend,quantized}`, `candle-kernels`, `candle-metal-kernels`, `candle-nn/src/ops.rs` |
-| `cpu-perf` | `op-kernel` plus a perf claim; subtype by `cfg(target_arch)` in the diff: aarch64, x86_64, wasm32 |
-| `backend` | New device backends: new `*_backend` directories or new kernel crates |
-| `autograd-training` | `candle-core/src/backprop.rs`, backward implementations, `candle-nn/src/{optim,var_map}.rs` |
-| `datasets` | `candle-datasets/**` |
-| `infra` | `.github/**`, dependency-only `Cargo.toml` changes |
-| `docs` | `candle-book/**`, `*.md` |
+| `model-add` | Adds a model end point; may also edit `models/mod.rs` (registration). Anything else is reported as also changed |
+| `model-change` | Every file is an existing file under `candle-transformers/src/models/**` or `candle-examples/examples/**` |
+| `backend` | Adds a backend end point: a new `candle-core/src/*_backend` directory |
+| `op-kernel` | Any file in `candle-core/src/{op.rs,cpu,*_backend,quantized}`, `candle-kernels`, `candle-metal-kernels`, `candle-flash-attn*`, `candle-nn/src/ops.rs` or `candle-nn/src/attention/cpu_flash` |
+| `cpu-perf` | Any CPU kernel file, and a title that claims a speedup or names an optimization (`1.9x`, `14%`, `faster`, `optimize`). Bodies are not read: PRs of every type quote benchmark numbers there. Subtype (aarch64, x86_64, wasm32) by `cfg(target_arch)` in the diff, from step 4 |
+| `autograd-training` | Any of `candle-core/src/backprop.rs`, `candle-nn/src/{optim,var_map}.rs`; or `backward` in the title, since backward passes for fused ops live in shared files such as `ops.rs`. From step 4, a new `bwd` in the diff can replace the title rule |
+| `onnx` | Any file in `candle-onnx/**` |
+| `datasets` | Every file in `candle-datasets/**` |
+| `infra` | Every file in `.github/**` or a `Cargo.toml`; or a `Cargo.toml` change titled as a bump (`Bump ...`, `(deps)`) |
+| `docs` | Every file in `candle-book/**` or a `*.md` |
+
+Types describe the area a PR touches, not its intent: "build fix", "refactor"
+and "memory" are not types. On Candle's open backlog 22% of PRs get no type;
+nearly all are small changes to core tensor code, `candle-nn` layers or
+example helpers, which go to the standard lane.
 
 "Speculative decoding", "f16 KV" and similar are **topics**, derived from
 `series` edges and clusters, not types.
@@ -247,7 +260,8 @@ settle.
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks; later edges and scores. Normalized, so it can be queried directly |
 | `snapshot` | Incremental sync from the source into `store` |
 | `repo` | Local clone: commit ancestry, `patch-id`, blame, diffs |
-| `codegraph` | Levels L0-L3, end points, blast radius |
+| `classify` | Types from the config's rules, and L0 reach: which end points a PR's files fall in, and which of them it adds |
+| `codegraph` | Levels L1-L3 and blast radius through references |
 | `workgraph` | Edges, clusters, stacks, series |
 | `score` | Effective size, risk, value, coverage |
 | `order` | Lanes and review order |
@@ -281,8 +295,9 @@ into their own repo.
 The Candle config is
 [`targets/huggingface-candle.toml`](../targets/huggingface-candle.toml), and
 its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
-`paths` and `exclude`, and `[types.<name>]` with `match`, `files`, `paths` and
-`allow_edits`. `check-config` validates it against a revision of a local clone:
+`paths` and `exclude`, and `[[types.<name>]]` rules with `match`, `paths`,
+`files`, `adds`, `allow_edits` and `title`. `check-config` validates it
+against a revision of a local clone:
 
 ```sh
 cargo run -- check-config targets/huggingface-candle.toml \
@@ -335,8 +350,8 @@ they are not tests.
 | 1 (done) | CLI skeleton; `config` module; `targets/huggingface-candle.toml`; `check-config`, which validates every path pattern against a git revision of a local clone, as `tidy` does for `triagebot.toml` | Passes on Candle `main` and prints endpoint counts; a config with a misspelled path or unknown key fails and names every problem |
 | 2a (done) | `model`: the source-neutral `Item`; `github`: GraphQL client (batched by number, nested pages followed, retries); `record-fixtures` | The snapshot's 47 items are in `tests/fixtures/huggingface-candle.json`, and tests check the snapshot's facts against it offline |
 | 2b (done) | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items. Measured 2026-11-26: 467 PRs and 547 issues for 44 points in 96 s; the next run fetched 4 items for 2 points |
-| 3 | Path-rule types; file-to-end-point mapping (L0 reach) | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model |
-| 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size | #3668 is stacked on #3664-#3667 with 8 new commits |
+| 3 (done) | Path-rule types; file-to-end-point mapping (L0 reach); `analyze` | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model. Corrections and new findings are in the snapshot doc |
+| 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals for types: `cfg(target_arch)` subtypes of `cpu-perf`, backward passes in shared files | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64 |
 | 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
 | 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |

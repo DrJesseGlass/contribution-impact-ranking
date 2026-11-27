@@ -249,3 +249,59 @@ FROM closes JOIN items USING (repo, number)
 WHERE state = 'open'
 GROUP BY target_repo, target_number HAVING count(*) > 1;
 ```
+
+## Types (M1 step 3, 2026-11-26)
+
+`analyze` assigns types with the rules in
+[`targets/huggingface-candle.toml`](../../targets/huggingface-candle.toml),
+comparing each PR with Candle main at `e91e46595c4c`. The labeled set,
+corrected:
+
+| PR | Guess | Rules | Why they differ |
+|---|---|---|---|
+| #4137 | infra/deps | infra | |
+| #4060 | op + autograd | autograd-training, op-kernel | |
+| #4059 | autograd | autograd-training, op-kernel | It also changes CUDA and CPU kernels |
+| #3741 | build fix (wasm) | op-kernel | Types are areas, not intents; it gates kernels by target feature |
+| #3723 | cpu-perf (aarch64) | cpu-perf, op-kernel | The arch subtype needs the diff (step 4) |
+| #3722 | cpu-perf (aarch64) | cpu-perf, op-kernel | Same |
+| #3684 | model memory | cpu-perf, op-kernel | A memory claim in the title of a kernel change; "memory" is not a type |
+| #3682 | wasm perf | cpu-perf, op-kernel | wasm32 is a CPU target, and a subtype |
+| #3668 | series head | cpu-perf, op-kernel | Series are edges (step 4), not types |
+| #3667 | cpu-perf (aarch64), series | cpu-perf, op-kernel | Same |
+| #3666 | model perf, series | model-change | It changes one model file, and its title claims no speedup |
+| #3665 | cpu-perf, series | cpu-perf, op-kernel | |
+| #3664 | cpu-perf, series | cpu-perf, op-kernel | |
+| #3482 | training | autograd-training | |
+| #3466 | datasets | datasets | |
+| #3458 | model-add (+ stray gemma4 edits) | model-add, also changes 6 Gemma 4 files | |
+| #3450 | model-add | model-add, also changes 3 files | See below |
+| #3325 | model-add + refactor | model-add, also changes 4 files | The refactor shows as files moved into the new `models/gemma` |
+
+`tests/candle_types.rs` pins this table. What the rules found that the
+guesses missed:
+
+- **#3450 also edits two existing models**, `granitemoehybrid.rs` and
+  `siglip.rs`, plus `candle-datasets/src/hub.rs`.
+- **The Vulkan backend (#4110) also adds a model**,
+  `quantized_muse_glimmer.rs`, and edits `backprop.rs`.
+- **#3325 moves four existing files into `models/gemma/`**, most likely
+  main's `gemma.rs`, `gemma2.rs`, `gemma3.rs` and `quantized_gemma3.rs`,
+  which match their new names. GitHub's GraphQL API doesn't report a
+  rename's old path, so confirming that, and that those four end points go
+  away, waits for the local clone (step 4).
+- **Perf claims in bodies are too noisy to use.** Backend PRs (#3801), the
+  backward-pass PRs (#4059, #4060) and others quote benchmark numbers, and
+  one quotes a CPU model ("7700X"). Titles state the claim when it is the
+  point of the PR, so `cpu-perf` reads titles only.
+- **Two stack candidates for step 4.** All 11 commits of #3682 are in #3684,
+  so #3684 is stacked on #3682 with 6 new commits. Both also carry #3741's
+  change to `candle-core/src/cpu/mod.rs` (+8/-40) without sharing its
+  commits, which `patch-id` should match.
+
+Across the whole open backlog (467 PRs): op-kernel 190, model-change 65,
+model-add 41, autograd-training 39, onnx 33, infra 14, docs 11, cpu-perf 10,
+backend 5, datasets 2, no type 104 (22%). The untyped PRs are mostly small
+fixes in core tensor code (45), `candle-transformers` outside `models/`
+(33), `candle-nn` layers (28) and example helpers (26).
+

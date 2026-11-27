@@ -26,50 +26,71 @@ exclude = [
 [endpoints.examples]
 paths = ["candle-examples/examples/*"]
 
+# Every device backend lives in its own `*_backend` directory, so a new one
+# is a new end point (see `types.backend`).
 [endpoints.backends]
-paths = [
-  "candle-core/src/cpu_backend",
-  "candle-core/src/cuda_backend",
-  "candle-core/src/metal_backend",
-]
+paths = ["candle-core/src/*_backend"]
 
-# Types, assigned by path rules (M1 step 3). A PR can have several.
+# Types (M1 step 3). A change can have several. Each type is a list of
+# rules, [[types.<name>]], and applies when any of them matches; a rule
+# matches when every condition it sets holds:
 #
-#   match = "any"    at least one changed file matches `paths`
-#   match = "all"    every changed file matches `paths` or `allow_edits`
-#   files = "new"    the files matching `paths` are added by the PR
+#   adds = "<kind>"     the change adds an end point of that kind: one the
+#                       base tree lacks. Its other changed files are
+#                       reported as also changed, except `allow_edits`.
+#   match = "any"       at least one changed file matches `paths`
+#   match = "all"       every changed file matches `paths` or `allow_edits`
+#   files = "new"       the files matching `paths` are added by the change
 #   files = "existing"  the files matching `paths` already exist
-#   allow_edits      files that may also change, with any status; this wins
-#                    over `paths`, so model-add may edit models/mod.rs
+#   title = '<regex>'   the title matches this regular expression
 #
-# Two types from the design are not path rules and are decided in code:
-# `cpu-perf` (op-kernel plus a perf claim) and `backend` (a new *_backend
-# directory or a new kernel crate).
+# Rules see paths and titles only. Signals in the diff come with the local
+# clone in step 4: the target architecture of a cpu-perf change (from
+# `cfg(target_arch)`), and backward passes added to shared files.
 
-[types.model-add]
-match = "all"
-files = "new"
-paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
+[[types.model-add]]
+adds = "models"
+# Registering the model is part of adding it.
 allow_edits = ["candle-transformers/src/models/mod.rs"]
 
-[types.model-change]
+[[types.model-change]]
 match = "all"
 files = "existing"
 paths = ["candle-transformers/src/models/**", "candle-examples/examples/**"]
 
-[types.op-kernel]
+[[types.backend]]
+adds = "backends"
+
+# Kernels and the backend code that dispatches to them, on any device.
+[[types.op-kernel]]
+match = "any"
+paths = [
+  "candle-core/src/op.rs",
+  "candle-core/src/cpu/**",
+  "candle-core/src/*_backend/**",
+  "candle-core/src/quantized/**",
+  "candle-kernels/**",
+  "candle-metal-kernels/**",
+  "candle-flash-attn*/**",
+  "candle-nn/src/ops.rs",
+  "candle-nn/src/attention/cpu_flash/**",
+]
+
+# CPU kernels, with a title that claims a speedup or names an optimization.
+# Bodies are not read: they quote benchmark numbers in PRs of every type.
+[[types.cpu-perf]]
 match = "any"
 paths = [
   "candle-core/src/op.rs",
   "candle-core/src/cpu/**",
   "candle-core/src/cpu_backend/**",
   "candle-core/src/quantized/**",
-  "candle-kernels/**",
-  "candle-metal-kernels/**",
   "candle-nn/src/ops.rs",
+  "candle-nn/src/attention/cpu_flash/**",
 ]
+title = '(?i:optimi[sz]|faster|speed-?up|tok/s)|\d(\.\d+)?x\b|\d%|\dGB\b'
 
-[types.autograd-training]
+[[types.autograd-training]]
 match = "any"
 paths = [
   "candle-core/src/backprop.rs",
@@ -77,14 +98,29 @@ paths = [
   "candle-nn/src/var_map.rs",
 ]
 
-[types.datasets]
+# Backward passes for fused ops go in shared files such as
+# candle-nn/src/ops.rs, where paths can't see them; the title says so.
+[[types.autograd-training]]
+title = '(?i)\bbackward\b'
+
+[[types.onnx]]
 match = "any"
+paths = ["candle-onnx/**"]
+
+[[types.datasets]]
+match = "all"
 paths = ["candle-datasets/**"]
 
-[types.infra]
+[[types.infra]]
 match = "all"
 paths = [".github/**", "**/Cargo.toml"]
 
-[types.docs]
+# A dependency bump, with whatever code changes it needs.
+[[types.infra]]
+match = "any"
+paths = ["**/Cargo.toml"]
+title = '(?i)^bump\b|\(deps\)'
+
+[[types.docs]]
 match = "all"
 paths = ["candle-book/**", "**/*.md"]
