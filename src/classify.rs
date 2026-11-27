@@ -1,0 +1,557 @@
+//! Types and L0 reach: what a change is and which end points it falls in,
+//! judged from its file paths and title alone.
+//!
+//! Everything is compared with one base tree, the target's default branch at
+//! some revision: an end point the tree lacks is one the change adds. A
+//! change made against an older base is still compared with this tree, which
+//! is what it would merge into.
+//!
+//! GitHub's GraphQL API doesn't report where a renamed file came from, so
+//! reach shows only a rename's destination. The local clone (step 4) adds
+//! the source.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+use globset::GlobMatcher;
+use regex::Regex;
+
+use crate::config::{self, Config, EndpointMatcher, MatchMode, TypeRule, any_match};
+use crate::model::{ChangedFile, FileStatus, Item};
+use crate::repo::Tree;
+
+pub struct Classifier {
+    tree: Tree,
+    kinds: Vec<Kind>,
+    types: Vec<(String, Vec<Rule>)>,
+}
+
+struct Kind {
+    name: String,
+    matcher: EndpointMatcher,
+    /// End points of this kind in the base tree.
+    count: usize,
+}
+
+struct Rule {
+    mode: Option<MatchMode>,
+    paths: Vec<GlobMatcher>,
+    files: config::FileStatus,
+    adds: Option<String>,
+    allow_edits: Vec<GlobMatcher>,
+    title: Option<Regex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Classification {
+    /// The types that apply, by name.
+    pub types: Vec<Type>,
+    pub reach: Reach,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Type {
+    pub name: String,
+    /// For a type matched by `adds`: the changed files that are neither new
+    /// files in an end point the change adds nor `allow_edits`. Empty when
+    /// the change is the addition and nothing else.
+    pub also_changes: Vec<String>,
+}
+
+/// The end points a change's files fall in (L0: by path alone).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// By kind, each end point a changed file falls in.
+    pub endpoints: BTreeMap<String, BTreeMap<String, Touch>>,
+    /// Changed files in no end point.
+    pub shared: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    /// The base tree doesn't have the end point.
+    Adds,
+    Edits,
+}
+
+impl Reach {
+    /// The end points of `kind` the change touches in the given way.
+    pub fn touching(&self, kind: &str, touch: Touch) -> impl Iterator<Item = &str> {
+        self.endpoints
+            .get(kind)
+            .into_iter()
+            .flatten()
+            .filter(move |&(_, &t)| t == touch)
+            .map(|(endpoint, _)| endpoint.as_str())
+    }
+}
+
+impl Classification {
+    pub fn has(&self, name: &str) -> bool {
+        self.types.iter().any(|t| t.name == name)
+    }
+}
+
+impl Classifier {
+    /// Checks `config` against `tree`, the base that changes are compared
+    /// with, and compiles its rules.
+    pub fn new(config: &Config, tree: Tree) -> Result<Self> {
+        let resolved = match config.check(&tree) {
+            Ok(endpoints) => endpoints,
+            Err(problems) => {
+                let lines: Vec<String> = problems.iter().map(|p| format!("  {p}")).collect();
+                bail!(
+                    "the target config does not fit this tree:\n{}",
+                    lines.join("\n")
+                );
+            }
+        };
+        let kinds = config
+            .endpoints
+            .iter()
+            .map(|(name, kind)| {
+                Ok(Kind {
+                    name: name.clone(),
+                    matcher: EndpointMatcher::new(kind)?,
+                    count: resolved.get(name).map_or(0, Vec::len),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let types = config
+            .types
+            .iter()
+            .map(|(name, rules)| {
+                let rules = rules.iter().map(Rule::new).collect::<Result<_>>()?;
+                Ok((name.clone(), rules))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { tree, kinds, types })
+    }
+
+    /// How many end points of each kind the base tree has.
+    pub fn counts(&self) -> BTreeMap<&str, usize> {
+        self.kinds
+            .iter()
+            .map(|kind| (kind.name.as_str(), kind.count))
+            .collect()
+    }
+
+    /// The first end point `path` falls in, as (kind, end point).
+    pub fn endpoint_of<'a>(&'a self, path: &'a str) -> Option<(&'a str, &'a str)> {
+        self.kinds.iter().find_map(|kind| {
+            kind.matcher
+                .endpoint_of(path)
+                .map(|endpoint| (kind.name.as_str(), endpoint))
+        })
+    }
+
+    /// Types and reach of an item. Issues have no files, so only rules that
+    /// set nothing but `title` can match them.
+    pub fn classify(&self, item: &Item) -> Classification {
+        let (files, complete) = match &item.change {
+            Some(change) => (
+                change.files.as_slice(),
+                change.files.len() as u64 >= change.file_count,
+            ),
+            None => (&[][..], true),
+        };
+        let reach = self.reach(files);
+        let types = self
+            .types
+            .iter()
+            .filter_map(|(name, rules)| {
+                let also_changes = rules
+                    .iter()
+                    .find_map(|rule| self.check(rule, item, files, complete, &reach))?;
+                Some(Type {
+                    name: name.clone(),
+                    also_changes,
+                })
+            })
+            .collect();
+        Classification { types, reach }
+    }
+
+    /// An end point is added when the base tree lacks it and the change
+    /// puts a file at a new path in it. Without such a file it is edited:
+    /// the change predates main deleting or moving it.
+    fn reach(&self, files: &[ChangedFile]) -> Reach {
+        let mut reach = Reach::default();
+        for file in files {
+            let mut found = false;
+            for kind in &self.kinds {
+                if let Some(endpoint) = kind.matcher.endpoint_of(&file.path) {
+                    found = true;
+                    let adds = !self.tree.contains(endpoint) && is_new_path(file.status);
+                    let touch = reach
+                        .endpoints
+                        .entry(kind.name.clone())
+                        .or_default()
+                        .entry(endpoint.to_string())
+                        .or_insert(Touch::Edits);
+                    if adds {
+                        *touch = Touch::Adds;
+                    }
+                }
+            }
+            if !found {
+                reach.shared.push(file.path.clone());
+            }
+        }
+        reach
+    }
+
+    /// `Some` with the files it reports as also changed if `rule` matches.
+    fn check(
+        &self,
+        rule: &Rule,
+        item: &Item,
+        files: &[ChangedFile],
+        complete: bool,
+        reach: &Reach,
+    ) -> Option<Vec<String>> {
+        if let Some(title) = &rule.title
+            && !title.is_match(&item.title)
+        {
+            return None;
+        }
+        let status = |file: &ChangedFile| match rule.files {
+            config::FileStatus::Any => true,
+            config::FileStatus::New => is_new_path(file.status),
+            config::FileStatus::Existing => !is_new_path(file.status),
+        };
+        let in_paths = |file: &ChangedFile| any_match(&rule.paths, &file.path) && status(file);
+        let allowed = |file: &ChangedFile| any_match(&rule.allow_edits, &file.path);
+        let paths_hold = match rule.mode {
+            None => true,
+            Some(MatchMode::Any) => files.iter().any(in_paths),
+            // A partial file list can't show that every file matches.
+            Some(MatchMode::All) => {
+                complete
+                    && !files.is_empty()
+                    && files.iter().all(|file| allowed(file) || in_paths(file))
+            }
+        };
+        if !paths_hold {
+            return None;
+        }
+        let Some(kind) = &rule.adds else {
+            return Some(Vec::new());
+        };
+        reach.touching(kind, Touch::Adds).next()?;
+        let part_of_addition = |file: &ChangedFile| {
+            file.status == FileStatus::Added
+                && self.kinds.iter().any(|kind| {
+                    kind.matcher
+                        .endpoint_of(&file.path)
+                        .is_some_and(|endpoint| {
+                            reach.endpoints[&kind.name].get(endpoint) == Some(&Touch::Adds)
+                        })
+                })
+        };
+        Some(
+            files
+                .iter()
+                .filter(|file| !part_of_addition(file) && !allowed(file))
+                .map(|file| file.path.clone())
+                .collect(),
+        )
+    }
+}
+
+/// Whether the change puts a file at a path the base didn't have.
+fn is_new_path(status: FileStatus) -> bool {
+    matches!(
+        status,
+        FileStatus::Added | FileStatus::Renamed | FileStatus::Copied
+    )
+}
+
+impl Rule {
+    fn new(rule: &TypeRule) -> Result<Self> {
+        let title = match &rule.title {
+            Some(pattern) => Some(
+                config::title_regex(pattern).map_err(|err| anyhow::anyhow!("`{pattern}` {err}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            mode: rule.match_mode,
+            paths: config::globs(&rule.paths)?,
+            files: rule.files,
+            adds: rule.adds.clone(),
+            allow_edits: config::globs(&rule.allow_edits)?,
+            title,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Change, ItemKind, ItemState};
+
+    const CONFIG: &str = r#"
+        [repository]
+        owner = "o"
+        name = "n"
+
+        [endpoints.models]
+        paths = ["models/*"]
+        exclude = ["models/mod.rs"]
+        [endpoints.examples]
+        paths = ["examples/*"]
+        [endpoints.backends]
+        paths = ["core/src/*_backend"]
+
+        [[types.model-add]]
+        adds = "models"
+        allow_edits = ["models/mod.rs"]
+        [[types.model-change]]
+        match = "all"
+        files = "existing"
+        paths = ["models/**", "examples/**"]
+        [[types.backend]]
+        adds = "backends"
+        [[types.cpu-perf]]
+        match = "any"
+        paths = ["core/src/cpu_backend/**"]
+        title = '\dx\b'
+        [[types.autograd]]
+        match = "any"
+        paths = ["core/src/backprop.rs"]
+        [[types.autograd]]
+        title = '(?i)\bbackward\b'
+        [[types.docs]]
+        match = "all"
+        paths = ["**/*.md"]
+    "#;
+
+    fn classifier() -> Classifier {
+        let tree = Tree::from_files([
+            "README.md",
+            "core/src/backprop.rs",
+            "core/src/cpu_backend/mod.rs",
+            "examples/llama/main.rs",
+            "models/llama.rs",
+            "models/mod.rs",
+            "models/whisper/mod.rs",
+        ]);
+        Classifier::new(&Config::parse(CONFIG).unwrap(), tree).unwrap()
+    }
+
+    fn change(title: &str, files: &[(&str, FileStatus)]) -> Item {
+        Item {
+            repo: "o/n".into(),
+            number: 1,
+            kind: ItemKind::Change,
+            url: String::new(),
+            title: title.into(),
+            body: String::new(),
+            author: None,
+            state: ItemState::Open,
+            state_reason: None,
+            created_at: "2026-11-01T00:00:00Z".parse().unwrap(),
+            updated_at: "2026-11-01T00:00:00Z".parse().unwrap(),
+            closed_at: None,
+            labels: Vec::new(),
+            thumbs_up: 0,
+            comment_count: 0,
+            change: Some(Change {
+                draft: false,
+                merged_at: None,
+                base_ref: "main".into(),
+                base_sha: String::new(),
+                head_ref: "head".into(),
+                head_sha: String::new(),
+                head_repo: None,
+                additions: 1,
+                deletions: 0,
+                file_count: files.len() as u64,
+                commit_count: 1,
+                files: files
+                    .iter()
+                    .map(|&(path, status)| ChangedFile {
+                        path: path.into(),
+                        status,
+                        additions: 1,
+                        deletions: 0,
+                    })
+                    .collect(),
+                commits: Vec::new(),
+                closes: Vec::new(),
+            }),
+        }
+    }
+
+    fn names(classification: &Classification) -> Vec<&str> {
+        classification
+            .types
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
+    }
+
+    use FileStatus::{Added, Modified, Renamed};
+
+    #[test]
+    fn a_new_model_with_its_registration_is_only_an_addition() {
+        let c = classifier().classify(&change(
+            "Add Mistral",
+            &[
+                ("models/mistral/mod.rs", Added),
+                ("models/mod.rs", Modified),
+                ("examples/mistral/main.rs", Added),
+            ],
+        ));
+        assert_eq!(names(&c), ["model-add"]);
+        assert!(c.types[0].also_changes.is_empty());
+        let adds = |kind| c.reach.touching(kind, Touch::Adds).collect::<Vec<_>>();
+        assert_eq!(adds("models"), ["models/mistral"]);
+        assert_eq!(adds("examples"), ["examples/mistral"]);
+        assert_eq!(c.reach.shared, ["models/mod.rs"]);
+    }
+
+    #[test]
+    fn edits_beside_an_addition_are_reported() {
+        let c = classifier().classify(&change(
+            "Add Mistral",
+            &[
+                ("models/mistral.rs", Added),
+                ("models/whisper/mod.rs", Modified),
+                ("core/src/backprop.rs", Modified),
+            ],
+        ));
+        assert_eq!(names(&c), ["autograd", "model-add"]);
+        assert_eq!(
+            c.types[1].also_changes,
+            ["models/whisper/mod.rs", "core/src/backprop.rs"]
+        );
+        let edits: Vec<_> = c.reach.touching("models", Touch::Edits).collect();
+        assert_eq!(edits, ["models/whisper"]);
+    }
+
+    #[test]
+    fn a_new_file_in_an_existing_model_adds_nothing() {
+        let c = classifier().classify(&change(
+            "Whisper large",
+            &[("models/whisper/large.rs", Added)],
+        ));
+        // Not model-change either: that one needs existing files.
+        assert!(c.types.is_empty(), "{c:?}");
+        assert_eq!(c.reach.endpoints["models"]["models/whisper"], Touch::Edits);
+    }
+
+    #[test]
+    fn files_moved_into_a_new_end_point_are_also_changes() {
+        let c = classifier().classify(&change(
+            "Move llama into a module",
+            &[
+                ("models/llama/mod.rs", Renamed),
+                ("models/llama/v2.rs", Added),
+            ],
+        ));
+        assert_eq!(names(&c), ["model-add"]);
+        assert_eq!(c.types[0].also_changes, ["models/llama/mod.rs"]);
+    }
+
+    #[test]
+    fn an_end_point_main_removed_is_edited_not_added() {
+        // Made against an older base, before main deleted models/old.rs.
+        let c = classifier().classify(&change("Fix old", &[("models/old.rs", Modified)]));
+        assert_eq!(c.reach.endpoints["models"]["models/old.rs"], Touch::Edits);
+        assert!(!c.has("model-add"), "{c:?}");
+    }
+
+    #[test]
+    fn a_move_is_not_an_edit_of_existing_files() {
+        // A rename's path is new, so moving a model into a module is an
+        // addition (of the module), not a model-change.
+        let c = classifier().classify(&change("Move llama", &[("models/llama/mod.rs", Renamed)]));
+        assert_eq!(names(&c), ["model-add"]);
+    }
+
+    #[test]
+    fn edits_to_existing_models_are_model_changes() {
+        let c = classifier().classify(&change(
+            "Fix llama",
+            &[
+                ("models/llama.rs", Modified),
+                ("examples/llama/main.rs", Modified),
+                ("models/mod.rs", Modified),
+            ],
+        ));
+        assert_eq!(names(&c), ["model-change"]);
+    }
+
+    #[test]
+    fn all_conditions_of_a_rule_must_hold() {
+        let classifier = classifier();
+        let kernel = [("core/src/cpu_backend/mod.rs", Modified)];
+        assert_eq!(
+            names(&classifier.classify(&change("SIMD (2x)", &kernel))),
+            ["cpu-perf"]
+        );
+        assert!(
+            classifier
+                .classify(&change("SIMD", &kernel))
+                .types
+                .is_empty()
+        );
+        // A matching title alone doesn't make it cpu-perf.
+        let docs = [("README.md", Modified)];
+        assert_eq!(
+            names(&classifier.classify(&change("Docs (2x)", &docs))),
+            ["docs"]
+        );
+    }
+
+    #[test]
+    fn any_rule_of_a_type_is_enough() {
+        let c = classifier().classify(&change(
+            "Add a backward pass",
+            &[("core/src/ops.rs", Modified)],
+        ));
+        assert_eq!(names(&c), ["autograd"]);
+        assert_eq!(c.reach.shared, ["core/src/ops.rs"]);
+    }
+
+    #[test]
+    fn a_new_backend_directory_is_a_backend() {
+        let c = classifier().classify(&change(
+            "Vulkan",
+            &[
+                ("core/src/vulkan_backend/mod.rs", Added),
+                ("core/src/cpu_backend/mod.rs", Modified),
+            ],
+        ));
+        assert_eq!(names(&c), ["backend"]);
+        assert_eq!(c.types[0].also_changes, ["core/src/cpu_backend/mod.rs"]);
+        assert_eq!(classifier().counts()["backends"], 1);
+    }
+
+    #[test]
+    fn match_all_needs_the_whole_file_list() {
+        let mut item = change("Docs", &[("README.md", Modified)]);
+        assert_eq!(names(&classifier().classify(&item)), ["docs"]);
+        item.change.as_mut().unwrap().file_count = 2;
+        assert!(classifier().classify(&item).types.is_empty());
+    }
+
+    #[test]
+    fn issues_match_only_title_rules() {
+        let mut issue = change("No backward pass for RmsNorm", &[]);
+        issue.kind = ItemKind::Issue;
+        issue.change = None;
+        assert_eq!(names(&classifier().classify(&issue)), ["autograd"]);
+    }
+
+    #[test]
+    fn a_config_that_does_not_fit_the_tree_is_an_error() {
+        let config = Config::parse(&CONFIG.replace("models/*", "model/*")).unwrap();
+        let err = Classifier::new(&config, Tree::from_files(["README.md"]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("does not fit this tree"), "{err}");
+    }
+}

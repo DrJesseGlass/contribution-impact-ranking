@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use contribution_impact_ranking::classify::{Classification, Classifier, Touch};
 use contribution_impact_ranking::config::{Config, Repository};
 use contribution_impact_ranking::fixtures::Fixture;
 use contribution_impact_ranking::github::{self, GitHub, Http};
-use contribution_impact_ranking::model::ItemKind;
+use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
 use contribution_impact_ranking::repo;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
@@ -75,6 +77,30 @@ enum Command {
         #[arg(long)]
         full: bool,
     },
+    /// Show the types and reach of the pull requests in a snapshot.
+    ///
+    /// Each is compared with a revision of a local clone, normally the
+    /// target's default branch: an end point that revision lacks is one the
+    /// pull request adds. Reach is by path alone for now (L0). Run `snapshot`
+    /// first.
+    Analyze {
+        /// The target's TOML file.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with: the target's default branch, e.g.
+        /// upstream/main. Required, since a clone's checkout is often a
+        /// feature branch, which would make additions look like edits.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Only these pull requests, in any state. Defaults to every open one.
+        numbers: Vec<u64>,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -91,14 +117,184 @@ fn main() -> Result<ExitCode> {
             numbers,
         } => record_fixtures(&target, &out, numbers),
         Command::Snapshot { target, db, full } => snapshot(&target, db, full),
+        Command::Analyze {
+            target,
+            repo,
+            rev,
+            db,
+            numbers,
+        } => analyze(&target, &repo, &rev, db, &numbers),
     }
+}
+
+fn default_db(repository: &Repository) -> PathBuf {
+    PathBuf::from(format!(
+        "data/{}-{}.sqlite",
+        repository.owner, repository.name
+    ))
+}
+
+fn analyze(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    numbers: &[u64],
+) -> Result<ExitCode> {
+    let config = Config::load(target)?;
+    let Repository { owner, name } = &config.repository;
+    let repo = format!("{owner}/{name}");
+    let db = db.unwrap_or_else(|| default_db(&config.repository));
+    if !db.exists() {
+        bail!("{} does not exist; run `snapshot` first", db.display());
+    }
+    let store = Store::open(&db)?;
+    let commit = repo::resolve_commit(repo_path, rev)?;
+    let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
+
+    let mut items: Vec<Item> = store
+        .items(&repo)?
+        .into_iter()
+        .filter(|item| item.kind == ItemKind::Change)
+        .filter(|item| {
+            if numbers.is_empty() {
+                item.state == ItemState::Open
+            } else {
+                numbers.contains(&item.number)
+            }
+        })
+        .collect();
+    for number in numbers {
+        if !items.iter().any(|item| item.number == *number) {
+            eprintln!(
+                "warning: #{number} is not a pull request in {}",
+                db.display()
+            );
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.number));
+
+    println!(
+        "{repo}: {} pull requests, compared with {rev} ({})",
+        items.len(),
+        &commit[..12]
+    );
+    let counts: Vec<String> = classifier
+        .counts()
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    println!("end points: {}", counts.join(", "));
+    println!("reach: +N end points added, ~N edited\n");
+
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &items {
+        let classification = classifier.classify(item);
+        for line in describe(&classifier, item, &classification) {
+            println!("{line}");
+        }
+        let names = classification.types.iter().map(|t| t.name.clone());
+        let names: Vec<String> = names.collect();
+        if names.is_empty() {
+            *tally.entry("(none)".to_string()).or_default() += 1;
+        }
+        for name in names {
+            *tally.entry(name).or_default() += 1;
+        }
+    }
+    let tally: Vec<String> = tally
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    println!("\ntypes: {}", tally.join(", "));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line per pull request, plus one per type that also changes more.
+fn describe(classifier: &Classifier, item: &Item, c: &Classification) -> Vec<String> {
+    let types: Vec<&str> = c.types.iter().map(|t| t.name.as_str()).collect();
+    let types = if types.is_empty() {
+        "-".to_string()
+    } else {
+        types.join(", ")
+    };
+    let mut reach: Vec<String> = c
+        .reach
+        .endpoints
+        .keys()
+        .map(|kind| {
+            let added = c.reach.touching(kind, Touch::Adds).count();
+            let edited = c.reach.touching(kind, Touch::Edits).count();
+            let mut parts = vec![kind.to_string()];
+            if added > 0 {
+                parts.push(format!("+{added}"));
+            }
+            if edited > 0 {
+                parts.push(format!("~{edited}"));
+            }
+            parts.join(" ")
+        })
+        .collect();
+    if !c.reach.shared.is_empty() {
+        let n = c.reach.shared.len();
+        reach.push(format!("{n} shared file{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(change) = &item.change
+        && (change.files.len() as u64) < change.file_count
+    {
+        // Types that need every file can't match, and reach is partial.
+        reach.push(format!(
+            "file list incomplete: {} of {}",
+            change.files.len(),
+            change.file_count
+        ));
+    }
+    let mut lines = vec![format!(
+        "#{:<5} {types:<32} {}",
+        item.number,
+        reach.join(", ")
+    )];
+    for t in c.types.iter().filter(|t| !t.also_changes.is_empty()) {
+        // Group by end point, and other files by top-level directory, so
+        // 40 files in one place read as one entry.
+        let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for path in &t.also_changes {
+            let label = match classifier.endpoint_of(path) {
+                Some((_, endpoint)) => endpoint.to_string(),
+                None => path.split('/').next().unwrap_or(path).to_string(),
+            };
+            groups.entry(label).or_default().push(path);
+        }
+        let mut groups: Vec<(String, Vec<&str>)> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, paths)| std::cmp::Reverse(paths.len()));
+        let mut shown: Vec<String> = groups
+            .iter()
+            .take(6)
+            .map(|(label, paths)| match paths.as_slice() {
+                [only] if classifier.endpoint_of(only).is_none() => only.to_string(),
+                [_] => label.clone(),
+                _ => format!("{label} ({} files)", paths.len()),
+            })
+            .collect();
+        if groups.len() > 6 {
+            shown.push(format!("and {} more", groups.len() - 6));
+        }
+        lines.push(format!(
+            "       {} also changes {} file{}: {}",
+            t.name,
+            t.also_changes.len(),
+            if t.also_changes.len() == 1 { "" } else { "s" },
+            shown.join(", ")
+        ));
+    }
+    lines
 }
 
 fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
     let repo = format!("{owner}/{name}");
-    let db = db.unwrap_or_else(|| PathBuf::from(format!("data/{owner}-{name}.sqlite")));
+    let db = db.unwrap_or_else(|| default_db(&config.repository));
     let mut store = Store::open(&db)?;
     let github = GitHub::new(Http::new(github::token()?), owner, name);
     let synced = snapshot::sync(&github, &mut store, &repo, full)?;

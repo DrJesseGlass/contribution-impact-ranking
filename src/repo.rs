@@ -54,6 +54,11 @@ impl Tree {
     pub fn file_count(&self) -> usize {
         self.file_count
     }
+
+    /// Whether `path` is a file or directory in the tree.
+    pub fn contains(&self, path: &str) -> bool {
+        self.entries.contains(path)
+    }
 }
 
 /// Resolves `rev` (a branch, tag or commit) to a full commit id.
