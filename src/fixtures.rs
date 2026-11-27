@@ -1,5 +1,6 @@
 //! Frozen test data: items recorded once from the source and committed, so
-//! tests never call GitHub and don't drift as the live backlog moves.
+//! tests never call GitHub and don't drift as the live backlog moves, and
+//! facts read from the local clone for those items.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -9,6 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::model::Item;
+use crate::repo::Facts;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fixture {
@@ -98,6 +100,36 @@ impl Recorded {
             repository: loose.repository,
             numbers: loose.items.into_iter().map(|item| item.number).collect(),
         })
+    }
+}
+
+/// What the local clone says about a fixture's pull requests, recorded at
+/// the heads that fixture holds, so tests of stacks and machines run
+/// offline.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GitFixture {
+    /// `owner/name`, as in the [`Fixture`].
+    pub repository: String,
+    /// The commit the facts were read against.
+    pub rev: String,
+    pub facts: Vec<Facts>,
+}
+
+impl GitFixture {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Writes ASCII-only JSON, like [`Fixture::save`].
+    pub fn save(&self, path: &Path) -> Result<()> {
+        std::fs::write(path, to_ascii_json(self)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn facts(&self, number: u64) -> Option<&Facts> {
+        self.facts.iter().find(|facts| facts.number == number)
     }
 }
 

@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow};
 use globset::{GlobBuilder, GlobMatcher};
@@ -29,6 +30,23 @@ pub struct Config {
     /// of them matches.
     #[serde(default)]
     pub types: BTreeMap<String, Vec<TypeRule>>,
+    /// Machines code can be specific to: an architecture, or an accelerator.
+    #[serde(default)]
+    pub machines: BTreeMap<String, Machine>,
+}
+
+/// A change is specific to a machine when a line it adds or removes in a
+/// Rust file names one of `cfg`, or it changes a file `paths` match (or one
+/// inside a directory they match). Needs the local clone.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    /// cfg predicates, e.g. `target_arch = "aarch64"`. The value may use
+    /// `*`: `target_feature = "avx*"`.
+    #[serde(default)]
+    pub cfg: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +194,29 @@ impl Config {
             }
         }
 
+        for (name, machine) in &self.machines {
+            let at = format!("machines.{name}");
+            compile_all(
+                &at,
+                "paths",
+                &machine.paths,
+                anywhere,
+                NOTHING,
+                &mut problems,
+            );
+            for (i, pattern) in machine.cfg.iter().enumerate() {
+                if let Err(err) = cfg_pattern(pattern) {
+                    problems.push(problem(
+                        format!("{at}.cfg[{i}]"),
+                        format!("`{pattern}` {err}"),
+                    ));
+                }
+            }
+            if machine.cfg.is_empty() && machine.paths.is_empty() {
+                problems.push(problem(at, "sets neither `cfg` nor `paths`"));
+            }
+        }
+
         if problems.is_empty() {
             Ok(endpoints)
         } else {
@@ -299,6 +340,30 @@ pub fn title_regex(pattern: &str) -> Result<Regex, String> {
             last.trim_start_matches("error: ")
         )
     })
+}
+
+/// A cfg predicate pattern from a [`Machine`]: its key and a matcher for
+/// its value.
+pub fn cfg_pattern(pattern: &str) -> Result<(String, GlobMatcher), String> {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*(target_arch|target_feature|target_os|target_family|feature)\s*=\s*"([^"]+)"\s*$"#)
+            .expect("valid regex")
+    });
+    let parts = FORM.captures(pattern).ok_or(
+        "is not a cfg predicate; write e.g. `target_arch = \"aarch64\"` (keys: target_arch, \
+         target_feature, target_os, target_family, feature)",
+    )?;
+    let value = GlobBuilder::new(&parts[2])
+        .build()
+        .map_err(|err| format!("has an invalid value pattern: {}", err.kind()))?;
+    Ok((parts[1].to_string(), value.compile_matcher()))
+}
+
+/// Whether any of `globs` matches `path` or a directory holding it.
+pub fn matches_within(globs: &[GlobMatcher], path: &str) -> bool {
+    ancestors(path)
+        .chain([path])
+        .any(|entry| any_match(globs, entry))
 }
 
 const NOTHING: &str = "matches nothing";
@@ -666,5 +731,56 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(locations(&problems), ["endpoints.models.paths[0]"]);
+    }
+
+    const MODELS: &str = "[endpoints.models]\npaths = [\"models/*\"]\n";
+
+    #[test]
+    fn machines_check_their_cfg_and_paths() {
+        let ok = check(&format!(
+            "{HEADER}{MODELS}
+            [machines.x86_64]
+            cfg = ['target_arch = \"x86_64\"', 'target_feature=\"avx*\"']
+            paths = [\"core/src/cpu_backend\"]"
+        ));
+        assert!(ok.is_ok(), "{ok:?}");
+        let problems = check(&format!(
+            "{HEADER}{MODELS}
+            [machines.arm]
+            cfg = ['target_arch = aarch64', 'arch = \"arm\"', 'feature = \"[\"']
+            paths = [\"core/src/neon.rs\"]
+            [machines.empty]"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            locations(&problems),
+            [
+                "machines.arm.paths[0]",
+                "machines.arm.cfg[0]",
+                "machines.arm.cfg[1]",
+                "machines.arm.cfg[2]",
+                "machines.empty",
+            ]
+        );
+        assert!(problems[1].message.contains("is not a cfg predicate"));
+        assert!(problems[3].message.contains("invalid value pattern"));
+    }
+
+    #[test]
+    fn cfg_patterns_match_values_by_glob() {
+        let (key, value) = cfg_pattern(" target_feature =\"avx*\" ").unwrap();
+        assert_eq!(key, "target_feature");
+        assert!(value.is_match("avx512f") && value.is_match("avx"));
+        assert!(!value.is_match("sse4.1"));
+        // `feature` is its own key, not a suffix of `target_feature`.
+        assert_eq!(cfg_pattern("feature = \"cuda\"").unwrap().0, "feature");
+    }
+
+    #[test]
+    fn matches_within_reaches_files_inside_a_matched_directory() {
+        let globs = globs(&["core/src/cpu_backend".to_string()]).unwrap();
+        assert!(matches_within(&globs, "core/src/cpu_backend/mod.rs"));
+        assert!(matches_within(&globs, "core/src/cpu_backend"));
+        assert!(!matches_within(&globs, "core/src/cpu_backend.rs"));
     }
 }

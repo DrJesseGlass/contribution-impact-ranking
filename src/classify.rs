@@ -6,11 +6,11 @@
 //! change made against an older base is still compared with this tree, which
 //! is what it would merge into.
 //!
-//! GitHub's GraphQL API doesn't report where a renamed file came from, so
-//! reach shows only a rename's destination. The local clone (step 4) adds
-//! the source.
+//! GitHub's GraphQL API doesn't report where a renamed file came from. With
+//! facts from the local clone, reach also counts the end point a renamed
+//! file leaves as edited; without them it shows only the destination.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use globset::GlobMatcher;
@@ -18,12 +18,19 @@ use regex::Regex;
 
 use crate::config::{self, Config, EndpointMatcher, MatchMode, TypeRule, any_match};
 use crate::model::{ChangedFile, FileStatus, Item};
-use crate::repo::Tree;
+use crate::repo::{Facts, Tree};
 
 pub struct Classifier {
     tree: Tree,
     kinds: Vec<Kind>,
     types: Vec<(String, Vec<Rule>)>,
+    machines: Vec<Machine>,
+}
+
+struct Machine {
+    name: String,
+    cfg: Vec<(String, GlobMatcher)>,
+    paths: Vec<GlobMatcher>,
 }
 
 struct Kind {
@@ -125,7 +132,73 @@ impl Classifier {
                 Ok((name.clone(), rules))
             })
             .collect::<Result<_>>()?;
-        Ok(Self { tree, kinds, types })
+        let machines = config
+            .machines
+            .iter()
+            .map(|(name, machine)| {
+                let cfg = machine
+                    .cfg
+                    .iter()
+                    .map(|pattern| config::cfg_pattern(pattern));
+                Ok(Machine {
+                    name: name.clone(),
+                    cfg: cfg
+                        .collect::<Result<_, String>>()
+                        .map_err(anyhow::Error::msg)?,
+                    paths: config::globs(&machine.paths)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            tree,
+            kinds,
+            types,
+            machines,
+        })
+    }
+
+    /// The machines a change's code is specific to, by name, judged from
+    /// what the local clone says about it: a file under a machine's paths,
+    /// or a file whose changed lines name that machine's cfg predicates and
+    /// no other machine's. A file naming several machines selects between
+    /// them, like device selection or a SIMD dispatch, and is for all.
+    pub fn machines(&self, facts: &Facts) -> Vec<String> {
+        let mut found: BTreeSet<usize> = BTreeSet::new();
+        for file in &facts.files {
+            let named: BTreeSet<usize> = file
+                .cfgs
+                .iter()
+                .filter_map(|cfg| {
+                    let (key, value) = cfg.split_once('=')?;
+                    Some((key, value.trim_matches('"')))
+                })
+                .flat_map(|(key, value)| {
+                    self.machines
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, machine)| {
+                            machine
+                                .cfg
+                                .iter()
+                                .any(|(k, pattern)| k == key && pattern.is_match(value))
+                        })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if named.len() == 1 {
+                found.extend(named);
+            }
+            for (i, machine) in self.machines.iter().enumerate() {
+                let mut paths = std::iter::once(&file.path).chain(&file.old_path);
+                if paths.any(|path| config::matches_within(&machine.paths, path)) {
+                    found.insert(i);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|i| self.machines[i].name.clone())
+            .collect()
     }
 
     /// How many end points of each kind the base tree has.
@@ -148,6 +221,13 @@ impl Classifier {
     /// Types and reach of an item. Issues have no files, so only rules that
     /// set nothing but `title` can match them.
     pub fn classify(&self, item: &Item) -> Classification {
+        self.classify_with(item, None)
+    }
+
+    /// Like [`Classifier::classify`], adding to reach the end points that
+    /// `facts` show files being renamed out of. Types are judged from the
+    /// item alone, so they don't depend on whether the clone had the head.
+    pub fn classify_with(&self, item: &Item, facts: Option<&Facts>) -> Classification {
         let (files, complete) = match &item.change {
             Some(change) => (
                 change.files.as_slice(),
@@ -169,6 +249,18 @@ impl Classifier {
                 })
             })
             .collect();
+        let mut reach = reach;
+        let sources = facts.into_iter().flat_map(|f| &f.files);
+        for source in sources.filter_map(|file| file.old_path.as_deref()) {
+            if let Some((kind, endpoint)) = self.endpoint_of(source) {
+                reach
+                    .endpoints
+                    .entry(kind.to_string())
+                    .or_default()
+                    .entry(endpoint.to_string())
+                    .or_insert(Touch::Edits);
+            }
+        }
         Classification { types, reach }
     }
 
@@ -325,6 +417,13 @@ mod tests {
         [[types.docs]]
         match = "all"
         paths = ["**/*.md"]
+
+        [machines.aarch64]
+        cfg = ['target_arch = "aarch64"', 'target_feature = "neon"']
+        [machines.cpu]
+        paths = ["core/src/cpu_backend"]
+        [machines.x86_64]
+        cfg = ['target_arch = "x86_64"']
     "#;
 
     fn classifier() -> Classifier {
@@ -553,5 +652,94 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("does not fit this tree"), "{err}");
+    }
+
+    /// Facts for `files`, the first of which names `cfgs`.
+    fn facts(cfgs: &[&str], files: &[(&str, Option<&str>)]) -> Facts {
+        Facts {
+            number: 1,
+            head: String::new(),
+            base: String::new(),
+            commits: Vec::new(),
+            files: files
+                .iter()
+                .enumerate()
+                .map(|(i, &(path, old_path))| crate::repo::FileFacts {
+                    path: path.into(),
+                    old_path: old_path.map(String::from),
+                    functions: Default::default(),
+                    cfgs: match i {
+                        0 => cfgs.iter().map(|cfg| cfg.to_string()).collect(),
+                        _ => Default::default(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_rename_also_edits_the_end_point_it_leaves() {
+        let c = classifier();
+        let item = change("Move llama", &[("models/llama/mod.rs", Renamed)]);
+        let moved = facts(&[], &[("models/llama/mod.rs", Some("models/llama.rs"))]);
+        let reach = c.classify_with(&item, Some(&moved)).reach;
+        let models = &reach.endpoints["models"];
+        assert_eq!(models["models/llama"], Touch::Adds);
+        assert_eq!(models["models/llama.rs"], Touch::Edits);
+        // Types don't change, and without facts only the destination shows.
+        assert_eq!(
+            c.classify_with(&item, Some(&moved)).types,
+            c.classify(&item).types
+        );
+        assert!(!c.classify(&item).reach.endpoints["models"].contains_key("models/llama.rs"));
+        // A source in no end point adds nothing to reach.
+        let shared = facts(&[], &[("models/llama/mod.rs", Some("README.md"))]);
+        assert_eq!(
+            c.classify_with(&item, Some(&shared)).reach,
+            c.classify(&item).reach
+        );
+    }
+
+    #[test]
+    fn machines_come_from_cfg_predicates_and_paths() {
+        let c = classifier();
+        let neon = facts(&["target_feature=\"neon\""], &[("models/llama.rs", None)]);
+        assert_eq!(c.machines(&neon), ["aarch64"]);
+        // A file inside the backend directory, or moved out of it.
+        let inside = facts(&[], &[("core/src/cpu_backend/utils.rs", None)]);
+        assert_eq!(c.machines(&inside), ["cpu"]);
+        let moved = facts(
+            &[],
+            &[("core/src/utils.rs", Some("core/src/cpu_backend/utils.rs"))],
+        );
+        assert_eq!(c.machines(&moved), ["cpu"]);
+        // A key that only shares a value names no machine.
+        let other = facts(&["feature=\"neon\""], &[("models/llama.rs", None)]);
+        assert!(c.machines(&other).is_empty());
+    }
+
+    #[test]
+    fn a_file_naming_several_machines_selects_between_them() {
+        let c = classifier();
+        let both = ["target_feature=\"neon\"", "target_arch=\"x86_64\""];
+        // One file names both: a dispatch, for every machine.
+        let dispatch = facts(&both, &[("models/llama.rs", None)]);
+        assert!(c.machines(&dispatch).is_empty());
+        // Two predicates of one machine are still that machine.
+        let one = facts(
+            &["target_feature=\"neon\"", "target_arch=\"aarch64\""],
+            &[("models/llama.rs", None)],
+        );
+        assert_eq!(c.machines(&one), ["aarch64"]);
+        // Each in its own file: both machines.
+        let mut split = facts(
+            &both[..1],
+            &[("models/llama.rs", None), ("models/mod.rs", None)],
+        );
+        split.files[1].cfgs.insert(both[1].to_string());
+        assert_eq!(c.machines(&split), ["aarch64", "x86_64"]);
+        // A dispatch file doesn't hide a machine's paths.
+        let with_path = facts(&both, &[("core/src/cpu_backend/mod.rs", None)]);
+        assert_eq!(c.machines(&with_path), ["cpu"]);
     }
 }

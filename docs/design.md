@@ -78,11 +78,11 @@ Nodes are PRs and issues. Edges:
 | Edge | Detected by |
 |---|---|
 | `fixes` | GraphQL `closingIssuesReferences`; "fixes/closes #N" in body or commits; issue number mentioned in title |
-| `stacked-on` | PR B contains PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases); B's base branch is A's head branch |
+| `stacked-on` | PR B holds PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases), and has commits of its own. A base keeps moving after a stack is cut (#3668 holds 8 of #3667's 10 commits), so B may hold just half of A's commits, if that is at least two. If each holds the other this way, they only share history. Base branches are not compared: on Candle every stack targets `main` from a fork |
 | `overlaps` | Both PRs change the same items (L2/L3) or the same hunks (L0 fallback); predicts merge conflicts |
 | `duplicates` | `overlaps` plus similar title and body (token or shingle similarity; embeddings optional later), or both close the same issue (#4079 and #4082 both close #4064) |
 | `supersedes` | A's changed items are a superset of B's, with tests at least as complete |
-| `series` | `stacked-on` chains plus the same author and branch prefix (`cpu-optimized/*`) |
+| `series` | Connected components of `stacked-on`. Author and branch prefix are not required: 4 of Candle's 13 stacks are built on another contributor's PR |
 
 Clusters are connected components over `overlaps` and `duplicates`.
 
@@ -160,8 +160,8 @@ which is how #3458 shows up as a model-add that edits Gemma 4.
 | `model-change` | Every file is an existing file under `candle-transformers/src/models/**` or `candle-examples/examples/**` |
 | `backend` | Adds a backend end point: a new `candle-core/src/*_backend` directory |
 | `op-kernel` | Any file in `candle-core/src/{op.rs,cpu,*_backend,quantized}`, `candle-kernels`, `candle-metal-kernels`, `candle-flash-attn*`, `candle-nn/src/ops.rs` or `candle-nn/src/attention/cpu_flash` |
-| `cpu-perf` | Any CPU kernel file, and a title that claims a speedup or names an optimization (`1.9x`, `14%`, `faster`, `optimize`). Bodies are not read: PRs of every type quote benchmark numbers there. Subtype (aarch64, x86_64, wasm32) by `cfg(target_arch)` in the diff, from step 4 |
-| `autograd-training` | Any of `candle-core/src/backprop.rs`, `candle-nn/src/{optim,var_map}.rs`; or `backward` in the title, since backward passes for fused ops live in shared files such as `ops.rs`. From step 4, a new `bwd` in the diff can replace the title rule |
+| `cpu-perf` | Any CPU kernel file, and a title that claims a speedup or names an optimization (`1.9x`, `14%`, `faster`, `optimize`). Bodies are not read: PRs of every type quote benchmark numbers there. [Machines](#machines) (aarch64, x86_64, wasm32, cuda, metal, ...) show beside the types |
+| `autograd-training` | Any of `candle-core/src/backprop.rs`, `candle-nn/src/{optim,var_map}.rs`; or `backward` in the title, since backward passes for fused ops live in shared files such as `ops.rs`. A rule on function names in the diff was measured and is not needed: of the 38 open PRs whose non-test code changes a `bwd`, `backward` or `*_grad` function, these rules already catch 34; the rest are three backends implementing the trait and a cumsum op |
 | `onnx` | Any file in `candle-onnx/**` |
 | `datasets` | Every file in `candle-datasets/**` |
 | `infra` | Every file in `.github/**` or a `Cargo.toml`; or a `Cargo.toml` change titled as a bump (`Bump ...`, `(deps)`) |
@@ -175,11 +175,31 @@ example helpers, which go to the standard lane.
 "Speculative decoding", "f16 KV" and similar are **topics**, derived from
 `series` edges and clusters, not types.
 
+## Machines
+
+A machine is what code can be specific to: an architecture or an
+accelerator. The target config defines each one (`[machines.<name>]`) by cfg
+predicates and paths. A PR is specific to a machine when it changes a file
+under one of the paths, or a Rust file whose added or removed lines name the
+machine's predicates (outside `not(...)`) and no other machine's. A file
+that names several machines selects between them, as device selection and
+SIMD dispatch do, and that code is for all of them. This needs the diff, so
+it comes from the local clone.
+
+Candle's machines are `aarch64`, `x86_64` and `wasm32`, by `target_arch`,
+`target_feature` and the per-architecture files (`cpu/neon.rs`,
+`quantized/avx.rs`, ...); `cuda` and `metal`, by feature and by backend and
+kernel paths; and `rocm` and `wgpu`, by feature alone, since main has no
+such backend yet. `mkl` and `accelerate` are not machines: they choose a
+BLAS, and every example names both. The rule misses intent that only the
+title states: #3741 fixes the wasm32 build by gating kernels on `avx2` and
+`neon`, and so names no single machine. Finer classes (`x86_64-avx512`) can
+be separate machines when the coverage matrix needs them.
+
 ## Machine coverage and benchmark blocks
 
-Machine classes (config): `cpu-aarch64-neon`, `cpu-x86_64-avx2`,
-`cpu-x86_64-avx512`, `cuda`, `metal`, `wasm32-simd128`, `vulkan`, `wgpu`. The
-config maps concrete machines (e.g. "MacBook Air M1") to a class.
+The config maps concrete machines (e.g. "MacBook Air M1") to a
+[machine](#machines), so benchmark results land in the coverage matrix.
 
 Benchmark evidence comes from a fenced block in the PR body or a comment, so
 the coverage matrix doesn't depend on parsing prose:
@@ -329,18 +349,19 @@ settle.
 | `model` | `Item`: the source-neutral record every later stage reads |
 | `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M8) sits beside it |
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
-| `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks; later edges and scores. Normalized, so it can be queried directly |
+| `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
 | `snapshot` | Incremental sync from the source into `store` |
-| `repo` | Local clone: commit ancestry, `patch-id`, blame, diffs |
-| `classify` | Types from the config's rules, and L0 reach: which end points a PR's files fall in, and which of them it adds |
+| `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts, files with rename sources, the functions each Rust file's diff touches, and cfg predicates. Later blame |
+| `local` | Facts for a set of PRs: fetches the heads the work clone lacks, reads facts in parallel, caches them by head and revision |
+| `classify` | Types from the config's rules; L0 reach: which end points a PR's files fall in, and which of them it adds (with facts, also the end points renamed files leave); machines |
 | `codegraph` | Levels L1-L3 and blast radius through references |
-| `workgraph` | Edges, clusters, stacks, series |
+| `workgraph` | Edges, clusters, stacks (with each stack's own commits and lines), series |
 | `score` | Effective size, risk, value, coverage |
 | `order` | Lanes and review order |
 | `report` | Static HTML, CSV/JSON; Projects v2 sync |
 
-CLI subcommands: `check-config`, `record-fixtures`, `snapshot`, `analyze`,
-`report`, `sync-project`.
+CLI subcommands: `check-config`, `record-fixtures`, `record-facts`,
+`snapshot`, `analyze`, `report`, `sync-project`.
 
 Dependencies. Chosen ones are marked; the rest are candidates.
 
@@ -351,7 +372,7 @@ Dependencies. Chosen ones are marked; the rest are candidates.
 | Time | `jiff` (chosen) |
 | Path globs | `globset` (chosen) |
 | Storage | `rusqlite` with bundled SQLite (chosen) |
-| Git | `gix` (gitoxide) or `git2` |
+| Git | the `git` CLI (chosen): `patch-id`, rename detection and the built-in Rust diff driver come with it. Spawning processes is the cost, so heads are listed with one `for-each-ref` and facts are cached; `gix` if that stops being enough |
 | Rust code graph | `cargo_metadata`, `syn`, `scip` (reads rust-analyzer's SCIP output) |
 | Other languages (later) | `tree-sitter` |
 | Serialization | `serde`, `serde_json`, `toml` (chosen) |
@@ -367,8 +388,9 @@ into their own repo.
 The Candle config is
 [`targets/huggingface-candle.toml`](../targets/huggingface-candle.toml), and
 its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
-`paths` and `exclude`, and `[[types.<name>]]` rules with `match`, `paths`,
-`files`, `adds`, `allow_edits` and `title`. `check-config` validates it
+`paths` and `exclude`, `[[types.<name>]]` rules with `match`, `paths`,
+`files`, `adds`, `allow_edits` and `title`, and `[machines.<name>]` with
+`cfg` and `paths`. `check-config` validates it
 against a revision of a local clone:
 
 ```sh
@@ -385,8 +407,8 @@ tests     = 0.25
 examples  = 0.5
 generated = 0.0
 
-[machines]       # M5
-"MacBook Air M1 8GB" = "cpu-aarch64-neon"
+[hardware]       # M5: concrete machines, each mapped to a [machines] name
+"MacBook Air M1 8GB" = "aarch64"
 ```
 
 ## Milestones
@@ -423,7 +445,7 @@ they are not tests.
 | 2a (done) | `model`: the source-neutral `Item`; `github`: GraphQL client (batched by number, nested pages followed, retries); `record-fixtures` | The snapshot's 47 items are in `tests/fixtures/huggingface-candle.json`, and tests check the snapshot's facts against it offline |
 | 2b (done) | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items. Measured 2026-11-26: 467 PRs and 547 issues for 44 points in 96 s; the next run fetched 4 items for 2 points |
 | 3 (done) | Path-rule types; file-to-end-point mapping (L0 reach); `analyze` | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model. Corrections and new findings are in the snapshot doc |
-| 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals for types: `cfg(target_arch)` subtypes of `cpu-perf`, backward passes in shared files | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64 |
+| 4 (done) | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals: machines from `cfg` predicates and paths, rename sources in reach. A function-name rule for backward passes was measured and dropped (see `autograd-training`) | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64. Measured 2026-11-27 on 467 open PRs: 13 stacks in 13 series; #3668 has 8 commits of its own (3 merges), +293 -139, and #3684 6 on #3682. Fetching every head took about 50 s and 27 MB, reading their facts 25 s on 8 threads; a run with nothing new takes under a second |
 | 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
 | 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |

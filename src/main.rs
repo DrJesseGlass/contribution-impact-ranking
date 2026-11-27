@@ -6,12 +6,14 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use contribution_impact_ranking::classify::{Classification, Classifier, Touch};
 use contribution_impact_ranking::config::{Config, Repository};
-use contribution_impact_ranking::fixtures::Fixture;
+use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::{self, GitHub, Http};
+use contribution_impact_ranking::local;
 use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
-use contribution_impact_ranking::repo;
+use contribution_impact_ranking::repo::{self, Facts, WorkClone};
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
+use contribution_impact_ranking::workgraph::{self, Stack};
 use jiff::Timestamp;
 
 /// Ranks a GitHub repository's open pull requests and issues by impact.
@@ -58,6 +60,28 @@ enum Command {
         /// Issue and pull request numbers.
         numbers: Vec<u64>,
     },
+    /// Record what the local clone says about a fixture's pull requests, at
+    /// the heads the fixture holds, as a test fixture.
+    ///
+    /// Fetches the heads into the work clone like `analyze`, and fails if
+    /// GitHub's heads have moved on from the fixture's: re-record that first.
+    RecordFacts {
+        /// The target's TOML file; its [repository] says where to fetch from.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The item fixture whose pull requests to record.
+        #[arg(long)]
+        fixture: PathBuf,
+        /// The file to write, e.g. tests/fixtures/huggingface-candle-git.json.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Bring a local SQLite snapshot of a target's open issues and pull
     /// requests up to date.
     ///
@@ -77,12 +101,17 @@ enum Command {
         #[arg(long)]
         full: bool,
     },
-    /// Show the types and reach of the pull requests in a snapshot.
+    /// Show the types, reach, machines and stacks of the pull requests in a
+    /// snapshot.
     ///
     /// Each is compared with a revision of a local clone, normally the
     /// target's default branch: an end point that revision lacks is one the
     /// pull request adds. Reach is by path alone for now (L0). Run `snapshot`
     /// first.
+    ///
+    /// Pull request heads are fetched from GitHub into a work clone beside
+    /// the snapshot (data/<owner>-<name>.git), never into the local clone,
+    /// and only when the snapshot records a head the work clone lacks.
     Analyze {
         /// The target's TOML file.
         #[arg(long)]
@@ -116,6 +145,13 @@ fn main() -> Result<ExitCode> {
             out,
             numbers,
         } => record_fixtures(&target, &out, numbers),
+        Command::RecordFacts {
+            target,
+            repo,
+            rev,
+            fixture,
+            out,
+        } => record_facts(&target, &repo, &rev, &fixture, &out),
         Command::Snapshot { target, db, full } => snapshot(&target, db, full),
         Command::Analyze {
             target,
@@ -148,22 +184,23 @@ fn analyze(
     if !db.exists() {
         bail!("{} does not exist; run `snapshot` first", db.display());
     }
-    let store = Store::open(&db)?;
+    let mut store = Store::open(&db)?;
     let commit = repo::resolve_commit(repo_path, rev)?;
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
 
-    let mut items: Vec<Item> = store
+    let changes: Vec<Item> = store
         .items(&repo)?
         .into_iter()
         .filter(|item| item.kind == ItemKind::Change)
-        .filter(|item| {
-            if numbers.is_empty() {
-                item.state == ItemState::Open
-            } else {
-                numbers.contains(&item.number)
-            }
-        })
         .collect();
+    let shown = |item: &&Item| {
+        if numbers.is_empty() {
+            item.state == ItemState::Open
+        } else {
+            numbers.contains(&item.number)
+        }
+    };
+    let mut items: Vec<&Item> = changes.iter().filter(shown).collect();
     for number in numbers {
         if !items.iter().any(|item| item.number == *number) {
             eprintln!(
@@ -173,6 +210,55 @@ fn analyze(
         }
     }
     items.sort_by_key(|item| std::cmp::Reverse(item.number));
+
+    // Stacks are found among every open pull request, not just those shown.
+    let work = WorkClone::open(&db.with_extension("git"), repo_path)?;
+    if work.commit_of(&commit)?.is_none() {
+        bail!(
+            "{rev} ({commit}) is not reachable from any ref of {}",
+            repo_path.display()
+        );
+    }
+    let related: Vec<&Item> = changes
+        .iter()
+        .filter(|item| item.state == ItemState::Open || shown(item))
+        .collect();
+    let gathered = local::gather(
+        &work,
+        &mut store,
+        &repo,
+        &format!("https://github.com/{repo}"),
+        &commit,
+        &related,
+        |n| {
+            eprintln!(
+                "fetching {n} pull request heads into {}",
+                work.path().display()
+            )
+        },
+    )?;
+    if !gathered.unfetched.is_empty() {
+        eprintln!(
+            "warning: could not fetch the head of {}; they have no stacks or machines",
+            numbered(&gathered.unfetched)
+        );
+    }
+    if !gathered.moved.is_empty() {
+        eprintln!(
+            "warning: {} moved since the snapshot; run `snapshot` to update their files",
+            numbered(&gathered.moved)
+        );
+    }
+    let facts: BTreeMap<u64, &Facts> = gathered.facts.iter().map(|f| (f.number, f)).collect();
+    let stacks = workgraph::stacks(&gathered.facts);
+    let series = workgraph::series(&stacks);
+    let stacks: BTreeMap<u64, &Stack> = stacks.iter().map(|s| (s.number, s)).collect();
+    let mut tops: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for stack in stacks.values() {
+        for &base in &stack.bases {
+            tops.entry(base).or_default().push(stack.number);
+        }
+    }
 
     println!(
         "{repo}: {} pull requests, compared with {rev} ({})",
@@ -188,10 +274,22 @@ fn analyze(
     println!("reach: +N end points added, ~N edited\n");
 
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &items {
-        let classification = classifier.classify(item);
-        for line in describe(&classifier, item, &classification) {
+    let mut machine_tally: BTreeMap<String, usize> = BTreeMap::new();
+    for &item in &items {
+        let facts = facts.get(&item.number).copied();
+        let classification = classifier.classify_with(item, facts);
+        let machines = facts.map_or_else(Vec::new, |f| classifier.machines(f));
+        for line in describe(&classifier, item, &classification, &machines) {
             println!("{line}");
+        }
+        if let Some(stack) = stacks.get(&item.number) {
+            println!("       {}", describe_stack(stack));
+        }
+        if let Some(tops) = tops.get(&item.number) {
+            println!("       base of {}", numbered(tops));
+        }
+        for machine in machines {
+            *machine_tally.entry(machine).or_default() += 1;
         }
         let names = classification.types.iter().map(|t| t.name.clone());
         let names: Vec<String> = names.collect();
@@ -207,17 +305,64 @@ fn analyze(
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
     println!("\ntypes: {}", tally.join(", "));
+    let machine_tally: Vec<String> = machine_tally
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    if !machine_tally.is_empty() {
+        println!("machines: {}", machine_tally.join(", "));
+    }
+    // Series found among all open pull requests, holding one shown here.
+    let series: Vec<String> = series
+        .iter()
+        .filter(|s| s.iter().any(|n| items.iter().any(|item| item.number == *n)))
+        .map(|s| numbered(s))
+        .collect();
+    if !series.is_empty() {
+        println!("series: {}", series.join("; "));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
+/// `#1, #2, #3`.
+fn numbered(numbers: &[u64]) -> String {
+    let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    all.join(", ")
+}
+
+/// What a stacked pull request is built on, and what it adds to that.
+fn describe_stack(stack: &Stack) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let merges = match stack.new_merges {
+        0 => String::new(),
+        n => format!(" ({n} merge{})", plural(n)),
+    };
+    format!(
+        "stacked on {}: {} commit{} of its own{merges}, +{} -{}",
+        numbered(&stack.bases),
+        stack.new_commits,
+        plural(stack.new_commits),
+        stack.additions,
+        stack.deletions
+    )
+}
+
 /// One line per pull request, plus one per type that also changes more.
-fn describe(classifier: &Classifier, item: &Item, c: &Classification) -> Vec<String> {
+fn describe(
+    classifier: &Classifier,
+    item: &Item,
+    c: &Classification,
+    machines: &[String],
+) -> Vec<String> {
     let types: Vec<&str> = c.types.iter().map(|t| t.name.as_str()).collect();
-    let types = if types.is_empty() {
+    let mut types = if types.is_empty() {
         "-".to_string()
     } else {
         types.join(", ")
     };
+    if !machines.is_empty() {
+        types = format!("{types} [{}]", machines.join(", "));
+    }
     let mut reach: Vec<String> = c
         .reach
         .endpoints
@@ -288,6 +433,73 @@ fn describe(classifier: &Classifier, item: &Item, c: &Classification) -> Vec<Str
         ));
     }
     lines
+}
+
+fn record_facts(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    fixture_path: &Path,
+    out: &Path,
+) -> Result<ExitCode> {
+    let config = Config::load(target)?;
+    let repo = format!("{}/{}", config.repository.owner, config.repository.name);
+    let fixture = Fixture::load(fixture_path)?;
+    if fixture.repository != repo {
+        bail!(
+            "{} holds items from {}, not {repo}",
+            fixture_path.display(),
+            fixture.repository
+        );
+    }
+    let commit = repo::resolve_commit(repo_path, rev)?;
+    let work = WorkClone::open(
+        &default_db(&config.repository).with_extension("git"),
+        repo_path,
+    )?;
+    let changes: Vec<&Item> = fixture
+        .items
+        .iter()
+        .filter(|item| item.kind == ItemKind::Change)
+        .collect();
+    // A throwaway cache, so the facts are read from git now.
+    let mut cache = Store::in_memory()?;
+    let gathered = local::gather(
+        &work,
+        &mut cache,
+        &repo,
+        &format!("https://github.com/{repo}"),
+        &commit,
+        &changes,
+        |n| {
+            eprintln!(
+                "fetching {n} pull request heads into {}",
+                work.path().display()
+            )
+        },
+    )?;
+    if !gathered.unfetched.is_empty() || !gathered.moved.is_empty() {
+        bail!(
+            "heads unavailable ({}) or moved since the fixture was recorded ({}); \
+             re-record {} first",
+            numbered(&gathered.unfetched),
+            numbered(&gathered.moved),
+            fixture_path.display()
+        );
+    }
+    let recorded = GitFixture {
+        repository: repo,
+        rev: commit,
+        facts: gathered.facts,
+    };
+    recorded.save(out)?;
+    println!(
+        "{}: facts for {} pull requests, compared with {rev} ({})",
+        out.display(),
+        recorded.facts.len(),
+        &recorded.rev[..12]
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> {

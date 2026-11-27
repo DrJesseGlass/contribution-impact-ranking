@@ -289,7 +289,7 @@ guesses missed:
   main's `gemma.rs`, `gemma2.rs`, `gemma3.rs` and `quantized_gemma3.rs`,
   which match their new names. GitHub's GraphQL API doesn't report a
   rename's old path, so confirming that, and that those four end points go
-  away, waits for the local clone (step 4).
+  away, waits for the local clone (step 4). Confirmed in step 4, below.
 - **Perf claims in bodies are too noisy to use.** Backend PRs (#3801), the
   backward-pass PRs (#4059, #4060) and others quote benchmark numbers, and
   one quotes a CPU model ("7700X"). Titles state the claim when it is the
@@ -297,11 +297,90 @@ guesses missed:
 - **Two stack candidates for step 4.** All 11 commits of #3682 are in #3684,
   so #3684 is stacked on #3682 with 6 new commits. Both also carry #3741's
   change to `candle-core/src/cpu/mod.rs` (+8/-40) without sharing its
-  commits, which `patch-id` should match.
+  commits, which `patch-id` should match. It doesn't; see step 4, below.
 
 Across the whole open backlog (467 PRs): op-kernel 190, model-change 65,
 model-add 41, autograd-training 39, onnx 33, infra 14, docs 11, cpu-perf 10,
 backend 5, datasets 2, no type 104 (22%). The untyped PRs are mostly small
 fixes in core tensor code (45), `candle-transformers` outside `models/`
 (33), `candle-nn` layers (28) and example helpers (26).
+
+## Stacks and machines (M1 step 4, 2026-11-27)
+
+`analyze` now fetches every open PR's head into a work clone beside the
+snapshot and reads each one's commits, `patch-id`s and diff against main at
+`e91e46595c4c`. `tests/candle_stacks.rs` pins the fixture's part of this,
+from `tests/fixtures/huggingface-candle-git.json`.
+
+**The f16 KV series.** #3668 holds all of #3664's 4 commits and #3665's 2,
+4 of #3666's 5 and 8 of #3667's 10: both bases gained commits after the
+stack was cut. Its own work is 8 commits, 3 of them merges, +293 -139. The
+four bases share no commits with each other. #3684 holds all 11 of #3682's
+commits and adds 6 (+413 -140).
+
+**13 stacks across the backlog**, each its own series:
+
+| Stack | On | Own commits | Same author |
+|---|---|---|---|
+| #2920 ONNX LRN | #2981 ONNX EyeLike | 9 | no |
+| #3027 VarMap overhaul | #2998 GLU variants | 2 | yes |
+| #3577 INT8 KV cache | #3576 flash-attn kernel bump | 1 | yes |
+| #3592 ONNX DequantizeLinear | #3571 ONNX NonZero | 9 | yes |
+| #3606 flash-attn v3 causal fix | #3597 flash-attn v3 LSE fix | 2 | yes |
+| #3668 f16 KV model core | #3664-#3667 | 8 | yes |
+| #3681 ONNX device propagation | #3680 GELU precision | 2 | yes |
+| #3684 smaller wasm footprint | #3682 wasm browser perf | 6 | yes |
+| #3805 conv2d 3x3 fast path | #3804 conv2d strides | 1 | yes |
+| #3895 CUDA F8E4M3 fixes | #3911 F8E4M3 kernel names | 7 | no |
+| #3906 gated-DeltaNet scan | #3897 gated-DeltaNet decode | 2 | yes |
+| #4069 LFM2-VL | #4026 LFM2.5 | 2 | no |
+| #4156 Metal q4_0/q8_0 tiles | #3898 Metal batch mat-vec | 2 | no |
+
+Four are built on another contributor's open PR, so `series` doesn't
+require the same author. No stack is deeper than one level apart from
+#3668's four bases.
+
+**#3741 is the same fix as part of #3682, written separately.** Their
+changes to `candle-core/src/cpu/mod.rs` are line for line the same except
+the order inside `any(...)`: `target_feature = "neon", target_feature =
+"avx2"` in one, the reverse in the other. Neither SHA nor `patch-id` can
+see that, and #3741's commits each mix it with clippy fixes elsewhere. It
+is a `duplicates` case for step 5, not a stack.
+
+**Machines** (open backlog): metal 70, cuda 70, wasm32 18, aarch64 14,
+x86_64 3, rocm 2, wgpu 1. #3722 and #3723 are aarch64 only. #3667 adds its
+new quantized type to the CUDA and Metal backends as well as NEON. Two
+rules came from this data:
+
+- *A file that names several machines is for all of them.* Taking every
+  predicate at face value tagged the ROCm backend (#3801) as Metal and
+  aarch64, through device-selection code such as
+  `#[cfg(all(feature = "cuda", not(feature = "metal")))]`, and the wasm
+  PRs (#3682, #3684) as x86_64 and aarch64, through the SIMD dispatch in
+  `cpu/mod.rs`. Dropping feature predicates instead lost true tags:
+  Metal-only tests (#3704, #4055) and a Metal-gated block in a model
+  (#4148). Judged per file, the ROCm PRs (#3424, #3801) are `rocm` and the
+  wasm PRs `wasm32`, and the Metal tests keep `metal`. This is why `rocm`
+  and `wgpu` are machines though main has neither backend: naming them
+  lets device selection read as dispatch.
+- *A predicate inside `not(...)` doesn't count*: `#[cfg(not(any(feature =
+  "metal", ...)))]` marks code for everything else.
+
+What the rules can't see: #3741 fixes the wasm32 build by gating f16 and
+bf16 kernels on `avx2` and `neon`, so its one Rust file names three
+machines and it gets none. Only its title says wasm32. `mkl` (51 PRs) and
+`accelerate` (47) are the most common predicates, because every example
+names both; they choose a BLAS and are not machines.
+
+**Rename sources.** Only 2 open PRs rename files. #3325 moves `gemma.rs`,
+`gemma2.rs`, `gemma3.rs` and `quantized_gemma3.rs` into `models/gemma/`, so
+its reach now edits those four model end points as well as adding
+`models/gemma`. #3521's renames are git pairing look-alike generated
+flash-attention kernels, one deleted and one added.
+
+**Backward passes by function name.** 38 open PRs change a `bwd`,
+`backward` or `*_grad` function outside tests. The path and title rules
+already make 34 of them `autograd-training`. The other four are three
+backends implementing the op trait (#1466, #3379, #3467) and a cumsum op
+(#3700), so a function-name rule would add noise, not recall.
 
