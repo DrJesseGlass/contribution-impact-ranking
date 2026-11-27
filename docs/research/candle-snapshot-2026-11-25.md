@@ -233,3 +233,19 @@ manual searching missed:
 - **GitHub lists at most 250 commits per PR.** #4110 has 287. The fixture
   keeps the true count (`commit_count`), and the local clone (step 4)
   provides the full list.
+
+## Full backlog (2026-11-26)
+
+`snapshot` stores every open item (467 PRs, 547 issues) in
+`data/huggingface-candle.sqlite`, which is not committed. Querying it shows
+that shared closing references are common: 97 open PRs declare one, and 10
+issues are each claimed by two or three open PRs (21 PRs in all), for
+example #3582 by #3610, #3624 and #3646. These are duplicate candidates for
+step 5 that cost nothing to find. The query:
+
+```sql
+SELECT target_number, group_concat(number, ' ')
+FROM closes JOIN items USING (repo, number)
+WHERE state = 'open'
+GROUP BY target_repo, target_number HAVING count(*) > 1;
+```

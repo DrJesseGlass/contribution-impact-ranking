@@ -1,0 +1,579 @@
+//! The local SQLite snapshot: every tracked item, plus how far each kind has
+//! been synced. It is a cache of the source, so an unknown schema version is
+//! fixed by deleting the file and running `snapshot` again.
+//!
+//! Tables are normalized so the snapshot can be queried directly, e.g.
+//! `SELECT path, count(*) FROM files GROUP BY path ORDER BY 2 DESC`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE items (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    author TEXT,
+    state TEXT NOT NULL,
+    state_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT,
+    thumbs_up INTEGER NOT NULL,
+    comment_count INTEGER NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+CREATE TABLE labels (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (repo, number, position),
+    FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
+);
+CREATE TABLE changes (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    draft INTEGER NOT NULL,
+    merged_at TEXT,
+    base_ref TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_ref TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    head_repo TEXT,
+    additions INTEGER NOT NULL,
+    deletions INTEGER NOT NULL,
+    file_count INTEGER NOT NULL,
+    commit_count INTEGER NOT NULL,
+    PRIMARY KEY (repo, number),
+    FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
+);
+CREATE TABLE files (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    additions INTEGER NOT NULL,
+    deletions INTEGER NOT NULL,
+    PRIMARY KEY (repo, number, position),
+    FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
+);
+CREATE INDEX files_by_path ON files (path);
+CREATE TABLE commits (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    sha TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    author TEXT,
+    authored_at TEXT NOT NULL,
+    PRIMARY KEY (repo, number, position),
+    FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
+);
+CREATE INDEX commits_by_sha ON commits (sha);
+CREATE TABLE closes (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    target_repo TEXT NOT NULL,
+    target_number INTEGER NOT NULL,
+    PRIMARY KEY (repo, number, position),
+    FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
+);
+-- How far each kind of item has been synced: every update at or after
+-- `watermark` has yet to be seen.
+CREATE TABLE sync (
+    repo TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    watermark TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (repo, kind)
+);
+";
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens the snapshot at `path`, creating it (and its directory) if
+    /// needed.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn).with_context(|| format!("opening {}", path.display()))
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => {
+                conn.execute_batch(SCHEMA)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            other => bail!(
+                "snapshot schema version {other}, but this build reads {SCHEMA_VERSION}; \
+                 delete the file and run `snapshot` again"
+            ),
+        }
+        Ok(Self { conn })
+    }
+
+    /// Replaces each item and everything recorded under it.
+    pub fn upsert(&mut self, items: &[Item]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        write_items(&tx, items)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces `items` and moves `kind`'s watermark, together: if either
+    /// fails, neither happens.
+    pub fn save_sync(
+        &mut self,
+        repo: &str,
+        kind: ItemKind,
+        items: &[Item],
+        watermark: Option<Timestamp>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        write_items(&tx, items)?;
+        if let Some(watermark) = watermark {
+            tx.execute(
+                "INSERT INTO sync (repo, kind, watermark, synced_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (repo, kind) DO UPDATE SET watermark = ?3, synced_at = ?4",
+                params![
+                    repo,
+                    text(&kind),
+                    watermark.to_string(),
+                    Timestamp::now().to_string()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Where the next sync of `kind` starts, or `None` if it was never
+    /// synced.
+    pub fn watermark(&self, repo: &str, kind: ItemKind) -> Result<Option<Timestamp>> {
+        let watermark: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT watermark FROM sync WHERE repo = ?1 AND kind = ?2",
+                params![repo, text(&kind)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        watermark.map(|w| parse_time(&w)).transpose()
+    }
+
+    /// The state of every stored item of `kind`.
+    pub fn states(&self, repo: &str, kind: ItemKind) -> Result<HashMap<u64, ItemState>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT number, state FROM items WHERE repo = ?1 AND kind = ?2")?;
+        let rows = statement.query_map(params![repo, text(&kind)], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut states = HashMap::new();
+        for row in rows {
+            let (number, state) = row?;
+            states.insert(number, from_text(&state)?);
+        }
+        Ok(states)
+    }
+
+    pub fn count(&self, repo: &str, kind: ItemKind, state: ItemState) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM items WHERE repo = ?1 AND kind = ?2 AND state = ?3",
+            params![repo, text(&kind), text(&state)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Every stored item of `repo`, in number order.
+    pub fn items(&self, repo: &str) -> Result<Vec<Item>> {
+        let mut items = BTreeMap::new();
+        let mut statement = self.conn.prepare(
+            "SELECT number, kind, url, title, body, author, state, state_reason, created_at,
+                    updated_at, closed_at, thumbs_up, comment_count
+             FROM items WHERE repo = ?1",
+        )?;
+        let mut rows = statement.query(params![repo])?;
+        while let Some(row) = rows.next()? {
+            let number: u64 = row.get(0)?;
+            items.insert(
+                number,
+                Item {
+                    repo: repo.to_string(),
+                    number,
+                    kind: from_text(&row.get::<_, String>(1)?)?,
+                    url: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    author: row.get(5)?,
+                    state: from_text(&row.get::<_, String>(6)?)?,
+                    state_reason: row.get(7)?,
+                    created_at: time(row, 8)?,
+                    updated_at: time(row, 9)?,
+                    closed_at: optional_time(row, 10)?,
+                    labels: Vec::new(),
+                    thumbs_up: row.get(11)?,
+                    comment_count: row.get(12)?,
+                    change: None,
+                },
+            );
+        }
+
+        self.each(
+            repo,
+            "SELECT number, name FROM labels WHERE repo = ?1 ORDER BY number, position",
+            |row| {
+                item(&mut items, row)?.labels.push(row.get(1)?);
+                Ok(())
+            },
+        )?;
+        self.each(
+            repo,
+            "SELECT number, draft, merged_at, base_ref, base_sha, head_ref, head_sha, head_repo,
+                    additions, deletions, file_count, commit_count
+             FROM changes WHERE repo = ?1",
+            |row| {
+                item(&mut items, row)?.change = Some(Change {
+                    draft: row.get(1)?,
+                    merged_at: optional_time(row, 2)?,
+                    base_ref: row.get(3)?,
+                    base_sha: row.get(4)?,
+                    head_ref: row.get(5)?,
+                    head_sha: row.get(6)?,
+                    head_repo: row.get(7)?,
+                    additions: row.get(8)?,
+                    deletions: row.get(9)?,
+                    file_count: row.get(10)?,
+                    commit_count: row.get(11)?,
+                    files: Vec::new(),
+                    commits: Vec::new(),
+                    closes: Vec::new(),
+                });
+                Ok(())
+            },
+        )?;
+        self.each(
+            repo,
+            "SELECT number, path, status, additions, deletions FROM files
+             WHERE repo = ?1 ORDER BY number, position",
+            |row| {
+                change(&mut items, row)?.files.push(ChangedFile {
+                    path: row.get(1)?,
+                    status: from_text(&row.get::<_, String>(2)?)?,
+                    additions: row.get(3)?,
+                    deletions: row.get(4)?,
+                });
+                Ok(())
+            },
+        )?;
+        self.each(
+            repo,
+            "SELECT number, sha, headline, author, authored_at FROM commits
+             WHERE repo = ?1 ORDER BY number, position",
+            |row| {
+                change(&mut items, row)?.commits.push(Commit {
+                    sha: row.get(1)?,
+                    headline: row.get(2)?,
+                    author: row.get(3)?,
+                    authored_at: time(row, 4)?,
+                });
+                Ok(())
+            },
+        )?;
+        self.each(
+            repo,
+            "SELECT number, target_repo, target_number FROM closes
+             WHERE repo = ?1 ORDER BY number, position",
+            |row| {
+                change(&mut items, row)?.closes.push(ItemRef {
+                    repo: row.get(1)?,
+                    number: row.get(2)?,
+                });
+                Ok(())
+            },
+        )?;
+        Ok(items.into_values().collect())
+    }
+
+    /// Runs `sql`, with `repo` as `?1`, calling `f` on each row.
+    fn each(&self, repo: &str, sql: &str, mut f: impl FnMut(&Row) -> Result<()>) -> Result<()> {
+        let mut statement = self.conn.prepare(sql)?;
+        let mut rows = statement.query(params![repo])?;
+        while let Some(row) = rows.next()? {
+            f(row)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_items(tx: &Transaction, items: &[Item]) -> Result<()> {
+    for item in items {
+        let key = params![item.repo, item.number];
+        // Children go with it (ON DELETE CASCADE).
+        tx.execute("DELETE FROM items WHERE repo = ?1 AND number = ?2", key)?;
+        tx.execute(
+            "INSERT INTO items (repo, number, kind, url, title, body, author, state, state_reason,
+                                created_at, updated_at, closed_at, thumbs_up, comment_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                item.repo,
+                item.number,
+                text(&item.kind),
+                item.url,
+                item.title,
+                item.body,
+                item.author,
+                text(&item.state),
+                item.state_reason,
+                item.created_at.to_string(),
+                item.updated_at.to_string(),
+                item.closed_at.map(|t| t.to_string()),
+                item.thumbs_up,
+                item.comment_count,
+            ],
+        )?;
+        for (position, label) in item.labels.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO labels (repo, number, position, name) VALUES (?1, ?2, ?3, ?4)",
+                params![item.repo, item.number, position, label],
+            )?;
+        }
+        let Some(change) = &item.change else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO changes (repo, number, draft, merged_at, base_ref, base_sha, head_ref,
+                                  head_sha, head_repo, additions, deletions, file_count,
+                                  commit_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                item.repo,
+                item.number,
+                change.draft,
+                change.merged_at.map(|t| t.to_string()),
+                change.base_ref,
+                change.base_sha,
+                change.head_ref,
+                change.head_sha,
+                change.head_repo,
+                change.additions,
+                change.deletions,
+                change.file_count,
+                change.commit_count,
+            ],
+        )?;
+        for (position, file) in change.files.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO files (repo, number, position, path, status, additions, deletions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    item.repo,
+                    item.number,
+                    position,
+                    file.path,
+                    text(&file.status),
+                    file.additions,
+                    file.deletions,
+                ],
+            )?;
+        }
+        for (position, commit) in change.commits.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO commits (repo, number, position, sha, headline, author, authored_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    item.repo,
+                    item.number,
+                    position,
+                    commit.sha,
+                    commit.headline,
+                    commit.author,
+                    commit.authored_at.to_string(),
+                ],
+            )?;
+        }
+        for (position, target) in change.closes.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO closes (repo, number, position, target_repo, target_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![item.repo, item.number, position, target.repo, target.number],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// An enum's name as the fixtures spell it (`change`, `merged`, ...).
+fn text<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => unreachable!("model enums serialize as strings"),
+    }
+}
+
+fn from_text<T: DeserializeOwned>(name: &str) -> Result<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_string()))
+        .with_context(|| format!("unknown value `{name}` in the snapshot"))
+}
+
+fn parse_time(text: &str) -> Result<Timestamp> {
+    text.parse()
+        .with_context(|| format!("bad timestamp `{text}` in the snapshot"))
+}
+
+fn time(row: &Row, column: usize) -> Result<Timestamp> {
+    parse_time(&row.get::<_, String>(column)?)
+}
+
+fn optional_time(row: &Row, column: usize) -> Result<Option<Timestamp>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|t| parse_time(&t))
+        .transpose()
+}
+
+fn item<'a>(items: &'a mut BTreeMap<u64, Item>, row: &Row) -> Result<&'a mut Item> {
+    let number: u64 = row.get(0)?;
+    items
+        .get_mut(&number)
+        .with_context(|| format!("snapshot has rows for #{number} but no item"))
+}
+
+fn change<'a>(items: &'a mut BTreeMap<u64, Item>, row: &Row) -> Result<&'a mut Change> {
+    let item = item(items, row)?;
+    let number = item.number;
+    item.change
+        .as_mut()
+        .with_context(|| format!("snapshot has change rows for #{number}, which is no change"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::Fixture;
+
+    fn candle() -> Vec<Item> {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/huggingface-candle.json");
+        Fixture::load(&path).unwrap().items
+    }
+
+    #[test]
+    fn items_round_trip_exactly() {
+        let items = candle();
+        let mut store = Store::in_memory().unwrap();
+        store.upsert(&items).unwrap();
+        assert_eq!(store.items("huggingface/candle").unwrap(), items);
+        assert!(store.items("other/repo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_replaces_an_item_and_everything_under_it() {
+        let mut items = candle();
+        let mut store = Store::in_memory().unwrap();
+        store.upsert(&items).unwrap();
+
+        let stack = items.iter_mut().find(|i| i.number == 3668).unwrap();
+        stack.state = ItemState::Merged;
+        stack.labels = vec!["merged".into()];
+        let change = stack.change.as_mut().unwrap();
+        change.files.truncate(1);
+        change.commits.clear();
+        let stack = stack.clone();
+        store.upsert(std::slice::from_ref(&stack)).unwrap();
+
+        let stored = store.items("huggingface/candle").unwrap();
+        assert_eq!(stored.len(), items.len());
+        assert_eq!(stored.iter().find(|i| i.number == 3668).unwrap(), &stack);
+        let repo = "huggingface/candle";
+        assert_eq!(
+            store
+                .count(repo, ItemKind::Change, ItemState::Merged)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count(repo, ItemKind::Change, ItemState::Open)
+                .unwrap(),
+            38
+        );
+    }
+
+    #[test]
+    fn watermarks_and_states_are_per_kind() {
+        let items = candle();
+        let mut store = Store::in_memory().unwrap();
+        let repo = "huggingface/candle";
+        assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), None);
+
+        let mark: Timestamp = "2026-11-26T12:00:00Z".parse().unwrap();
+        let (changes, issues): (Vec<Item>, Vec<Item>) =
+            items.into_iter().partition(|i| i.kind == ItemKind::Change);
+        store
+            .save_sync(repo, ItemKind::Change, &changes, Some(mark))
+            .unwrap();
+        assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
+        assert_eq!(store.watermark(repo, ItemKind::Issue).unwrap(), None);
+
+        store
+            .save_sync(repo, ItemKind::Issue, &issues, None)
+            .unwrap();
+        let states = store.states(repo, ItemKind::Issue).unwrap();
+        assert_eq!(states.len(), 8);
+        assert_eq!(states[&346], ItemState::Open);
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 39);
+    }
+
+    #[test]
+    fn reopening_keeps_the_data_and_rejects_unknown_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/snapshot.sqlite");
+        Store::open(&path).unwrap().upsert(&candle()).unwrap();
+        assert_eq!(
+            Store::open(&path)
+                .unwrap()
+                .items("huggingface/candle")
+                .unwrap()
+                .len(),
+            47
+        );
+
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let err = Store::open(&path).err().unwrap();
+        assert!(format!("{err:#}").contains("schema version 99"), "{err:#}");
+    }
+}

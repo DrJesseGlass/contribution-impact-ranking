@@ -31,8 +31,15 @@ Status: draft, 2026-11-25. Grounded in
 | PR bodies and comments | Benchmark blocks (format below), `Fixes` / `Closes` references |
 | Target config | Where the end points are (models, backends, examples), type rules, machine classes, weights |
 
-Ingestion is incremental: re-fetch only items whose `updatedAt` changed since
-the last snapshot.
+Ingestion is incremental. Each kind (pull requests, issues) keeps a
+watermark: the latest `updatedAt` seen. A later run lists items in every
+state, newest update first, and stops at the first one older than the
+watermark, so it fetches only what changed, including items that closed or
+merged. The watermark is the latest update actually seen rather than the time
+of the run, so an item updated mid-run is caught next time instead of lost.
+`snapshot --full` lists every open item again and re-checks tracked items that
+left the open list. Run it now and then: whether a new reaction changes an
+item's `updatedAt` is unverified, and votes feed the value score.
 
 ## Two graphs
 
@@ -231,7 +238,8 @@ settle.
 | `model` | `Item`: the source-neutral record every later stage reads |
 | `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M8) sits beside it |
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
-| `store` | SQLite snapshot: items, files, commits, edges, scores |
+| `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks; later edges and scores. Normalized, so it can be queried directly |
+| `snapshot` | Incremental sync from the source into `store` |
 | `repo` | Local clone: commit ancestry, `patch-id`, blame, diffs |
 | `codegraph` | Levels L0-L3, end points, blast radius |
 | `workgraph` | Edges, clusters, stacks, series |
@@ -250,7 +258,7 @@ Dependencies. Chosen ones are marked; the rest are candidates.
 | GitHub | `ureq` + hand-written queries deserialized with `serde` (chosen). GitHub asks clients to send requests one at a time, so there is no async runtime |
 | Time | `jiff` (chosen) |
 | Path globs | `globset` (chosen) |
-| Storage | `rusqlite` |
+| Storage | `rusqlite` with bundled SQLite (chosen) |
 | Git | `gix` (gitoxide) or `git2` |
 | Rust code graph | `cargo_metadata`, `syn`, `scip` (reads rust-analyzer's SCIP output) |
 | Other languages (later) | `tree-sitter` |
@@ -320,7 +328,7 @@ they are not tests.
 |---|---|---|
 | 1 (done) | CLI skeleton; `config` module; `targets/huggingface-candle.toml`; `check-config`, which validates every path pattern against a git revision of a local clone, as `tidy` does for `triagebot.toml` | Passes on Candle `main` and prints endpoint counts; a config with a misspelled path or unknown key fails and names every problem |
 | 2a (done) | `model`: the source-neutral `Item`; `github`: GraphQL client (batched by number, nested pages followed, retries); `record-fixtures` | The snapshot's 47 items are in `tests/fixtures/huggingface-candle.json`, and tests check the snapshot's facts against it offline |
-| 2b | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items |
+| 2b (done) | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items. Measured 2026-11-26: 467 PRs and 547 issues for 44 points in 96 s; the next run fetched 4 items for 2 points |
 | 3 | Path-rule types; file-to-end-point mapping (L0 reach) | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model |
 | 4 | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size | #3668 is stacked on #3664-#3667 with 8 new commits |
 | 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
