@@ -17,10 +17,11 @@ name = "candle"
 
 [endpoints.models]
 paths = ["candle-transformers/src/models/*"]
-# Registration and a shared helper, not models.
+# Registration and a shared helper, not models. The `*` keeps the helper
+# excluded if it becomes a directory (with_tracing/mod.rs).
 exclude = [
   "candle-transformers/src/models/mod.rs",
-  "candle-transformers/src/models/with_tracing.rs",
+  "candle-transformers/src/models/with_tracing*",
 ]
 
 [endpoints.examples]
@@ -40,8 +41,10 @@ paths = ["candle-core/src/*_backend"]
 #                       reported as also changed, except `allow_edits`.
 #   match = "any"       at least one changed file matches `paths`
 #   match = "all"       every changed file matches `paths` or `allow_edits`
-#   files = "new"       the files matching `paths` are added by the change
-#   files = "existing"  the files matching `paths` already exist
+#   files = "new"       the files matching `paths` are at new paths (added,
+#                       renamed or copied)
+#   files = "existing"  the files matching `paths` already exist (modified,
+#                       deleted or a type change)
 #   title = '<regex>'   the title matches this regular expression
 #
 # Rules see paths and titles only. Signals in the diff come with the local
@@ -88,7 +91,9 @@ paths = [
   "candle-nn/src/ops.rs",
   "candle-nn/src/attention/cpu_flash/**",
 ]
-title = '(?i:optimi[sz]|faster|speed-?up|tok/s)|\d(\.\d+)?x\b|\d%|\dGB\b'
+# Claims: "1.9x", "faster", "tok/s", or a measurement arrow ("1.7GB ->
+# 0.6GB"). A bare percentage or size is not one ("100% sparse").
+title = '(?i:optimi[sz]|faster|speed-?up|tok/s)|\d(\.\d+)?x\b|\d[\w/]*\s*->\s*~?\d'
 
 [[types.autograd-training]]
 match = "any"
@@ -100,8 +105,10 @@ paths = [
 
 # Backward passes for fused ops go in shared files such as
 # candle-nn/src/ops.rs, where paths can't see them; the title says so.
+# "backward pass", "backward kernels", "backward for", or "backward" last;
+# not "backward compatibility".
 [[types.autograd-training]]
-title = '(?i)\bbackward\b'
+title = '(?i)\bbackward(\s+(pass|kernel|for|of)|$)'
 
 [[types.onnx]]
 match = "any"

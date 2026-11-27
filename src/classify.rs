@@ -5,6 +5,10 @@
 //! some revision: an end point the tree lacks is one the change adds. A
 //! change made against an older base is still compared with this tree, which
 //! is what it would merge into.
+//!
+//! GitHub's GraphQL API doesn't report where a renamed file came from, so
+//! reach shows only a rename's destination. The local clone (step 4) adds
+//! the source.
 
 use std::collections::BTreeMap;
 
@@ -168,6 +172,9 @@ impl Classifier {
         Classification { types, reach }
     }
 
+    /// An end point is added when the base tree lacks it and the change
+    /// puts a file at a new path in it. Without such a file it is edited:
+    /// the change predates main deleting or moving it.
     fn reach(&self, files: &[ChangedFile]) -> Reach {
         let mut reach = Reach::default();
         for file in files {
@@ -175,16 +182,16 @@ impl Classifier {
             for kind in &self.kinds {
                 if let Some(endpoint) = kind.matcher.endpoint_of(&file.path) {
                     found = true;
-                    let touch = if self.tree.contains(endpoint) {
-                        Touch::Edits
-                    } else {
-                        Touch::Adds
-                    };
-                    reach
+                    let adds = !self.tree.contains(endpoint) && is_new_path(file.status);
+                    let touch = reach
                         .endpoints
                         .entry(kind.name.clone())
                         .or_default()
-                        .insert(endpoint.to_string(), touch);
+                        .entry(endpoint.to_string())
+                        .or_insert(Touch::Edits);
+                    if adds {
+                        *touch = Touch::Adds;
+                    }
                 }
             }
             if !found {
@@ -210,8 +217,8 @@ impl Classifier {
         }
         let status = |file: &ChangedFile| match rule.files {
             config::FileStatus::Any => true,
-            config::FileStatus::New => file.status == FileStatus::Added,
-            config::FileStatus::Existing => file.status != FileStatus::Added,
+            config::FileStatus::New => is_new_path(file.status),
+            config::FileStatus::Existing => !is_new_path(file.status),
         };
         let in_paths = |file: &ChangedFile| any_match(&rule.paths, &file.path) && status(file);
         let allowed = |file: &ChangedFile| any_match(&rule.allow_edits, &file.path);
@@ -250,6 +257,14 @@ impl Classifier {
                 .collect(),
         )
     }
+}
+
+/// Whether the change puts a file at a path the base didn't have.
+fn is_new_path(status: FileStatus) -> bool {
+    matches!(
+        status,
+        FileStatus::Added | FileStatus::Renamed | FileStatus::Copied
+    )
 }
 
 impl Rule {
@@ -438,6 +453,22 @@ mod tests {
         ));
         assert_eq!(names(&c), ["model-add"]);
         assert_eq!(c.types[0].also_changes, ["models/llama/mod.rs"]);
+    }
+
+    #[test]
+    fn an_end_point_main_removed_is_edited_not_added() {
+        // Made against an older base, before main deleted models/old.rs.
+        let c = classifier().classify(&change("Fix old", &[("models/old.rs", Modified)]));
+        assert_eq!(c.reach.endpoints["models"]["models/old.rs"], Touch::Edits);
+        assert!(!c.has("model-add"), "{c:?}");
+    }
+
+    #[test]
+    fn a_move_is_not_an_edit_of_existing_files() {
+        // A rename's path is new, so moving a model into a module is an
+        // addition (of the module), not a model-change.
+        let c = classifier().classify(&change("Move llama", &[("models/llama/mod.rs", Renamed)]));
+        assert_eq!(names(&c), ["model-add"]);
     }
 
     #[test]

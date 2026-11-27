@@ -48,6 +48,14 @@ impl Candle {
         self.classifier.classify(item)
     }
 
+    /// The types `number` would get under another title.
+    fn types_titled(&self, number: u64, title: &str) -> Vec<String> {
+        let mut item = self.fixture.item(number).unwrap().clone();
+        item.title = title.to_string();
+        let c = self.classifier.classify(&item);
+        c.types.into_iter().map(|t| t.name).collect()
+    }
+
     fn types(&self, number: u64) -> Vec<String> {
         self.classify(number)
             .types
@@ -199,4 +207,40 @@ fn backward_passes_are_autograd_wherever_they_live() {
     // Title rules apply to issues too.
     assert_eq!(candle.types(2168), ["autograd-training"]);
     assert!(candle.types(346).is_empty());
+}
+
+#[test]
+fn title_rules_need_a_claim_not_just_a_word() {
+    let candle = Candle::load();
+    // #3723 changes quantized kernels.
+    let kernel = |title| candle.types_titled(3723, title);
+    assert_eq!(
+        kernel("Fix quantized matmul producing NaN for 100% sparse weights"),
+        ["op-kernel"]
+    );
+    assert_eq!(
+        kernel("Cut resident memory 1.7GB -> 0.6GB"),
+        ["cpu-perf", "op-kernel"]
+    );
+    // #3466 changes only candle-datasets.
+    assert_eq!(
+        candle.types_titled(3466, "Keep backward compatibility in the loader"),
+        ["datasets"]
+    );
+    assert_eq!(
+        candle.types_titled(3466, "Add backward-compatible defaults"),
+        ["datasets"]
+    );
+}
+
+#[test]
+fn excluded_helpers_stay_excluded_as_directories() {
+    let candle = Candle::load();
+    for path in [
+        "candle-transformers/src/models/with_tracing.rs",
+        "candle-transformers/src/models/with_tracing/mod.rs",
+        "candle-transformers/src/models/mod.rs",
+    ] {
+        assert_eq!(candle.classifier.endpoint_of(path), None, "{path}");
+    }
 }

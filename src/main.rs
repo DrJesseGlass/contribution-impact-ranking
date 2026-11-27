@@ -90,8 +90,10 @@ enum Command {
         /// A local clone of the target repository.
         #[arg(long)]
         repo: PathBuf,
-        /// The revision to compare with, e.g. upstream/main.
-        #[arg(long, default_value = "HEAD")]
+        /// The revision to compare with: the target's default branch, e.g.
+        /// upstream/main. Required, since a clone's checkout is often a
+        /// feature branch, which would make additions look like edits.
+        #[arg(long)]
         rev: String,
         /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
         #[arg(long)]
@@ -237,6 +239,16 @@ fn describe(classifier: &Classifier, item: &Item, c: &Classification) -> Vec<Str
         let n = c.reach.shared.len();
         reach.push(format!("{n} shared file{}", if n == 1 { "" } else { "s" }));
     }
+    if let Some(change) = &item.change
+        && (change.files.len() as u64) < change.file_count
+    {
+        // Types that need every file can't match, and reach is partial.
+        reach.push(format!(
+            "file list incomplete: {} of {}",
+            change.files.len(),
+            change.file_count
+        ));
+    }
     let mut lines = vec![format!(
         "#{:<5} {types:<32} {}",
         item.number,
@@ -248,10 +260,7 @@ fn describe(classifier: &Classifier, item: &Item, c: &Classification) -> Vec<Str
         let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for path in &t.also_changes {
             let label = match classifier.endpoint_of(path) {
-                Some((kind, endpoint)) => {
-                    let short = endpoint.rsplit('/').next().unwrap_or(endpoint);
-                    format!("{kind}/{short}")
-                }
+                Some((_, endpoint)) => endpoint.to_string(),
                 None => path.split('/').next().unwrap_or(path).to_string(),
             };
             groups.entry(label).or_default().push(path);
