@@ -213,6 +213,78 @@ Outputs:
 - regression rate per area and type, which calibrates the risk weights;
 - per PR, "touches code with N prior fixes" (hotspots, as CodeScene does).
 
+## Graphical interface
+
+Tables rank the backlog; pictures show how it hangs together. The report
+has four linked views. Selecting a PR in any of them selects it in all, and
+the selection is kept in the URL (`#pr=3668`), so a view can be linked from
+an issue or a chat.
+
+**Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
+most have no edges at all. Every view collapses what is uninteresting into a
+labeled ellipsis node that says what it hides ("... 4 PRs", "+12 more, 3
+high risk", "... 117 untouched models") and expands in place on click. The
+collapsed state is the default, sized to fit one screen; nothing is ever
+dropped, only folded.
+
+**1. Work graph (DAG flow).** Nodes are PRs and issues that have at least
+one edge. Directed edges only: `stacked-on` (base to head), `series` and
+`fixes` (PR to issue). Laid out in layers from left to right in merge order,
+so bases come first and issues sit in the last column, where their
+thumbs-up visibly flow back along `fixes` edges. A node shows its types, risk
+tier (color plus a letter, never color alone), incremental size and votes;
+a `stacked-on` edge is labeled with the head's new work ("+8 commits").
+`overlaps` and `duplicates` are symmetric, so they are not edges here, which
+keeps the graph acyclic: a cluster is drawn as a box around its members. The
+layout still breaks cycles, in case bad data creates one. Ellipses:
+
+- a chain of more than three PRs, each with one base and one head, folds
+  to its two ends and "... N PRs";
+- a node with more than five children shows the five most valuable and
+  "+N more";
+- a cluster shows the PR to keep and "+N fold into it";
+- PRs without edges are one node, "... N independent PRs", that opens the
+  table.
+
+**2. Overlap (Venn, then UpSet).** For a cluster, or any PRs selected
+together. Each PR is a set; the elements are what step 5 compared: files at
+L0, hunks once diffs are fetched, functions from M2. Two or three PRs are an
+area-proportional Venn (Euler) diagram, sized by shared changed lines.
+Past three sets a Venn is unreadable and can't be area-proportional, so four
+or more become an UpSet plot: a matrix of the intersections, sorted by
+size, with a bar for each. Clicking a region or a row lists its elements
+with links to the diffs. Intersections past the ten largest fold into
+"... N smaller intersections".
+
+**3. Dependency tree.** The whole backlog as one indented, collapsible
+tree, like a file explorer or `git log --graph`: every open PR appears
+exactly once. Roots are PRs with no open base, grouped by lane; children are
+the PRs stacked on them; the issues a PR fixes are tags on its row. A tree
+can't draw several parents, so a PR stacked on several bases (#3668 on
+four) sits under the one that merges last, with "also on #3664, #3665,
+#3666". Subtrees deeper than three or wider than five fold, keeping the
+highest-value and highest-risk rows visible.
+
+**4. Reach map.** The code as a tree: crate, directory, end point. A
+selected PR marks the end points it adds (+) and edits (~); from M2, also
+those it reaches through references. Untouched subtrees fold ("... 117
+untouched models"), so a PR's blast radius reads at a glance: "models 58/123"
+is 58 marked leaves in an otherwise folded tree.
+
+**How it is built.** `report` writes `report.json` (items with types, reach,
+size, votes, tier and lane; edges with their evidence; clusters; stacks)
+and a static `index.html` that reads it. All four views use only that file,
+so they work unchanged for every target and source, including mailing-list
+series (M8). There is no server and no build step: plain ES modules and
+SVG, with any library vendored at a pinned version so the report works from
+Pages or offline. The candidate for layered layout is elkjs; Venn, UpSet and
+the trees are small enough to draw by hand. Each view has a table
+equivalent for screen readers, and it respects the system's dark mode.
+
+In stage 2 the same data feeds PR comments: GitHub renders Mermaid diagrams
+in comments, so a comment can show the PR's own stack and overlaps as a small
+graph without hosting an image.
+
 ## GitHub integration
 
 | Stage | Runs where | Output | Needs |
@@ -326,7 +398,7 @@ source instead of GitHub.
 
 | # | Milestone | Done when |
 |---|---|---|
-| M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
+| M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV, with graph views. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
 | M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 can add Python | Blast radius for the snapshot PRs matches a manual check |
 | M3 | **Interface.** Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention, and a Candle maintainer can act on the report without an explanation from us |
 | M4 | **Other Hugging Face repositories** (see [below](#m4-hugging-face-repositories)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend |
@@ -355,6 +427,7 @@ they are not tests.
 | 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
 | 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
+| 8 | [Graphical interface](#graphical-interface): work graph, overlap, dependency tree and reach map over `report.json`, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding |
 
 ### M4: Hugging Face repositories
 
@@ -438,3 +511,7 @@ Candle's shape:
 - **Choosing the PR to keep in a cluster.** Rule only, or rule plus a human
   confirmation stored in the target config.
 - **Demand decay.** Half-life for thumbs-up on old issues.
+- **Graph layout in the browser or in Rust.** elkjs in the browser allows
+  expanding ellipses in place. Layout in Rust would give static SVG that
+  works without JavaScript and in PR comments, but refolding would mean
+  regenerating it.
