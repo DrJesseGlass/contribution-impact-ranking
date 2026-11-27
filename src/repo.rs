@@ -1,6 +1,6 @@
 //! Read-only access to a local clone of a target repository.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -129,6 +129,16 @@ const PINNED: &[&str] = &[
     "-c",
     "diff.algorithm=myers",
     "-c",
+    "diff.context=3",
+    "-c",
+    "diff.interHunkContext=0",
+    "-c",
+    "diff.indentHeuristic=true",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.renameLimit=1000",
+    "-c",
     "log.showSignature=false",
 ];
 
@@ -178,22 +188,41 @@ impl WorkClone {
     }
 
     /// Fetches each `(remote ref, local ref)` from `url`, forcing updates.
-    /// Returns the remote refs that could not be fetched, e.g. because the
-    /// source deleted them, rather than failing the rest.
-    pub fn fetch(&self, url: &str, refs: &[(String, String)]) -> Result<Vec<String>> {
-        let mut failed = Vec::new();
-        for batch in refs.chunks(FETCH_BATCH) {
-            if self.fetch_batch(url, batch).is_ok() {
-                continue;
+    /// A ref the source lacks fails only itself. Any other failure, such as
+    /// no network, stops the fetch: every ref not yet fetched is reported
+    /// failed, with the error, rather than retried one by one.
+    pub fn fetch(&self, url: &str, refs: &[(String, String)]) -> Fetched {
+        let mut fetched = Fetched::default();
+        for (at, batch) in refs.chunks(FETCH_BATCH).enumerate() {
+            match self.fetch_batch(url, batch) {
+                Ok(()) => continue,
+                Err(err) if !is_missing_ref(&err) => {
+                    let rest = refs[at * FETCH_BATCH..].iter();
+                    fetched
+                        .failed
+                        .extend(rest.map(|(remote, _)| remote.clone()));
+                    fetched.error = Some(format!("{err:#}"));
+                    return fetched;
+                }
+                Err(_) => {}
             }
             // One missing ref fails the whole batch, so find which.
-            for one in batch {
-                if self.fetch_batch(url, std::slice::from_ref(one)).is_err() {
-                    failed.push(one.0.clone());
+            for (i, one) in batch.iter().enumerate() {
+                match self.fetch_batch(url, std::slice::from_ref(one)) {
+                    Ok(()) => {}
+                    Err(err) if is_missing_ref(&err) => fetched.failed.push(one.0.clone()),
+                    Err(err) => {
+                        let rest = refs[at * FETCH_BATCH + i..].iter();
+                        fetched
+                            .failed
+                            .extend(rest.map(|(remote, _)| remote.clone()));
+                        fetched.error = Some(format!("{err:#}"));
+                        return fetched;
+                    }
                 }
             }
         }
-        Ok(failed)
+        fetched
     }
 
     fn fetch_batch(&self, url: &str, refs: &[(String, String)]) -> Result<()> {
@@ -229,6 +258,36 @@ impl WorkClone {
             .collect())
     }
 
+    /// Which of `commits` the work clone has, from one git call.
+    pub fn present(&self, commits: &[&str]) -> Result<HashSet<String>> {
+        if commits.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut child = command(&self.path)
+            .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run git cat-file")?;
+        let mut stdin = child.stdin.take().context("cat-file stdin")?;
+        let input: String = commits.iter().map(|c| format!("{c}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("cat-file writer panicked"))??;
+        if !out.status.success() {
+            bail!("git cat-file failed{}", detail(&out.stderr));
+        }
+        // `<sha> commit` for each commit; `<input> missing` for the rest.
+        Ok(String::from_utf8(out.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_suffix(" commit"))
+            .map(String::from)
+            .collect())
+    }
+
     /// The commit `reference` points to, if it exists.
     pub fn commit_of(&self, reference: &str) -> Result<Option<String>> {
         let spec = format!("{reference}^{{commit}}");
@@ -241,13 +300,23 @@ impl WorkClone {
 
     /// What git says about the change whose head is `head`, compared with
     /// `rev`: its commits since the merge base, with patch ids, and its diff.
-    pub fn facts(&self, number: u64, head: &str, rev: &str) -> Result<Facts> {
-        let base = String::from_utf8(self.git(&["merge-base", rev, head])?)?
-            .trim()
-            .to_string();
-        if base.is_empty() {
-            bail!("#{number}: {head} shares no history with {rev}");
+    /// `None` if `head` shares no history with `rev`.
+    pub fn facts(&self, number: u64, head: &str, rev: &str) -> Result<Option<Facts>> {
+        let mut args: Vec<&str> = PINNED.to_vec();
+        args.extend(["merge-base", rev, head]);
+        let out = run(&self.path, &args)?;
+        // Exit 1 with no output: no common ancestor.
+        if out.status.code() == Some(1) && out.stdout.is_empty() {
+            return Ok(None);
         }
+        if !out.status.success() {
+            bail!(
+                "git merge-base {rev} {head} failed in {}{}",
+                self.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        let base = String::from_utf8(out.stdout)?.trim().to_string();
         let range = format!("{base}..{head}");
         let mut commits = self.commits(&range)?;
         let ids = self.patch_ids(&range)?;
@@ -256,13 +325,13 @@ impl WorkClone {
         }
         let mut files = self.changed_files(&base, head)?;
         self.read_patch(&base, head, &mut files)?;
-        Ok(Facts {
+        Ok(Some(Facts {
             number,
             head: head.to_string(),
             base,
             commits,
             files,
-        })
+        }))
     }
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -322,9 +391,7 @@ impl WorkClone {
             "--format=commit %H",
             range,
         ])?;
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(&self.path)
+        let mut child = command(&self.path)
             .args(["patch-id", "--stable"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -387,7 +454,7 @@ impl WorkClone {
             .collect();
         let mut current: Option<usize> = None;
         let mut in_header = false;
-        let mut old_path: Option<&str> = None;
+        let mut old_path: Option<String> = None;
         for line in patch.lines() {
             if line.starts_with("diff --git ") {
                 in_header = true;
@@ -396,16 +463,15 @@ impl WorkClone {
                 continue;
             }
             if in_header {
-                // git ends a path holding a space with a tab.
-                let line = line.trim_end_matches('\t');
-                if let Some(path) = line.strip_prefix("--- a/") {
-                    old_path = Some(path);
+                if let Some(path) = line.strip_prefix("--- ") {
+                    old_path = header_path(path, "a/");
                 } else if let Some(path) = line.strip_prefix("+++ ") {
                     // A deleted file's only path is the old one.
-                    let path = path
-                        .strip_prefix("b/")
-                        .or(old_path.filter(|_| path == "/dev/null"));
-                    current = path.and_then(|path| index.get(path).copied());
+                    let path = match header_path(path, "b/") {
+                        Some(path) => Some(path),
+                        None => old_path.take().filter(|_| path == "/dev/null"),
+                    };
+                    current = path.and_then(|path| index.get(&path).copied());
                 } else if line.starts_with("@@") {
                     in_header = false;
                 }
@@ -433,7 +499,7 @@ impl WorkClone {
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 4;
+pub const FACTS_VERSION: i64 = 5;
 
 /// What the local clone says about one change, beyond what the source's API
 /// reports: its commits with patch ids, and facts from its diff.
@@ -474,17 +540,81 @@ pub struct FileFacts {
     pub cfgs: BTreeSet<String>,
 }
 
+/// What `fetch` got: the remote refs it could not fetch and, if it stopped
+/// early, why.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Fetched {
+    pub failed: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Whether a fetch failed only because the source lacks a ref.
+fn is_missing_ref(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("couldn't find remote ref")
+}
+
+/// The path in a `---` or `+++` line of a patch, without `prefix` (`a/` or
+/// `b/`); `None` for `/dev/null`. git quotes a path holding a control
+/// character, `"` or `\` C-style, and ends one holding a space with a tab.
+fn header_path(text: &str, prefix: &str) -> Option<String> {
+    let text = text.trim_end_matches('\t');
+    let path = match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        Some(quoted) => unquote(quoted),
+        None => text.to_string(),
+    };
+    path.strip_prefix(prefix).map(String::from)
+}
+
+/// Undoes git's C-style quoting: `\t`, `\n`, `\"`, `\\` and the like, and
+/// octal escapes, which stand for bytes.
+fn unquote(quoted: &str) -> String {
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut chars = quoted.bytes().peekable();
+    while let Some(b) = chars.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        match chars.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'v') => bytes.push(0x0b),
+            Some(d @ b'0'..=b'7') => {
+                let mut value = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(&o @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(o - b'0');
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(value as u8);
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Parses `git diff --name-status -z`: a status, then one path, or two (from
 /// and to) for a rename or copy.
 fn parse_name_status(out: &[u8]) -> Result<Vec<FileFacts>> {
     let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty());
     let mut files = Vec::new();
     while let Some(status) = fields.next() {
+        // Lossy, as the patch is read, so the two agree on any path.
         let mut path = || -> Result<String> {
             let field = fields
                 .next()
                 .context("git diff --name-status ended early")?;
-            Ok(String::from_utf8(field.to_vec())?)
+            Ok(String::from_utf8_lossy(field).into_owned())
         };
         // A copy leaves its source as it was, so only a rename records it.
         let first = path()?;
@@ -553,12 +683,17 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 /// Runs git, failing only if it can't be started.
 fn run(repo: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    command(repo)
         .args(args)
         .output()
         .context("failed to run git; is it installed and on PATH?")
+}
+
+/// git in `repo`, with messages in English, since some are matched.
+fn command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).env("LC_ALL", "C");
+    command
 }
 
 /// git's stderr as a `: ...` suffix for an error message, or nothing.
@@ -591,6 +726,9 @@ mod tests {
             ]
         );
         assert!(parse_name_status(b"R100\0only-one.rs\0").is_err());
+        // A path that isn't UTF-8 is read lossily, not refused.
+        let files = parse_name_status(b"A\0bad\xff.rs\0").unwrap();
+        assert_eq!(files[0].path, "bad\u{fffd}.rs");
     }
 
     #[test]
@@ -672,7 +810,7 @@ mod tests {
             Some(feature.as_str())
         );
 
-        let facts = work.facts(7, &feature, &main).unwrap();
+        let facts = work.facts(7, &feature, &main).unwrap().unwrap();
         assert_eq!((facts.number, facts.base.as_str()), (7, main.as_str()));
         assert_eq!(facts.commits.len(), 2);
         assert!(
@@ -726,8 +864,8 @@ mod tests {
         let picked = git(&root, &["rev-parse", "HEAD"]);
 
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
-        let original = work.facts(1, &feature, &main).unwrap();
-        let rebased = work.facts(2, &picked, &moved).unwrap();
+        let original = work.facts(1, &feature, &main).unwrap().unwrap();
+        let rebased = work.facts(2, &picked, &moved).unwrap().unwrap();
         assert_ne!(original.commits[0].sha, rebased.commits[0].sha);
         assert_eq!(original.commits[0].patch_id, rebased.commits[0].patch_id);
     }
@@ -742,9 +880,105 @@ mod tests {
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let url = root.to_str().unwrap();
         let refs = |n: u64| (format!("refs/pull/{n}/head"), format!("refs/pull/{n}"));
-        let failed = work.fetch(url, &[refs(1), refs(2)]).unwrap();
-        assert_eq!(failed, ["refs/pull/2/head"]);
-        assert_eq!(work.heads().unwrap(), HashMap::from([(1, feature)]));
+        let fetched = work.fetch(url, &[refs(1), refs(2), refs(3)]);
+        assert_eq!(
+            fetched,
+            Fetched {
+                failed: vec!["refs/pull/2/head".into(), "refs/pull/3/head".into()],
+                error: None,
+            }
+        );
+        assert_eq!(work.heads().unwrap(), HashMap::from([(1, feature.clone())]));
+        assert_eq!(
+            work.present(&[&feature, "0000000000000000000000000000000000000000"])
+                .unwrap(),
+            HashSet::from([feature])
+        );
+    }
+
+    #[test]
+    fn fetch_stops_at_an_error_other_than_a_missing_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        source(&root);
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        // Like no network: every ref fails, for one reason.
+        let absent = dir.path().join("absent");
+        let refs: Vec<(String, String)> = (1..=3)
+            .map(|n| (format!("refs/pull/{n}/head"), format!("refs/pull/{n}")))
+            .collect();
+        let fetched = work.fetch(absent.to_str().unwrap(), &refs);
+        assert_eq!(fetched.failed.len(), 3);
+        let error = fetched.error.unwrap();
+        assert!(
+            error.contains("does not appear to be a git repository"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_head_sharing_no_history_has_no_facts() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        let (main, _) = source(&root);
+        git(&root, &["checkout", "-q", "--orphan", "unrelated"]);
+        write(&root, "other.rs", "fn other() {}\n");
+        let orphan = commit(&root, "unrelated");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        assert_eq!(work.facts(1, &orphan, &main).unwrap(), None);
+        // Other git failures are still errors.
+        let missing = "1111111111111111111111111111111111111111";
+        assert!(work.facts(1, missing, &main).is_err());
+    }
+
+    #[test]
+    fn quoted_paths_in_a_patch_still_find_their_file() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        let (main, _) = source(&root);
+        git(&root, &["checkout", "-q", "-b", "quoted", "main"]);
+        // git quotes a path holding `"` in patch headers.
+        write(
+            &root,
+            "src/we\"ird.rs",
+            "#[cfg(target_arch = \"x86_64\")]\nfn avx() {}\n",
+        );
+        let head = commit(&root, "quoted");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &main).unwrap().unwrap();
+        assert_eq!(facts.files[0].path, "src/we\"ird.rs");
+        assert!(facts.files[0].functions.contains("avx"));
+        assert_eq!(
+            facts.files[0].cfgs.iter().collect::<Vec<_>>(),
+            ["target_arch=\"x86_64\""]
+        );
+    }
+
+    #[test]
+    fn header_paths_are_unquoted_and_unprefixed() {
+        assert_eq!(
+            header_path("b/src/lib.rs", "b/").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            header_path("a/my file.rs\t", "a/").as_deref(),
+            Some("my file.rs")
+        );
+        assert_eq!(header_path("/dev/null", "a/"), None);
+        assert_eq!(
+            header_path(r#""b/tab\there\"q\\.rs""#, "b/").as_deref(),
+            Some("tab\there\"q\\.rs")
+        );
+        // Octal escapes are bytes: here UTF-8 for e with an acute accent.
+        assert_eq!(
+            header_path(r#""a/caf\303\251.rs""#, "a/").as_deref(),
+            Some("caf\u{e9}.rs")
+        );
     }
 
     #[test]

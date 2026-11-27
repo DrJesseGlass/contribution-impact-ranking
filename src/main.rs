@@ -10,7 +10,7 @@ use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::local;
 use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
-use contribution_impact_ranking::repo::{self, Facts, WorkClone};
+use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
 use contribution_impact_ranking::workgraph::{self, Stack};
@@ -237,19 +237,9 @@ fn analyze(
             )
         },
     )?;
-    if !gathered.unfetched.is_empty() {
-        eprintln!(
-            "warning: could not fetch the head of {}; they have no stacks or machines",
-            numbered(&gathered.unfetched)
-        );
+    for warning in gather_warnings(&gathered, rev) {
+        eprintln!("warning: {warning}");
     }
-    if !gathered.moved.is_empty() {
-        eprintln!(
-            "warning: {} moved since the snapshot; run `snapshot` to update their files",
-            numbered(&gathered.moved)
-        );
-    }
-    let facts: BTreeMap<u64, &Facts> = gathered.facts.iter().map(|f| (f.number, f)).collect();
     let stacks = workgraph::stacks(&gathered.facts);
     let series = workgraph::series(&stacks);
     let stacks: BTreeMap<u64, &Stack> = stacks.iter().map(|s| (s.number, s)).collect();
@@ -276,9 +266,10 @@ fn analyze(
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     let mut machine_tally: BTreeMap<String, usize> = BTreeMap::new();
     for &item in &items {
-        let facts = facts.get(&item.number).copied();
-        let classification = classifier.classify_with(item, facts);
-        let machines = facts.map_or_else(Vec::new, |f| classifier.machines(f));
+        let classification = classifier.classify_with(item, gathered.for_reach(item.number));
+        let machines = gathered
+            .facts(item.number)
+            .map_or_else(Vec::new, |f| classifier.machines(f));
         for line in describe(&classifier, item, &classification, &machines) {
             println!("{line}");
         }
@@ -322,6 +313,34 @@ fn analyze(
         println!("series: {}", series.join("; "));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `gather` could not do, one line each.
+fn gather_warnings(gathered: &local::Gathered, rev: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(error) = &gathered.fetch_error {
+        warnings.push(format!("fetching stopped: {error}"));
+    }
+    if !gathered.unfetched.is_empty() {
+        warnings.push(format!(
+            "could not fetch the head of {}; they have no stacks or machines",
+            numbered(&gathered.unfetched)
+        ));
+    }
+    if !gathered.moved.is_empty() {
+        warnings.push(format!(
+            "{} moved since the snapshot; their stacks and machines are for the new head, \
+             and `snapshot` updates the rest",
+            numbered(&gathered.moved)
+        ));
+    }
+    if !gathered.unrelated.is_empty() {
+        warnings.push(format!(
+            "{} share no history with {rev}; they have no stacks or machines",
+            numbered(&gathered.unrelated)
+        ));
+    }
+    warnings
 }
 
 /// `#1, #2, #3`.
@@ -478,13 +497,12 @@ fn record_facts(
             )
         },
     )?;
-    if !gathered.unfetched.is_empty() || !gathered.moved.is_empty() {
+    let warnings = gather_warnings(&gathered, rev);
+    if !warnings.is_empty() {
         bail!(
-            "heads unavailable ({}) or moved since the fixture was recorded ({}); \
-             re-record {} first",
-            numbered(&gathered.unfetched),
-            numbered(&gathered.moved),
-            fixture_path.display()
+            "the fixture's heads can't all be recorded; re-record {} first if they moved:\n  {}",
+            fixture_path.display(),
+            warnings.join("\n  ")
         );
     }
     let recorded = GitFixture {
