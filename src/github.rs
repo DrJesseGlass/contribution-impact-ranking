@@ -273,10 +273,31 @@ impl<T: Transport> GitHub<T> {
     /// Fetches the given issues and pull requests, each complete with every
     /// label, closing reference, file and commit GitHub lists. Returns them
     /// in the order given.
+    /// A number that doesn't exist is an error.
     pub fn items(&self, numbers: &[u64]) -> Result<Vec<Item>> {
+        Ok(self.fetch(numbers, false)?.into_iter().flatten().collect())
+    }
+
+    /// Like [`GitHub::items`], but numbers the repository no longer has
+    /// (deleted, transferred, or converted to a discussion) are returned in
+    /// `missing` instead of failing.
+    pub fn refresh(&self, numbers: &[u64]) -> Result<Refreshed> {
+        let mut refreshed = Refreshed::default();
+        for (&number, item) in numbers.iter().zip(self.fetch(numbers, true)?) {
+            match item {
+                Some(item) => refreshed.items.push(item),
+                None => refreshed.missing.push(number),
+            }
+        }
+        Ok(refreshed)
+    }
+
+    /// One entry per number, `None` where it doesn't exist (only when
+    /// `missing_ok`).
+    fn fetch(&self, numbers: &[u64], missing_ok: bool) -> Result<Vec<Option<Item>>> {
         let mut items = Vec::with_capacity(numbers.len());
         for batch in numbers.chunks(BATCH) {
-            let fetched = self.batch(batch).with_context(|| {
+            let fetched = self.batch(batch, missing_ok).with_context(|| {
                 format!(
                     "fetching the batch starting at #{} ({} of {} items fetched before it)",
                     batch[0],
@@ -289,18 +310,24 @@ impl<T: Transport> GitHub<T> {
         Ok(items)
     }
 
-    fn batch(&self, numbers: &[u64]) -> Result<Vec<Item>> {
+    fn batch(&self, numbers: &[u64], missing_ok: bool) -> Result<Vec<Option<Item>>> {
         let data = self.query(&batch_query(numbers), json!({}))?;
         numbers
             .iter()
             .map(|number| {
+                // `into_data` lets only NOT_FOUND through, so a null here
+                // means the number doesn't exist.
                 let raw = data
                     .pointer(&format!("/repository/n{number}"))
-                    .filter(|v| !v.is_null())
-                    .with_context(|| format!("#{number} not found"))?;
+                    .filter(|v| !v.is_null());
+                let raw = match raw {
+                    Some(raw) => raw,
+                    None if missing_ok => return Ok(None),
+                    None => bail!("#{number} not found"),
+                };
                 let raw = RawItem::deserialize(raw)
                     .with_context(|| format!("unexpected shape for #{number}"))?;
-                self.complete(raw)
+                self.complete(raw).map(Some)
             })
             .collect()
     }
@@ -407,29 +434,127 @@ impl<T: Transport> GitHub<T> {
         let Some(first) = first else {
             return Ok(Vec::new());
         };
+        let what = format!("#{number} {connection}");
         let mut nodes: Vec<N> = flat(first.nodes).collect();
-        let mut info = first.page_info;
-        while info.has_next_page {
-            // A missing or repeated cursor would ask for the same page again
-            // forever.
-            let cursor = info.end_cursor.take().with_context(|| {
-                format!("#{number}: GitHub says {connection} has more pages but gave no cursor")
-            })?;
+        let mut after = next_cursor(first.page_info, None, &what)?;
+        while let Some(cursor) = after {
             let variables = json!({ "number": number, "after": cursor });
             let data = self.query(&follow_up_query(object, connection, fields), variables)?;
             let page = data
                 .pointer(&format!("/repository/{object}/{connection}"))
-                .with_context(|| format!("#{number}: no {connection} in follow-up page"))?;
-            let page = Page::deserialize(page)
-                .with_context(|| format!("#{number}: unexpected {connection} page"))?;
+                .with_context(|| format!("{what}: no follow-up page"))?;
+            let page: Page<N> =
+                Page::deserialize(page).with_context(|| format!("{what}: unexpected page"))?;
             nodes.extend(flat(page.nodes));
-            info = page.page_info;
-            if info.has_next_page && info.end_cursor.as_deref() == Some(cursor.as_str()) {
-                bail!("#{number}: the {connection} cursor did not advance");
-            }
+            after = next_cursor(page.page_info, Some(&cursor), &what)?;
         }
         Ok(nodes)
     }
+
+    /// Lists one kind of item, most recently updated first, each complete
+    /// with every file and commit. With [`Scope::UpdatedSince`], stops at the
+    /// first item updated before then, without fetching anything for it.
+    /// Items that are not open are completed only if `tracked` says so; the
+    /// rest are counted in [`Listing::skipped`], which costs nothing past the
+    /// listing page.
+    ///
+    /// GitHub's listing cursors hold the last item's sort key (`updatedAt`
+    /// and database id), not a position: an item that closes mid-run can't
+    /// shift a later one out of the listing, and one updated mid-run moves
+    /// above the cursor, so it is never listed twice. It is listed by the
+    /// next run instead, since its new `updatedAt` is past [`Listing::newest`].
+    pub fn list(
+        &self,
+        kind: ItemKind,
+        scope: Scope,
+        tracked: impl Fn(u64) -> bool,
+    ) -> Result<Listing> {
+        let (connection, states) = match kind {
+            ItemKind::Change => ("pullRequests", "[PullRequestState!]"),
+            ItemKind::Issue => ("issues", "[IssueState!]"),
+        };
+        let query = list_query(kind, connection, states);
+        let states = match scope {
+            Scope::Open => json!(["OPEN"]),
+            Scope::UpdatedSince(_) => Value::Null,
+        };
+        let what = format!("{} {connection}", self.repo());
+        let mut listing = Listing::default();
+        let mut after: Option<String> = None;
+        loop {
+            let variables = json!({ "after": after, "states": states });
+            let data = self.query(&query, variables)?;
+            let page = data
+                .pointer(&format!("/repository/{connection}"))
+                .with_context(|| format!("{what}: no page"))?;
+            let page: Page<RawItem> =
+                Page::deserialize(page).with_context(|| format!("{what}: unexpected page"))?;
+            if scope == Scope::Open {
+                listing.total = listing.total.or(page.total_count);
+            }
+            for raw in flat(page.nodes) {
+                let updated_at = raw.updated_at();
+                if let Scope::UpdatedSince(since) = scope
+                    && updated_at < since
+                {
+                    return Ok(listing);
+                }
+                listing.newest = listing.newest.max(Some(updated_at));
+                if raw.is_open() || tracked(raw.number()) {
+                    listing.items.push(self.complete(raw)?);
+                } else {
+                    listing.skipped += 1;
+                }
+            }
+            match next_cursor(page.page_info, after.as_deref(), &what)? {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        Ok(listing)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    pub items: Vec<Item>,
+    pub missing: Vec<u64>,
+}
+
+/// Which items [`GitHub::list`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Every open item.
+    Open,
+    /// Items in any state updated at or after this time.
+    UpdatedSince(Timestamp),
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub items: Vec<Item>,
+    /// Items listed but not fetched: not open, and not tracked.
+    pub skipped: usize,
+    /// The latest `updatedAt` listed, skipped items included.
+    pub newest: Option<Timestamp>,
+    /// With [`Scope::Open`]: how many open items GitHub says there are.
+    pub total: Option<u64>,
+}
+
+/// The cursor for the page after `info`, or `None` at the last page. A
+/// missing or repeated cursor would ask for the same page forever, so either
+/// is an error.
+fn next_cursor(info: PageInfo, previous: Option<&str>, what: &str) -> Result<Option<String>> {
+    if !info.has_next_page {
+        return Ok(None);
+    }
+    let cursor = info
+        .end_cursor
+        .with_context(|| format!("{what}: GitHub says there are more pages but gave no cursor"))?;
+    if previous == Some(cursor.as_str()) {
+        bail!("{what}: the cursor did not advance");
+    }
+    Ok(Some(cursor))
 }
 
 fn flat<N>(nodes: Option<Vec<Option<N>>>) -> impl Iterator<Item = N> {
@@ -443,10 +568,12 @@ fn first_page(connection: &str, fields: &str, extra: &str) -> String {
     )
 }
 
-fn fragments() -> String {
+/// GraphQL rejects fragments a query doesn't use, so each kind has its own.
+fn fragment(kind: ItemKind) -> String {
     let labels = first_page("labels", LABEL_FIELDS, "");
-    format!(
-        "fragment Pr on PullRequest {{
+    match kind {
+        ItemKind::Change => format!(
+            "fragment Pr on PullRequest {{
   number title body url state isDraft createdAt updatedAt closedAt mergedAt
   author {{ login }}
   baseRefName baseRefOid headRefName headRefOid
@@ -459,17 +586,51 @@ fn fragments() -> String {
   {files}
   {commits}
 }}
-fragment Issue on Issue {{
+",
+            closing = first_page("closingIssuesReferences", CLOSING_FIELDS, ""),
+            files = first_page("files", FILE_FIELDS, ""),
+            commits = first_page("commits", COMMIT_FIELDS, "totalCount "),
+        ),
+        ItemKind::Issue => format!(
+            "fragment Issue on Issue {{
   number title body url state stateReason createdAt updatedAt closedAt
   author {{ login }}
   thumbsUp: reactions(content: THUMBS_UP) {{ totalCount }}
   comments {{ totalCount }}
   {labels}
 }}
-",
-        closing = first_page("closingIssuesReferences", CLOSING_FIELDS, ""),
-        files = first_page("files", FILE_FIELDS, ""),
-        commits = first_page("commits", COMMIT_FIELDS, "totalCount "),
+"
+        ),
+    }
+}
+
+/// Pull requests per listing page carry files and commits, so they come in
+/// smaller pages than issues.
+fn list_page_size(kind: ItemKind) -> u32 {
+    match kind {
+        ItemKind::Change => 25,
+        ItemKind::Issue => 50,
+    }
+}
+
+fn list_query(kind: ItemKind, connection: &str, states: &str) -> String {
+    let size = list_page_size(kind);
+    let spread = match kind {
+        ItemKind::Change => "...Pr",
+        ItemKind::Issue => "...Issue",
+    };
+    format!(
+        "query($owner: String!, $name: String!, $after: String, $states: {states}) {{
+  rateLimit {{ cost remaining }}
+  repository(owner: $owner, name: $name) {{
+    {connection}(first: {size}, after: $after, states: $states,
+        orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+      totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename {spread} }}
+    }}
+  }}
+}}
+{fragment}",
+        fragment = fragment(kind)
     )
 }
 
@@ -485,7 +646,8 @@ fn batch_query(numbers: &[u64]) -> String {
         );
     }
     query.push_str("  }\n}\n");
-    query.push_str(&fragments());
+    query.push_str(&fragment(ItemKind::Change));
+    query.push_str(&fragment(ItemKind::Issue));
     query
 }
 
@@ -510,6 +672,30 @@ fn follow_up_query(object: &str, connection: &str, fields: &str) -> String {
 enum RawItem {
     PullRequest(Box<RawPr>),
     Issue(Box<RawIssue>),
+}
+
+impl RawItem {
+    fn number(&self) -> u64 {
+        match self {
+            RawItem::PullRequest(pr) => pr.number,
+            RawItem::Issue(issue) => issue.number,
+        }
+    }
+
+    fn updated_at(&self) -> Timestamp {
+        match self {
+            RawItem::PullRequest(pr) => pr.updated_at,
+            RawItem::Issue(issue) => issue.updated_at,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        let state = match self {
+            RawItem::PullRequest(pr) => &pr.state,
+            RawItem::Issue(issue) => &issue.state,
+        };
+        matches!(state, RawState::Open)
+    }
 }
 
 #[derive(Deserialize)]
@@ -715,22 +901,27 @@ struct RawGitActor {
     user: Option<Login>,
 }
 
+/// Canned GraphQL responses and builders for their shapes, shared by the
+/// tests here and in `snapshot`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    use super::*;
+    use anyhow::{Context, Result};
+    use serde_json::{Value, json};
+
+    use super::Transport;
 
     /// Replays canned `data` values and records what was asked.
     #[derive(Default)]
-    struct Canned {
+    pub struct Canned {
         responses: RefCell<VecDeque<Value>>,
-        asked: RefCell<Vec<(String, Value)>>,
+        pub asked: RefCell<Vec<(String, Value)>>,
     }
 
     impl Canned {
-        fn new(responses: impl IntoIterator<Item = Value>) -> Self {
+        pub fn new(responses: impl IntoIterator<Item = Value>) -> Self {
             Self {
                 responses: RefCell::new(responses.into_iter().collect()),
                 ..Self::default()
@@ -750,11 +941,11 @@ mod tests {
         }
     }
 
-    fn file(path: &str, change_type: &str) -> Value {
+    pub fn file(path: &str, change_type: &str) -> Value {
         json!({ "path": path, "additions": 3, "deletions": 1, "changeType": change_type })
     }
 
-    fn commit(sha: &str, login: Option<&str>) -> Value {
+    pub fn commit(sha: &str, login: Option<&str>) -> Value {
         let user = login.map(|login| json!({ "login": login }));
         json!({ "commit": {
             "oid": sha, "messageHeadline": format!("commit {sha}"),
@@ -762,27 +953,27 @@ mod tests {
         }})
     }
 
-    fn page(has_next: bool, cursor: Option<&str>, nodes: Vec<Value>) -> Value {
+    pub fn page(has_next: bool, cursor: Option<&str>, nodes: Vec<Value>) -> Value {
         json!({ "pageInfo": { "hasNextPage": has_next, "endCursor": cursor }, "nodes": nodes })
     }
 
     /// A last page: no more after it.
-    fn only(nodes: Vec<Value>) -> Value {
+    pub fn only(nodes: Vec<Value>) -> Value {
         page(false, Some("end"), nodes)
     }
 
     /// A first page of commits, which also carries the total.
-    fn commits(total: u64, has_next: bool, cursor: &str, nodes: Vec<Value>) -> Value {
+    pub fn commits(total: u64, has_next: bool, cursor: &str, nodes: Vec<Value>) -> Value {
         let mut page = page(has_next, Some(cursor), nodes);
         page["totalCount"] = json!(total);
         page
     }
 
-    fn closing(number: u64) -> Value {
+    pub fn closing(number: u64) -> Value {
         json!({ "number": number, "repository": { "nameWithOwner": "o/n" } })
     }
 
-    fn pr(number: u64, changed_files: u64, files: Value, commits: Value) -> Value {
+    pub fn pr(number: u64, changed_files: u64, files: Value, commits: Value) -> Value {
         json!({
             "__typename": "PullRequest",
             "number": number, "title": "Fused backward", "body": "Fixes #2168",
@@ -803,7 +994,7 @@ mod tests {
         })
     }
 
-    fn issue(number: u64, labels: Value) -> Value {
+    pub fn issue(number: u64, labels: Value) -> Value {
         json!({
             "__typename": "Issue",
             "number": number, "title": "AMD support", "body": "",
@@ -816,6 +1007,35 @@ mod tests {
             "labels": labels,
         })
     }
+
+    /// An open pull request with one file and one commit.
+    pub fn open_pr(number: u64, updated_at: &str) -> Value {
+        let sha = format!("sha{number}");
+        let mut pr = pr(
+            number,
+            1,
+            only(vec![file("a.rs", "MODIFIED")]),
+            commits(1, false, "c", vec![commit(&sha, None)]),
+        );
+        pr["updatedAt"] = json!(updated_at);
+        pr
+    }
+
+    /// An open issue with no labels.
+    pub fn open_issue(number: u64, updated_at: &str) -> Value {
+        let mut issue = issue(number, only(vec![]));
+        issue["state"] = json!("OPEN");
+        issue["stateReason"] = Value::Null;
+        issue["closedAt"] = Value::Null;
+        issue["updatedAt"] = json!(updated_at);
+        issue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
 
     #[test]
     fn converts_pull_requests_and_issues() {

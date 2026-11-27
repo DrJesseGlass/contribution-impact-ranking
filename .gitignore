@@ -1,5 +1,8 @@
 /target
 
+# Local snapshots (`snapshot`): a cache of the target, rebuilt on demand.
+/data/
+
 # Claude Code files are never committed. The bracket pattern matches any case
 # (CLAUDE.md, CLAUDE.local.md, claude.md), even where core.ignorecase is false.
 [Cc][Ll][Aa][Uu][Dd][Ee]*.md

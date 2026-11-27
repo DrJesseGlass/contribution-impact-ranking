@@ -6,3 +6,5 @@ pub mod fixtures;
 pub mod github;
 pub mod model;
 pub mod repo;
+pub mod snapshot;
+pub mod store;
