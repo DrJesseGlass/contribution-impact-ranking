@@ -6,6 +6,11 @@
 //! only what changed, including items that closed or merged. The watermark is
 //! the latest update actually seen, not the time of the run, so an item
 //! updated mid-run is picked up next time rather than lost.
+//!
+//! A full sync lists every open item instead. It also re-fetches tracked
+//! items that are no longer listed as open, to learn how they closed, and
+//! drops the ones GitHub no longer has (deleted, transferred, or converted
+//! to a discussion).
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,7 +33,10 @@ pub struct Synced {
     pub updated: usize,
     /// Tracked items that are no longer open.
     pub closed: usize,
-    /// Items that are not open and were never tracked, so not stored.
+    /// Tracked items the source no longer has, deleted from the snapshot.
+    pub removed: usize,
+    /// Items listed that are not open and were never tracked, so neither
+    /// fetched nor stored.
     pub skipped: usize,
     /// Open items in the snapshot afterwards.
     pub open: u64,
@@ -38,9 +46,6 @@ pub struct Synced {
 
 /// Syncs pull requests, then issues. Each kind is saved as soon as it is
 /// fetched, so a failure in the second keeps the first.
-///
-/// A full sync lists every open item instead of what changed, and re-fetches
-/// tracked items that are no longer listed as open, to learn how they closed.
 pub fn sync<T: Transport>(
     github: &GitHub<T>,
     store: &mut Store,
@@ -63,8 +68,8 @@ fn sync_kind<T: Transport>(
     let previous = store.watermark(repo, kind)?;
     let since = if full { None } else { previous };
     let scope = since.map_or(Scope::Open, Scope::UpdatedSince);
-    let listing = github.list(kind, scope)?;
     let known = store.states(repo, kind)?;
+    let listing = github.list(kind, scope, |number| known.contains_key(&number))?;
 
     let mut synced = Synced {
         kind,
@@ -73,24 +78,26 @@ fn sync_kind<T: Transport>(
         added: 0,
         updated: 0,
         closed: 0,
-        skipped: 0,
+        removed: 0,
+        skipped: listing.skipped,
         open: 0,
         open_per_source: listing.total,
     };
-    // Never move backwards: a full sync of open items can end below the old
-    // watermark, which still holds.
-    let watermark = listing
-        .items
-        .iter()
-        .map(|item| item.updated_at)
-        .max()
-        .max(previous);
+    let watermark = if full {
+        // Listing only open items misses updates to tracked items that had
+        // already closed, so keep the old watermark: the next sync lists
+        // those. Without one, nothing closed is tracked yet.
+        previous.or(listing.newest)
+    } else {
+        listing.newest.max(previous)
+    };
     let listed: HashSet<u64> = listing.items.iter().map(|item| item.number).collect();
-    let mut keep = Vec::new();
-    for item in listing.items {
-        tally(&mut synced, &known, item, &mut keep);
+    let mut keep = listing.items;
+    for item in &keep {
+        tally(&mut synced, &known, item);
     }
 
+    let mut removed = Vec::new();
     if scope == Scope::Open {
         let mut gone: Vec<u64> = known
             .iter()
@@ -99,32 +106,28 @@ fn sync_kind<T: Transport>(
             .collect();
         gone.sort_unstable();
         if !gone.is_empty() {
-            let refreshed = github.items(&gone)?;
-            synced.fetched += refreshed.len();
-            for item in refreshed {
-                tally(&mut synced, &known, item, &mut keep);
+            let refreshed = github.refresh(&gone)?;
+            synced.fetched += refreshed.items.len();
+            for item in &refreshed.items {
+                tally(&mut synced, &known, item);
             }
+            keep.extend(refreshed.items);
+            synced.removed = refreshed.missing.len();
+            removed = refreshed.missing;
         }
     }
 
-    store.save_sync(repo, kind, &keep, watermark)?;
+    store.save_sync(repo, kind, &keep, &removed, watermark)?;
     synced.open = store.count(repo, kind, ItemState::Open)?;
     Ok(synced)
 }
 
-/// Counts `item` and keeps it, unless it is closed and was never tracked.
-fn tally(synced: &mut Synced, known: &HashMap<u64, ItemState>, item: Item, keep: &mut Vec<Item>) {
-    let open = item.state == ItemState::Open;
+fn tally(synced: &mut Synced, known: &HashMap<u64, ItemState>, item: &Item) {
     match known.get(&item.number) {
-        None if !open => {
-            synced.skipped += 1;
-            return;
-        }
         None => synced.added += 1,
-        Some(ItemState::Open) if !open => synced.closed += 1,
+        Some(ItemState::Open) if item.state != ItemState::Open => synced.closed += 1,
         Some(_) => synced.updated += 1,
     }
-    keep.push(item);
 }
 
 #[cfg(test)]
@@ -211,6 +214,7 @@ mod tests {
                 added: 2,
                 updated: 0,
                 closed: 0,
+                removed: 0,
                 skipped: 0,
                 open: 2,
                 open_per_source: Some(2),
@@ -232,16 +236,21 @@ mod tests {
         let mut store = Store::in_memory().unwrap();
         first_run(&mut store);
 
+        // #99 has more files than its first page; fetching them would ask
+        // for a page this test doesn't have.
+        let mut untracked = merged_pr(99, "2026-11-23T00:00:00Z");
+        untracked["files"] = page(true, Some("f1"), vec![file("b.rs", "ADDED")]);
         let canned = Canned::new([
-            // Newest first. #2 merged; #99 closed without ever being
-            // tracked; #3 predates the watermark, so the listing stops there
-            // and never asks for page "more".
+            // Newest first. #2 merged; #99 merged without ever being
+            // tracked, so it is skipped unfetched; #3 predates the
+            // watermark, so the listing stops there and never asks for page
+            // "more".
             listing(
                 "pullRequests",
                 vec![
                     open_pr(1, "2026-11-25T00:00:00Z"),
                     merged_pr(2, "2026-11-24T00:00:00Z"),
-                    merged_pr(99, "2026-11-23T00:00:00Z"),
+                    untracked,
                     open_pr(3, "2026-11-18T00:00:00Z"),
                 ],
                 Some("more"),
@@ -266,10 +275,11 @@ mod tests {
             Synced {
                 kind: ItemKind::Change,
                 since: Some(at("2026-11-20T00:00:00Z")),
-                fetched: 3,
+                fetched: 2,
                 added: 0,
                 updated: 1,
                 closed: 1,
+                removed: 0,
                 skipped: 1,
                 open: 1,
                 open_per_source: None,
@@ -301,7 +311,7 @@ mod tests {
         let canned = Canned::new([
             listing(
                 "pullRequests",
-                vec![open_pr(2, "2026-11-19T00:00:00Z")],
+                vec![open_pr(2, "2026-11-23T00:00:00Z")],
                 None,
                 1,
             ),
@@ -331,10 +341,43 @@ mod tests {
         let asked = canned.asked.borrow();
         assert_eq!(asked[0].1["states"], json!(["OPEN"]));
         assert!(asked[1].0.contains("n1: issueOrPullRequest"));
-        // The open list ended at 11-19, below the old watermark; it stays.
+        // A full run keeps the old watermark (11-20), though it saw 11-23:
+        // a tracked item that closed earlier may have changed since.
         assert_eq!(
             store.watermark(REPO, ItemKind::Change).unwrap(),
             Some(at("2026-11-20T00:00:00Z"))
         );
+    }
+
+    #[test]
+    fn a_full_run_drops_items_the_source_no_longer_has() {
+        let mut store = Store::in_memory().unwrap();
+        first_run(&mut store);
+
+        let canned = Canned::new([
+            listing(
+                "pullRequests",
+                vec![
+                    open_pr(1, "2026-11-20T00:00:00Z"),
+                    open_pr(2, "2026-11-19T00:00:00Z"),
+                ],
+                None,
+                2,
+            ),
+            // Issue #10 was deleted: not listed, and not found by number.
+            listing("issues", vec![], None, 0),
+            json!({ "repository": { "n10": null } }),
+        ]);
+        let github = GitHub::new(&canned, "o", "n");
+        let synced = sync(&github, &mut store, REPO, true).unwrap();
+
+        assert_eq!((synced[0].updated, synced[0].removed), (2, 0));
+        assert_eq!(
+            (synced[1].fetched, synced[1].removed, synced[1].open),
+            (0, 1, 0)
+        );
+        assert_eq!(synced[1].open_per_source, Some(0));
+        assert_eq!(state(&store, 10), None);
+        assert_eq!(state(&store, 1), Some(ItemState::Open));
     }
 }

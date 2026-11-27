@@ -273,10 +273,31 @@ impl<T: Transport> GitHub<T> {
     /// Fetches the given issues and pull requests, each complete with every
     /// label, closing reference, file and commit GitHub lists. Returns them
     /// in the order given.
+    /// A number that doesn't exist is an error.
     pub fn items(&self, numbers: &[u64]) -> Result<Vec<Item>> {
+        Ok(self.fetch(numbers, false)?.into_iter().flatten().collect())
+    }
+
+    /// Like [`GitHub::items`], but numbers the repository no longer has
+    /// (deleted, transferred, or converted to a discussion) are returned in
+    /// `missing` instead of failing.
+    pub fn refresh(&self, numbers: &[u64]) -> Result<Refreshed> {
+        let mut refreshed = Refreshed::default();
+        for (&number, item) in numbers.iter().zip(self.fetch(numbers, true)?) {
+            match item {
+                Some(item) => refreshed.items.push(item),
+                None => refreshed.missing.push(number),
+            }
+        }
+        Ok(refreshed)
+    }
+
+    /// One entry per number, `None` where it doesn't exist (only when
+    /// `missing_ok`).
+    fn fetch(&self, numbers: &[u64], missing_ok: bool) -> Result<Vec<Option<Item>>> {
         let mut items = Vec::with_capacity(numbers.len());
         for batch in numbers.chunks(BATCH) {
-            let fetched = self.batch(batch).with_context(|| {
+            let fetched = self.batch(batch, missing_ok).with_context(|| {
                 format!(
                     "fetching the batch starting at #{} ({} of {} items fetched before it)",
                     batch[0],
@@ -289,18 +310,24 @@ impl<T: Transport> GitHub<T> {
         Ok(items)
     }
 
-    fn batch(&self, numbers: &[u64]) -> Result<Vec<Item>> {
+    fn batch(&self, numbers: &[u64], missing_ok: bool) -> Result<Vec<Option<Item>>> {
         let data = self.query(&batch_query(numbers), json!({}))?;
         numbers
             .iter()
             .map(|number| {
+                // `into_data` lets only NOT_FOUND through, so a null here
+                // means the number doesn't exist.
                 let raw = data
                     .pointer(&format!("/repository/n{number}"))
-                    .filter(|v| !v.is_null())
-                    .with_context(|| format!("#{number} not found"))?;
+                    .filter(|v| !v.is_null());
+                let raw = match raw {
+                    Some(raw) => raw,
+                    None if missing_ok => return Ok(None),
+                    None => bail!("#{number} not found"),
+                };
                 let raw = RawItem::deserialize(raw)
                     .with_context(|| format!("unexpected shape for #{number}"))?;
-                self.complete(raw)
+                self.complete(raw).map(Some)
             })
             .collect()
     }
@@ -427,7 +454,21 @@ impl<T: Transport> GitHub<T> {
     /// Lists one kind of item, most recently updated first, each complete
     /// with every file and commit. With [`Scope::UpdatedSince`], stops at the
     /// first item updated before then, without fetching anything for it.
-    pub fn list(&self, kind: ItemKind, scope: Scope) -> Result<Listing> {
+    /// Items that are not open are completed only if `tracked` says so; the
+    /// rest are counted in [`Listing::skipped`], which costs nothing past the
+    /// listing page.
+    ///
+    /// GitHub's listing cursors hold the last item's sort key (`updatedAt`
+    /// and database id), not a position: an item that closes mid-run can't
+    /// shift a later one out of the listing, and one updated mid-run moves
+    /// above the cursor, so it is never listed twice. It is listed by the
+    /// next run instead, since its new `updatedAt` is past [`Listing::newest`].
+    pub fn list(
+        &self,
+        kind: ItemKind,
+        scope: Scope,
+        tracked: impl Fn(u64) -> bool,
+    ) -> Result<Listing> {
         let (connection, states) = match kind {
             ItemKind::Change => ("pullRequests", "[PullRequestState!]"),
             ItemKind::Issue => ("issues", "[IssueState!]"),
@@ -438,8 +479,7 @@ impl<T: Transport> GitHub<T> {
             Scope::UpdatedSince(_) => Value::Null,
         };
         let what = format!("{} {connection}", self.repo());
-        let mut items = Vec::new();
-        let mut total = None;
+        let mut listing = Listing::default();
         let mut after: Option<String> = None;
         loop {
             let variables = json!({ "after": after, "states": states });
@@ -449,23 +489,36 @@ impl<T: Transport> GitHub<T> {
                 .with_context(|| format!("{what}: no page"))?;
             let page: Page<RawItem> =
                 Page::deserialize(page).with_context(|| format!("{what}: unexpected page"))?;
-            total = total.or(page.total_count);
+            if scope == Scope::Open {
+                listing.total = listing.total.or(page.total_count);
+            }
             for raw in flat(page.nodes) {
+                let updated_at = raw.updated_at();
                 if let Scope::UpdatedSince(since) = scope
-                    && raw.updated_at() < since
+                    && updated_at < since
                 {
-                    return Ok(Listing { items, total: None });
+                    return Ok(listing);
                 }
-                items.push(self.complete(raw)?);
+                listing.newest = listing.newest.max(Some(updated_at));
+                if raw.is_open() || tracked(raw.number()) {
+                    listing.items.push(self.complete(raw)?);
+                } else {
+                    listing.skipped += 1;
+                }
             }
             match next_cursor(page.page_info, after.as_deref(), &what)? {
                 Some(cursor) => after = Some(cursor),
                 None => break,
             }
         }
-        let total = matches!(scope, Scope::Open).then_some(total).flatten();
-        Ok(Listing { items, total })
+        Ok(listing)
     }
+}
+
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    pub items: Vec<Item>,
+    pub missing: Vec<u64>,
 }
 
 /// Which items [`GitHub::list`] returns.
@@ -477,9 +530,13 @@ pub enum Scope {
     UpdatedSince(Timestamp),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Listing {
     pub items: Vec<Item>,
+    /// Items listed but not fetched: not open, and not tracked.
+    pub skipped: usize,
+    /// The latest `updatedAt` listed, skipped items included.
+    pub newest: Option<Timestamp>,
     /// With [`Scope::Open`]: how many open items GitHub says there are.
     pub total: Option<u64>,
 }
@@ -618,11 +675,26 @@ enum RawItem {
 }
 
 impl RawItem {
+    fn number(&self) -> u64 {
+        match self {
+            RawItem::PullRequest(pr) => pr.number,
+            RawItem::Issue(issue) => issue.number,
+        }
+    }
+
     fn updated_at(&self) -> Timestamp {
         match self {
             RawItem::PullRequest(pr) => pr.updated_at,
             RawItem::Issue(issue) => issue.updated_at,
         }
+    }
+
+    fn is_open(&self) -> bool {
+        let state = match self {
+            RawItem::PullRequest(pr) => &pr.state,
+            RawItem::Issue(issue) => &issue.state,
+        };
+        matches!(state, RawState::Open)
     }
 }
 

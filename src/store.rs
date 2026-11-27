@@ -94,8 +94,9 @@ CREATE TABLE closes (
     PRIMARY KEY (repo, number, position),
     FOREIGN KEY (repo, number) REFERENCES items (repo, number) ON DELETE CASCADE
 );
--- How far each kind of item has been synced: every update at or after
--- `watermark` has yet to be seen.
+-- How far each kind of item has been synced: `watermark` is the latest
+-- `updatedAt` seen. The next sync lists from it, inclusive, since another
+-- update can share its second.
 CREATE TABLE sync (
     repo TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -126,13 +127,24 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(SCHEMA)?;
-                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                // Version 0 is a new, empty file, or some other database,
+                // which this must not write into.
+                let tables: i64 =
+                    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
+                if tables > 0 {
+                    bail!("not a snapshot: it has tables but no snapshot schema version");
+                }
+                // One transaction, so an interrupted first run leaves an
+                // empty file, not tables without a version.
+                let tx = conn.transaction()?;
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
             }
             SCHEMA_VERSION => {}
             other => bail!(
@@ -151,17 +163,24 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces `items` and moves `kind`'s watermark, together: if either
-    /// fails, neither happens.
+    /// Replaces `items`, deletes the `removed` numbers of `kind`, and moves
+    /// `kind`'s watermark, all together: if any of it fails, none happens.
     pub fn save_sync(
         &mut self,
         repo: &str,
         kind: ItemKind,
         items: &[Item],
+        removed: &[u64],
         watermark: Option<Timestamp>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         write_items(&tx, items)?;
+        for number in removed {
+            tx.execute(
+                "DELETE FROM items WHERE repo = ?1 AND number = ?2 AND kind = ?3",
+                params![repo, number, text(&kind)],
+            )?;
+        }
         if let Some(watermark) = watermark {
             tx.execute(
                 "INSERT INTO sync (repo, kind, watermark, synced_at) VALUES (?1, ?2, ?3, ?4)
@@ -541,18 +560,40 @@ mod tests {
         let (changes, issues): (Vec<Item>, Vec<Item>) =
             items.into_iter().partition(|i| i.kind == ItemKind::Change);
         store
-            .save_sync(repo, ItemKind::Change, &changes, Some(mark))
+            .save_sync(repo, ItemKind::Change, &changes, &[], Some(mark))
             .unwrap();
         assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
         assert_eq!(store.watermark(repo, ItemKind::Issue).unwrap(), None);
 
         store
-            .save_sync(repo, ItemKind::Issue, &issues, None)
+            .save_sync(repo, ItemKind::Issue, &issues, &[], None)
             .unwrap();
         let states = store.states(repo, ItemKind::Issue).unwrap();
         assert_eq!(states.len(), 8);
         assert_eq!(states[&346], ItemState::Open);
         assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 39);
+
+        // Removing deletes the item and its rows, and only for its kind.
+        store
+            .save_sync(repo, ItemKind::Change, &[], &[3668, 346], None)
+            .unwrap();
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 38);
+        assert!(
+            store
+                .states(repo, ItemKind::Issue)
+                .unwrap()
+                .contains_key(&346)
+        );
+        let files: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM files WHERE number = 3668",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(files, 0);
+        assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
     }
 
     #[test]
@@ -575,5 +616,22 @@ mod tests {
             .unwrap();
         let err = Store::open(&path).err().unwrap();
         assert!(format!("{err:#}").contains("schema version 99"), "{err:#}");
+    }
+
+    #[test]
+    fn never_writes_into_another_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE notes (text TEXT)")
+            .unwrap();
+        let err = Store::open(&path).err().unwrap();
+        assert!(format!("{err:#}").contains("not a snapshot"), "{err:#}");
+        let tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tables, 1);
     }
 }

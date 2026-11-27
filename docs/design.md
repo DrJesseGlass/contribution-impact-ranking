@@ -37,9 +37,15 @@ state, newest update first, and stops at the first one older than the
 watermark, so it fetches only what changed, including items that closed or
 merged. The watermark is the latest update actually seen rather than the time
 of the run, so an item updated mid-run is caught next time instead of lost.
-`snapshot --full` lists every open item again and re-checks tracked items that
-left the open list. Run it now and then: whether a new reaction changes an
-item's `updatedAt` is unverified, and votes feed the value score.
+`snapshot --full` lists every open item again, re-checks tracked items that
+left the open list, and drops the ones GitHub no longer has (deleted,
+transferred, or converted to a discussion), which incremental runs never see.
+It keeps the old watermark, since listing only open items misses updates to
+tracked items that had already closed. Run it now and then: whether a new
+reaction changes an item's `updatedAt` is also unverified, and votes feed the
+value score. GitHub's listing cursors hold the last item's sort key, not a
+position (verified by decoding one), so items closing or updating mid-run
+can't make a listing skip or repeat others.
 
 ## Two graphs
 

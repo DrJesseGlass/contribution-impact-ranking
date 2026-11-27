@@ -61,8 +61,9 @@ enum Command {
     ///
     /// The first run fetches every open item. Later runs fetch only items
     /// updated since the last run, including ones closed or merged since.
-    /// --full fetches every open item again and re-checks tracked items that
-    /// are no longer open. Reads the token like record-fixtures.
+    /// --full fetches every open item again, re-checks tracked items that
+    /// are no longer open, and drops those GitHub no longer has. Run it now
+    /// and then. Reads the token like record-fixtures.
     Snapshot {
         /// The target's TOML file; its [repository] says where to fetch from.
         #[arg(long)]
@@ -114,8 +115,14 @@ fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> 
         };
         println!(
             "  {noun} ({scope}): fetched {}; {} new, {} updated, {} closed or merged, \
-             {} skipped; {} open",
-            kind.fetched, kind.added, kind.updated, kind.closed, kind.skipped, kind.open
+             {} removed, {} skipped; {} open",
+            kind.fetched,
+            kind.added,
+            kind.updated,
+            kind.closed,
+            kind.removed,
+            kind.skipped,
+            kind.open
         );
         if let Some(total) = kind.open_per_source
             && total != kind.open
