@@ -1,8 +1,9 @@
-//! The local SQLite snapshot: every tracked item, plus how far each kind has
-//! been synced. It is a cache of the source, so an unknown schema version is
-//! fixed by deleting the file and running `snapshot` again.
+//! The local SQLite snapshot: every tracked item, how far each kind has been
+//! synced, and facts read from the work clone. It is a cache of the source,
+//! so an unknown schema version is fixed by deleting the file and running
+//! `snapshot` again.
 //!
-//! Tables are normalized so the snapshot can be queried directly, e.g.
+//! Item tables are normalized so the snapshot can be queried directly, e.g.
 //! `SELECT path, count(*) FROM files GROUP BY path ORDER BY 2 DESC`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -15,8 +16,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
+use crate::repo::{FACTS_VERSION, Facts};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -106,6 +108,22 @@ CREATE TABLE sync (
 );
 ";
 
+/// Added in version 2; a version 1 file gains it in place.
+const SCHEMA_2: &str = "
+-- What the work clone says about a change (repo::Facts, as JSON), for the
+-- head and revision it was read at. A cache: a row whose head, revision or
+-- format version differs is read again from git and replaced.
+CREATE TABLE facts (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    rev TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    facts TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+";
+
 pub struct Store {
     conn: Connection,
 }
@@ -143,6 +161,13 @@ impl Store {
                 // empty file, not tables without a version.
                 let tx = conn.transaction()?;
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(SCHEMA_2)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            1 => {
+                let tx = conn.transaction()?;
+                tx.execute_batch(SCHEMA_2)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -153,6 +178,39 @@ impl Store {
             ),
         }
         Ok(Self { conn })
+    }
+
+    /// The cached facts for `number`, if they were read at `head` and `rev`
+    /// in the current format.
+    pub fn facts(&self, repo: &str, number: u64, head: &str, rev: &str) -> Result<Option<Facts>> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT facts FROM facts
+                 WHERE repo = ?1 AND number = ?2 AND head = ?3 AND rev = ?4 AND version = ?5",
+                params![repo, number, head, rev, FACTS_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // A row that no longer parses is a miss, not an error.
+        Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    /// Caches facts read at `rev`, replacing what each change had.
+    pub fn save_facts(&mut self, repo: &str, rev: &str, facts: &[Facts]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO facts (repo, number, head, rev, version, facts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for f in facts {
+                let json = serde_json::to_string(f)?;
+                insert.execute(params![repo, f.number, f.head, rev, FACTS_VERSION, json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Replaces each item and everything recorded under it.
@@ -616,6 +674,79 @@ mod tests {
             .unwrap();
         let err = Store::open(&path).err().unwrap();
         assert!(format!("{err:#}").contains("schema version 99"), "{err:#}");
+    }
+
+    use crate::repo::FileFacts;
+
+    #[test]
+    fn a_version_1_file_gains_the_facts_cache_and_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.sqlite");
+        Store::open(&path).unwrap().upsert(&candle()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE facts; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.items("huggingface/candle").unwrap().len(), 47);
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        store.save_facts("o/n", "rev", &[facts(7, "head")]).unwrap();
+    }
+
+    fn facts(number: u64, head: &str) -> Facts {
+        Facts {
+            number,
+            head: head.into(),
+            base: "base".into(),
+            commits: Vec::new(),
+            files: vec![FileFacts {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                functions: ["neon_dot".to_string()].into(),
+                cfgs: ["target_arch=\"aarch64\"".to_string()].into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn cached_facts_hit_only_for_the_same_head_and_revision() {
+        let mut store = Store::in_memory().unwrap();
+        let repo = "o/n";
+        store.save_facts(repo, "rev1", &[facts(7, "h1")]).unwrap();
+        assert_eq!(
+            store.facts(repo, 7, "h1", "rev1").unwrap(),
+            Some(facts(7, "h1"))
+        );
+        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
+        assert_eq!(store.facts(repo, 7, "h1", "rev2").unwrap(), None);
+        assert_eq!(store.facts("o/other", 7, "h1", "rev1").unwrap(), None);
+        // A new head replaces the row rather than adding one.
+        store.save_facts(repo, "rev1", &[facts(7, "h2")]).unwrap();
+        assert_eq!(store.facts(repo, 7, "h1", "rev1").unwrap(), None);
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        // Another format version, or a row that no longer parses, is a miss.
+        store
+            .conn
+            .execute("UPDATE facts SET version = version + 1", [])
+            .unwrap();
+        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
+        store
+            .conn
+            .execute(
+                "UPDATE facts SET version = ?1, facts = '{}'",
+                [FACTS_VERSION],
+            )
+            .unwrap();
+        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
     }
 
     #[test]

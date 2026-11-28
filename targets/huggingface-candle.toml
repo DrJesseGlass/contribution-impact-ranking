@@ -131,3 +131,83 @@ title = '(?i)^bump\b|\(deps\)'
 [[types.docs]]
 match = "all"
 paths = ["candle-book/**", "**/*.md"]
+
+# Machines: what a change's code is specific to. A change is specific to a
+# machine when it changes a file under `paths`, or a Rust file whose added
+# or removed lines name one of `cfg` (outside `not(...)`) and no other
+# machine's: a file naming several selects between them, as device
+# selection and SIMD dispatch do, and is for all of them. Shown beside the
+# types, e.g. "cpu-perf, op-kernel [aarch64]".
+#
+# `mkl` and `accelerate` are not machines: they pick a BLAS, and every
+# example names both.
+
+[machines.aarch64]
+cfg = [
+  'target_arch = "aarch64"',
+  'target_arch = "arm"',
+  'target_feature = "neon"',
+  'target_feature = "dotprod"',
+  'target_feature = "i8mm"',
+  'target_feature = "fp16"',
+  'target_feature = "sve*"',
+]
+paths = ["candle-core/src/cpu/neon.rs", "candle-core/src/quantized/neon.rs"]
+
+[machines.x86_64]
+cfg = [
+  'target_arch = "x86_64"',
+  'target_arch = "x86"',
+  'target_feature = "avx*"',
+  'target_feature = "sse*"',
+  'target_feature = "f16c"',
+  'target_feature = "fma"',
+]
+paths = [
+  "candle-core/src/cpu/avx.rs",
+  "candle-core/src/quantized/avx.rs",
+  "candle-core/src/quantized/repack_x86.rs",
+]
+
+[machines.wasm32]
+cfg = [
+  'target_arch = "wasm32"',
+  'target_family = "wasm"',
+  'target_feature = "simd128"',
+  'target_feature = "relaxed-simd"',
+]
+paths = [
+  "candle-core/src/cpu/simd128.rs",
+  "candle-core/src/quantized/simd128.rs",
+  "candle-wasm-examples",
+  "candle-wasm-tests",
+]
+
+[machines.cuda]
+cfg = ['feature = "cuda"', 'feature = "cudnn"', 'feature = "nccl"']
+paths = [
+  "candle-core/src/cuda_backend",
+  "candle-core/src/quantized/cuda.rs",
+  "candle-kernels",
+  "candle-flash-attn",
+  "candle-flash-attn-v3",
+]
+
+[machines.metal]
+cfg = ['feature = "metal"']
+paths = [
+  "candle-core/src/metal_backend",
+  "candle-core/src/quantized/metal.rs",
+  "candle-core/src/quantized/metal",
+  "candle-metal-kernels",
+]
+
+# Backends main doesn't have yet, by cfg alone (there is no path to give).
+# Defining them also lets device selection between, say, CUDA and ROCm read
+# as naming several machines.
+
+[machines.rocm]
+cfg = ['feature = "rocm"', 'feature = "miopen"']
+
+[machines.wgpu]
+cfg = ['feature = "wgpu*"']
