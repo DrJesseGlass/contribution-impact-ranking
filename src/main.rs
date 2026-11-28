@@ -358,7 +358,9 @@ fn analyze(
         println!("series: {}", series.join("; "));
     }
     println!(
-        "among all open pull requests: {} overlapping pairs, {} duplicate pairs in {} clusters",
+        "among the {} pull requests compared: {} overlapping pairs, \
+         {} duplicate pairs in {} clusters",
+        gathered.facts.len(),
         overlaps.len(),
         duplicates.len(),
         clusters.len()
@@ -399,6 +401,13 @@ fn gather_warnings(gathered: &local::Gathered, rev: &str) -> Vec<String> {
             numbered(&gathered.unrelated)
         ));
     }
+    let unparsed = gathered.unparsed();
+    if !unparsed.is_empty() {
+        warnings.push(format!(
+            "{} have Rust files that don't parse; their items there are not compared",
+            numbered(&unparsed)
+        ));
+    }
     warnings
 }
 
@@ -415,12 +424,14 @@ fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
         0..=2 => names.join(", "),
         n => format!("{}, {} and {} more", names[0], names[1], n - 2),
     };
+    let mut shared = None;
     let mut issues = Vec::new();
     let mut added = Vec::new();
     let mut files = Vec::new();
     let mut parts = Vec::new();
     for found in evidence {
         match found {
+            Evidence::SharedCommits(n) => shared = Some(*n),
             Evidence::Closes(issue) if issue.repo == repo => {
                 issues.push(format!("#{}", issue.number))
             }
@@ -441,6 +452,10 @@ fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
     }
     if !issues.is_empty() {
         parts.insert(0, format!("both close {}", issues.join(", ")));
+    }
+    if let Some(n) = shared {
+        let commits = if n == 1 { "commit" } else { "commits" };
+        parts.insert(0, format!("they share {n} {commits}"));
     }
     parts.join("; ")
 }

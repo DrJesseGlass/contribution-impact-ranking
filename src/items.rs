@@ -1,11 +1,13 @@
 //! Rust items and their line spans, for telling which items a diff changes.
 //!
 //! An item is named by its path in the file: `softmax_last_dim` for a free
-//! function, `<SoftmaxLastDim as CustomOp1>::bwd` for a trait method,
-//! `Tensor::matmul` for an inherent one, `quantized::k_quants::BlockQ4K`
-//! inside inline modules, `mod gemma4` for a module declaration,
-//! `test_device!(conv1d)` for a macro call, by its first argument when that
-//! is a name, since a test file calls `test_device!` once per test.
+//! function, `<SoftmaxLastDim as CustomOp1>::bwd` for a trait method (with
+//! the trait's arguments, `<Shape as From<usize>>::from`, since a type can
+//! implement a trait several times), `Tensor::matmul` for an inherent one,
+//! `quantized::k_quants::BlockQ4K` inside inline modules, `mod gemma4` for a
+//! module declaration, `test_device!(conv1d)` for a macro call, by the
+//! first name among its arguments, since a test file calls `test_device!`
+//! once per test.
 //! Function bodies are not entered: a function nested in another belongs
 //! to it.
 //! Imports (`use`, `extern crate`) are not items.
@@ -16,6 +18,7 @@
 //! around when an item is added at the end of a block, and two changes that
 //! each add a `mod tests` block are not the same work.
 
+use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::{ImplItem, Item, TraitItem, Type};
 
@@ -30,12 +33,17 @@ pub struct ItemSpan {
 
 /// The items of a Rust source file, or `None` if it doesn't parse.
 pub fn items(source: &str) -> Option<Vec<ItemSpan>> {
-    let file = syn::parse_file(source).ok()?;
-    let mut out = Vec::new();
-    for item in &file.items {
-        collect(item, "", &mut out);
-    }
-    Some(out)
+    let items = syn::parse_file(source).ok().map(|file| {
+        let mut out = Vec::new();
+        for item in &file.items {
+            collect(item, "", &mut out);
+        }
+        out
+    });
+    // For line numbers, proc-macro2 keeps every source parsed on this
+    // thread until the thread ends. The lines are read, so let it go.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    items
 }
 
 /// The item holding `line`, if any.
@@ -84,7 +92,7 @@ fn collect(item: &Item, prefix: &str, out: &mut Vec<ItemSpan>) {
         Item::Impl(i) => {
             let ty = type_name(&i.self_ty);
             let owner = match &i.trait_ {
-                Some((_, path, _)) => format!("<{ty} as {}>", last_segment(path)),
+                Some((_, path, _)) => format!("<{ty} as {}>", trait_name(path)),
                 None => ty,
             };
             for member in &i.items {
@@ -126,25 +134,74 @@ fn collect(item: &Item, prefix: &str, out: &mut Vec<ItemSpan>) {
     }
 }
 
-/// `name!(first)` for a macro call whose first argument is a name, else
-/// `name!`.
+/// `name!(first)` for a macro call, by the first name among its arguments
+/// that isn't a keyword (`lazy_static! { static ref FOO: .. }` is
+/// `lazy_static!(FOO)`), else `name!`.
 fn call_name(mac: &syn::Macro) -> String {
     let name = last_segment(&mac.path);
-    match mac.tokens.clone().into_iter().next() {
-        Some(proc_macro2::TokenTree::Ident(first)) => format!("{name}!({first})"),
-        _ => format!("{name}!"),
+    let first = mac
+        .tokens
+        .clone()
+        .into_iter()
+        .find_map(|token| match token {
+            proc_macro2::TokenTree::Ident(ident) if !KEYWORDS.contains(&&*ident.to_string()) => {
+                Some(ident)
+            }
+            _ => None,
+        });
+    match first {
+        Some(first) => format!("{name}!({first})"),
+        None => format!("{name}!"),
     }
 }
 
-/// The name of a type, without its path or generic arguments.
+/// Rust's strict and reserved keywords.
+const KEYWORDS: &[&str] = &[
+    "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// The name of a type: a path without its prefix or generic arguments
+/// (`Holder` for `crate::Holder<T>`), a reference with its `&`, and any
+/// other type as written (`[T]`, `(usize,usize)`).
 fn type_name(ty: &Type) -> String {
     match ty {
         Type::Path(p) => last_segment(&p.path),
-        Type::Reference(r) => type_name(&r.elem),
+        Type::Reference(r) => {
+            let mutability = if r.mutability.is_some() { "mut " } else { "" };
+            format!("&{mutability}{}", type_name(&r.elem))
+        }
         Type::Paren(p) => type_name(&p.elem),
         Type::Group(g) => type_name(&g.elem),
-        _ => "_".to_string(),
+        other => written(other),
     }
+}
+
+/// A trait by its last segment and generic arguments: `From<f32>`.
+fn trait_name(path: &syn::Path) -> String {
+    match path.segments.last() {
+        None => "_".to_string(),
+        Some(last) if last.arguments.is_none() => last.ident.to_string(),
+        Some(last) => format!("{}{}", last.ident, written(&last.arguments)),
+    }
+}
+
+/// Tokens as written, with a space only between two words:
+/// `From<&'a str>`.
+fn written(tokens: &impl ToTokens) -> String {
+    let text: Vec<char> = tokens.to_token_stream().to_string().chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    let mut out = String::new();
+    for (i, &c) in text.iter().enumerate() {
+        let between_words = i > 0 && i + 1 < text.len() && word(text[i - 1]) && word(text[i + 1]);
+        if c != ' ' || between_words {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn last_segment(path: &syn::Path) -> String {
@@ -236,6 +293,50 @@ candle::bail!("x");
         for line in [7, 11, 12, 19, 1] {
             assert_eq!(at(line), None, "line {line}");
         }
+    }
+
+    #[test]
+    fn impls_of_one_trait_are_told_apart() {
+        let source = "impl From<f32> for Shape { fn from(x: f32) -> Self { todo!() } }
+impl From<usize> for Shape { fn from(x: usize) -> Self { todo!() } }
+impl<'a> From<&'a str> for Shape { fn from(x: &'a str) -> Self { todo!() } }
+impl<T> Dims for [T] { fn dims(&self) {} }
+impl Dims for (usize, usize) { fn dims(&self) {} }
+impl Add<&Tensor> for &mut Tensor { fn add(self) {} }
+";
+        let items = items(source).unwrap();
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "<Shape as From<f32>>::from",
+                "<Shape as From<usize>>::from",
+                "<Shape as From<&'a str>>::from",
+                "<[T] as Dims>::dims",
+                "<(usize,usize) as Dims>::dims",
+                "<&mut Tensor as Add<&Tensor>>::add",
+            ]
+        );
+    }
+
+    #[test]
+    fn macro_calls_are_named_by_their_first_name_that_is_no_keyword() {
+        let source = "lazy_static! { static ref FOO: u32 = 1; }
+thread_local! { pub static BAR: u32 = 2; }
+bail!(\"{}\", reason);
+bail!(\"plain\");
+";
+        let items = items(source).unwrap();
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "lazy_static!(FOO)",
+                "thread_local!(BAR)",
+                "bail!(reason)",
+                "bail!"
+            ]
+        );
     }
 
     #[test]

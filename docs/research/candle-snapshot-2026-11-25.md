@@ -433,12 +433,13 @@ sample used the old `test_device!` naming; naming calls by test cut the
 item pairs to 1,620. Conflicts with `main` are common enough to report on
 their own, and cheap: one `merge-tree` per PR.
 
-**Duplicate signals.** Pairs that share commits are a stack's business and
-are left out. Over the rest:
+**Duplicate signals.** A PR and one it is stacked on are a stack's
+business and are left out. Over the rest:
 
 | Signal | Pairs | Most PRs on one key |
 |---|---|---|
-| Both add the same item | 45 | 3 |
+| Both hold the same commits, neither stacked on the other | 3 | 3 |
+| Both add the same item | 46 | 3 |
 | The same change to a file (lines compared with their words sorted) | 16 | 4 |
 | Both close the same issue | 11 | 3 |
 | Alike titles over a rare item | 10 more | - |
@@ -457,7 +458,12 @@ A containment rule (the shared part must be at least half of one PR) was
 tried and dropped: tests dilute every ratio, so the fused backward passes
 scored 0.25 to 0.33 and fell apart.
 
-**Clusters.** 76 duplicate pairs form 35 clusters. They are families of
+Shared commits without a stack: #3741 and #3757 carry the same commit, and
+#2982 is built on a commit #2920 and #2981 also hold (#2920 is stacked on
+#2981). Overlaps still leave out every pair that shares a commit, since the
+same commits merge cleanly.
+
+**Clusters.** 79 duplicate pairs form 36 clusters. They are families of
 shared work, not one PR and its copies:
 
 | Cluster | What they share |
@@ -467,7 +473,7 @@ shared work, not one PR and its copies:
 | #3484, #3610, #3611, #3624, #3646, #3780 | Six fixes of the Qwen3 causal mask for batch size > 1 (#3582) |
 | #2983, #3311, #3363, #3439, #3447, #3709, #3784, #4010, #4113 | KV-cache methods added to the same models; #3311 and #3439 are both AutoModel (#3120) |
 | #3427, #3433, #3521, #3576, #3577 | TurboQuant twice, and the same flash-attention kernel update three times |
-| #3379, #3682, #3684, #3741 | The same `cpu/mod.rs` SIMD gating, which the wgpu backend carries too |
+| #3379, #3682, #3684, #3741, #3757 | The same `cpu/mod.rs` SIMD gating, which the wgpu backend carries too; #3757 holds #3741's commit |
 | #3391, #3555, #3797, #3899 | MXFP4 and Metal MoE matmul |
 | #3424, #3801 | Two ROCm backends: 105 shared added items and 5 identical file changes |
 | #3419, #4110, #4160 | The Vulkan backend carries the preallocated KV cache and the FP8 crate switch |

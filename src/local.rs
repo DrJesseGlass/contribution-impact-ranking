@@ -36,6 +36,17 @@ impl Gathered {
     pub fn for_reach(&self, number: u64) -> Option<&Facts> {
         self.facts(number).filter(|_| !self.moved.contains(&number))
     }
+
+    /// Changes with a Rust file that doesn't parse, whose items there
+    /// can't be compared.
+    pub fn unparsed(&self) -> Vec<u64> {
+        let unparsed = |facts: &&Facts| facts.files.iter().any(|file| file.unparsed);
+        self.facts
+            .iter()
+            .filter(unparsed)
+            .map(|f| f.number)
+            .collect()
+    }
 }
 
 /// The local ref a change's head is fetched to.
@@ -188,6 +199,27 @@ mod tests {
     }
 
     const ABSENT: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn changes_with_a_file_that_does_not_parse_are_listed() {
+        let facts = |number: u64, unparsed: bool| Facts {
+            number,
+            files: vec![crate::repo::FileFacts {
+                path: "src/lib.rs".into(),
+                unparsed,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let gathered = Gathered {
+            facts: vec![facts(1, false), facts(2, true)],
+            unfetched: Vec::new(),
+            fetch_error: None,
+            moved: Vec::new(),
+            unrelated: Vec::new(),
+        };
+        assert_eq!(gathered.unparsed(), [2]);
+    }
 
     struct Setup {
         _dir: tempfile::TempDir,

@@ -172,6 +172,7 @@ dependencies = [
  "globset",
  "jiff",
  "proc-macro2",
+ "quote",
  "regex",
  "rusqlite",
  "serde",

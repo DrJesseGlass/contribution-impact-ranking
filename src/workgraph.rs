@@ -33,7 +33,11 @@ pub struct Stack {
 /// commit of two is as likely common history as a stack. Two changes that
 /// each hold the other this way only share history, and neither is stacked.
 pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
-    let sets: Vec<Commits> = facts.iter().map(Commits::new).collect();
+    stacks_of(&facts.iter().collect::<Vec<_>>())
+}
+
+fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
+    let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
     // Only changes sharing a commit or a patch id can be related.
     let mut holders: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     for (i, set) in sets.iter().enumerate() {
@@ -114,8 +118,9 @@ pub struct Overlap {
     pub items: Vec<FileItem>,
 }
 
-/// Changes that share commits are not compared: their overlap is that
-/// history, which `stacks` reports.
+/// Changes that share commits are not compared: the same commits merge
+/// cleanly, so the items they share predict no conflict. A stack is
+/// reported by [`stacks`], and other shared commits by [`duplicates`].
 pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
     let mut by_item: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
     for (i, change) in facts.iter().enumerate() {
@@ -148,6 +153,10 @@ pub struct Work<'a> {
 /// Why two changes look like the same work.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Evidence {
+    /// Both hold this many of the same commits, by SHA or patch id, and
+    /// neither is stacked on the other: the same work submitted twice, or
+    /// two changes built on the same unmerged commits.
+    SharedCommits(usize),
     /// Both say they close this issue.
     Closes(ItemRef),
     /// Both add this item, which neither base has.
@@ -183,11 +192,22 @@ pub const TITLE_SIMILARITY: f64 = 0.25;
 /// An item is rare when at most this many of the changes compared change it.
 pub const RARE_ITEM: usize = 4;
 
-/// Finds changes that look like the same work: they close the same issue,
-/// add the same item, make the same change to a file, or have alike titles
-/// and change the same rare item. Changes that share commits are not
-/// compared, as in [`overlaps`].
+/// Finds changes that look like the same work: they hold the same commits,
+/// close the same issue, add the same item, make the same change to a file,
+/// or have alike titles and change the same rare item. A change and one it
+/// is stacked on, directly or through others, are not compared: [`stacks`]
+/// reports them.
 pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
+    let facts: Vec<&Facts> = works.iter().map(|work| work.facts).collect();
+    let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
+    let mut by_commit: BTreeMap<(bool, &str), BTreeSet<usize>> = BTreeMap::new();
+    for (i, set) in sets.iter().enumerate() {
+        let keys = set.shas.iter().map(|sha| (false, sha.as_str()));
+        let keys = keys.chain(set.patch_ids.iter().map(|id| (true, id.as_str())));
+        for key in keys {
+            by_commit.entry(key).or_default().insert(i);
+        }
+    }
     let mut by_issue: BTreeMap<&ItemRef, BTreeSet<usize>> = BTreeMap::new();
     let mut by_added: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
     let mut by_change: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
@@ -213,6 +233,13 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
     }
 
     let mut evidence: BTreeMap<(usize, usize), Vec<Evidence>> = BTreeMap::new();
+    for ((a, b), _) in pairs(&by_commit) {
+        let shared = sets[a].commits.iter().filter(|c| sets[b].has(c)).count();
+        evidence
+            .entry((a, b))
+            .or_default()
+            .push(Evidence::SharedCommits(shared));
+    }
     for (pair, issues) in pairs(&by_issue) {
         let found = issues
             .into_iter()
@@ -241,15 +268,14 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
         }
     }
 
-    let facts: Vec<&Facts> = works.iter().map(|work| work.facts).collect();
-    let unrelated = Unrelated::new(facts.iter().copied());
+    let stacked = stacked_pairs(&facts);
     let mut duplicates: Vec<Duplicate> = evidence
         .into_iter()
-        .filter(|&((a, b), _)| unrelated.check(a, b))
         .map(|((a, b), evidence)| Duplicate {
             pair: ordered(facts[a].number, facts[b].number),
             evidence,
         })
+        .filter(|duplicate| !stacked.contains(&duplicate.pair))
         .collect();
     duplicates.sort_by_key(|duplicate| duplicate.pair);
     duplicates
@@ -324,6 +350,28 @@ fn pairs<K: Ord>(index: &BTreeMap<K, BTreeSet<usize>>) -> BTreeMap<(usize, usize
         for (n, &a) in holders.iter().enumerate() {
             for &b in &holders[n + 1..] {
                 pairs.entry((a, b)).or_default().push(key);
+            }
+        }
+    }
+    pairs
+}
+
+/// Each change paired with every change it is stacked on, directly or
+/// through others, lower number first.
+fn stacked_pairs(facts: &[&Facts]) -> HashSet<(u64, u64)> {
+    let stacks = stacks_of(facts);
+    let bases: HashMap<u64, &[u64]> = stacks
+        .iter()
+        .map(|stack| (stack.number, stack.bases.as_slice()))
+        .collect();
+    let mut pairs = HashSet::new();
+    for stack in &stacks {
+        let mut todo: Vec<u64> = stack.bases.clone();
+        let mut seen = HashSet::new();
+        while let Some(base) = todo.pop() {
+            if seen.insert(base) {
+                pairs.insert(ordered(stack.number, base));
+                todo.extend(bases.get(&base).copied().unwrap_or_default());
             }
         }
     }
@@ -720,6 +768,32 @@ mod tests {
         facts.pop();
         titles.pop();
         assert!(duplicates(&works(&facts, &titles)).len() > 1);
+    }
+
+    #[test]
+    fn the_same_commits_without_a_stack_are_a_duplicate() {
+        // A one-commit fix submitted twice: the same patch, another SHA.
+        let one = touching(1, "ops.rs", &["f"], &[]);
+        let mut two = touching(2, "ops.rs", &["f"], &[]);
+        two.commits[0].patch_id = Some("c1".into());
+        // #3 is stacked on both, and #4 on #3.
+        let mut three = touching(3, "ops.rs", &["f"], &[]);
+        three.commits.insert(0, commit("c1", Some("c1")));
+        let mut four = touching(4, "ops.rs", &["f"], &[]);
+        four.commits.splice(0..0, three.commits.clone());
+        let facts = [one, two, three, four];
+        let found = duplicates(&works(&facts, &["a", "b", "c", "d"]));
+        assert_eq!(
+            found,
+            [Duplicate {
+                pair: (1, 2),
+                evidence: vec![Evidence::SharedCommits(1)],
+            }]
+        );
+        // The same commits merge cleanly, so they overlap nothing.
+        assert!(overlaps(&facts).is_empty());
+        let stacked = stacked_pairs(&facts.iter().collect::<Vec<_>>());
+        assert!(stacked.contains(&(1, 4)) && stacked.contains(&(3, 4)));
     }
 
     #[test]

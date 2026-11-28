@@ -510,6 +510,10 @@ impl WorkClone {
             if !file.path.ends_with(".rs") || changed[i].is_empty() {
                 continue;
             }
+            // From the diff alone, so a file that doesn't parse keeps them.
+            for line in &changed[i] {
+                file.cfgs.extend(cfg_predicates(&line.text));
+            }
             let readable = |path: &str| !path.contains(['\n', '\u{fffd}']);
             if readable(&file.path) && file.old_path.as_deref().is_none_or(readable) {
                 rust.push(i);
@@ -538,7 +542,6 @@ impl WorkClone {
             };
             let existing: HashSet<&str> = before.iter().map(|s| s.path.as_str()).collect();
             for line in &changed[i] {
-                files[i].cfgs.extend(cfg_predicates(&line.text));
                 let side = if line.added { &after } else { &before };
                 if let Some(item) = items::item_at(side, line.line) {
                     if line.added && !existing.contains(item) {
@@ -589,21 +592,21 @@ impl WorkClone {
                 .context("git cat-file ended early")?;
             let header = String::from_utf8_lossy(&rest[..end]).into_owned();
             rest = &rest[end + 1..];
-            // `<oid> <type> <size>`, then the contents and a newline; or
-            // `<spec> missing`.
-            let mut words = header.rsplitn(2, ' ');
-            let last = words.next().unwrap_or_default();
+            // `<spec> missing`, or `<oid> <type> <size>` and then the
+            // contents and a newline.
             if header.ends_with(" missing") || header.ends_with(" ambiguous") {
                 blobs.push(None);
                 continue;
             }
-            let size: usize = last
-                .parse()
-                .with_context(|| format!("git cat-file: unexpected `{header}` for {spec}"))?;
-            if !header.contains(" blob ") || rest.len() < size + 1 {
+            let (kind, size) = match header.split(' ').collect::<Vec<_>>()[..] {
+                [_, kind, size] => (kind, size.parse::<usize>().ok()),
+                _ => ("", None),
+            };
+            let Some(size) = size.filter(|&size| rest.len() > size) else {
                 bail!("git cat-file: unexpected `{header}` for {spec}");
-            }
-            blobs.push(Some(rest[..size].to_vec()));
+            };
+            // A directory at that path is no file.
+            blobs.push((kind == "blob").then(|| rest[..size].to_vec()));
             rest = &rest[size + 1..];
         }
         Ok(blobs)
@@ -1190,6 +1193,49 @@ pub fn gone() {}
         );
         assert_eq!(file.added_items, set(&["<Softmax as CustomOp1>::bwd"]));
         assert!(!file.unparsed && file.change.is_some());
+    }
+
+    #[test]
+    fn a_rust_file_that_does_not_parse_keeps_its_cfgs() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "src/lib.rs", "pub fn a() {}\n");
+        let main = commit(&root, "base");
+        write(
+            &root,
+            "src/lib.rs",
+            "pub fn a() {}\n#[cfg(target_arch = \"aarch64\")]\nfn broken( {\n",
+        );
+        let head = commit(&root, "wip");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let file = &work.facts(1, &head, &main).unwrap().unwrap().files[0];
+        assert!(file.unparsed && file.items.is_empty());
+        assert_eq!(
+            file.cfgs,
+            BTreeSet::from(["target_arch=\"aarch64\"".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_directory_named_like_a_rust_file_is_no_file() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "src/foo.rs/inner.txt", "x\n");
+        let main = commit(&root, "base");
+        std::fs::remove_dir_all(root.join("src/foo.rs")).unwrap();
+        write(&root, "src/foo.rs", "pub fn a() {}\n");
+        let head = commit(&root, "directory to file");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &main).unwrap().unwrap();
+        let file = facts.files.iter().find(|f| f.path == "src/foo.rs").unwrap();
+        assert!(!file.unparsed);
+        assert_eq!(file.added_items, BTreeSet::from(["a".to_string()]));
     }
 
     #[test]

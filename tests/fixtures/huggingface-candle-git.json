@@ -270,8 +270,8 @@
           "path": "candle-core/src/safetensors.rs",
           "old_path": null,
           "items": [
-            "<DType as TryFrom>::try_from",
-            "<Dtype as From>::from",
+            "<DType as TryFrom<st::Dtype>>::try_from",
+            "<Dtype as From<DType>>::from",
             "Tensor::from_raw_buffer",
             "convert_back"
           ],
@@ -1048,8 +1048,10 @@
           "path": "candle-core/src/device.rs",
           "old_path": null,
           "items": [
+            "<&[[S;N];M] as NdArray>::to_cpu_storage",
+            "<&[[[S;N3];N2];N1] as NdArray>::to_cpu_storage",
+            "<&[[[[S;N4];N3];N2];N1] as NdArray>::to_cpu_storage",
             "<Vec as NdArray>::to_cpu_storage",
-            "<_ as NdArray>::to_cpu_storage",
             "Device::cuda_alloc_pinned",
             "Device::storage_from_pinned_host",
             "Device::storage_owned"
@@ -3547,8 +3549,8 @@
             "<WgpuDevice as BackendDevice>::synchronize",
             "<WgpuDevice as BackendDevice>::zeros_impl",
             "<WgpuDeviceConfig as Default>::default",
-            "<WgpuDeviceConfig as From>::from",
-            "<WgpuError as From>::from",
+            "<WgpuDeviceConfig as From<WgpuDeviceConfig>>::from",
+            "<WgpuError as From<String>>::from",
             "<WgpuStorage as BackendStorage>::Device",
             "<WgpuStorage as BackendStorage>::affine",
             "<WgpuStorage as BackendStorage>::avg_pool2d",
@@ -3621,8 +3623,8 @@
             "<WgpuDevice as BackendDevice>::synchronize",
             "<WgpuDevice as BackendDevice>::zeros_impl",
             "<WgpuDeviceConfig as Default>::default",
-            "<WgpuDeviceConfig as From>::from",
-            "<WgpuError as From>::from",
+            "<WgpuDeviceConfig as From<WgpuDeviceConfig>>::from",
+            "<WgpuError as From<String>>::from",
             "<WgpuStorage as BackendStorage>::Device",
             "<WgpuStorage as BackendStorage>::affine",
             "<WgpuStorage as BackendStorage>::avg_pool2d",
@@ -4055,16 +4057,18 @@
           "path": "candle-core/src/wgpu_backend/mod.rs",
           "old_path": null,
           "items": [
-            "<DType as From>::from",
-            "<Error as From>::from",
+            "<DType as From<candle_wgpu_kernels::DType>>::from",
+            "<DType as From<crate::DType>>::from",
+            "<Error as From<wgpu_compute_layer::Error>>::from",
             "mod device",
             "mod error",
             "mod storage",
             "mod wgpu_functions"
           ],
           "added_items": [
-            "<DType as From>::from",
-            "<Error as From>::from",
+            "<DType as From<candle_wgpu_kernels::DType>>::from",
+            "<DType as From<crate::DType>>::from",
+            "<Error as From<wgpu_compute_layer::Error>>::from",
             "mod device",
             "mod error",
             "mod storage",
@@ -4366,7 +4370,7 @@
           "path": "candle-core/src/wgpu_backend/wgpu_functions/mod.rs",
           "old_path": null,
           "items": [
-            "<BindgroupAlignment as From>::from",
+            "<BindgroupAlignment as From<crate::DType>>::from",
             "<QueueBuffer as QueueLayouts>::add_layout1",
             "<QueueBuffer as QueueLayouts>::add_layout1_non_contiguous",
             "<QueueBuffer as QueueLayouts>::add_layout2",
@@ -4407,7 +4411,7 @@
             "normalize_layout"
           ],
           "added_items": [
-            "<BindgroupAlignment as From>::from",
+            "<BindgroupAlignment as From<crate::DType>>::from",
             "<QueueBuffer as QueueLayouts>::add_layout1",
             "<QueueBuffer as QueueLayouts>::add_layout1_non_contiguous",
             "<QueueBuffer as QueueLayouts>::add_layout2",
@@ -5536,14 +5540,18 @@
           "path": "candle-wasm-examples/stable-diffusion/src/generic_error.rs",
           "old_path": null,
           "items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
           "added_items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
@@ -5607,14 +5615,20 @@
           "path": "candle-wasm-examples/wasm-helper/src/generic_error.rs",
           "old_path": null,
           "items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<GenericError as From<String>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
           "added_items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<GenericError as From<String>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
@@ -5854,7 +5868,11 @@
           "path": "candle-wasm-examples/wasm-helper/src/safetensors.rs",
           "old_path": null,
           "items": [
-            "<Metadata as Deserialize>::deserialize",
+            "<&TensorView as View>::data",
+            "<&TensorView as View>::data_len",
+            "<&TensorView as View>::dtype",
+            "<&TensorView as View>::shape",
+            "<Metadata as Deserialize<'de>>::deserialize",
             "<Metadata as Serialize>::serialize",
             "<TensorView as View>::data",
             "<TensorView as View>::data_len",
@@ -5883,7 +5901,11 @@
             "TensorView::shape"
           ],
           "added_items": [
-            "<Metadata as Deserialize>::deserialize",
+            "<&TensorView as View>::data",
+            "<&TensorView as View>::data_len",
+            "<&TensorView as View>::dtype",
+            "<&TensorView as View>::shape",
+            "<Metadata as Deserialize<'de>>::deserialize",
             "<Metadata as Serialize>::serialize",
             "<TensorView as View>::data",
             "<TensorView as View>::data_len",
@@ -6050,14 +6072,18 @@
           "path": "candle-wasm-examples/wuerstchen/src/generic_error.rs",
           "old_path": null,
           "items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
           "added_items": [
-            "<GenericError as From>::from",
-            "<JsValue as From>::from",
+            "<GenericError as From<&'static str>>::from",
+            "<GenericError as From<JsError>>::from",
+            "<GenericError as From<JsValue>>::from",
+            "<JsValue as From<GenericError>>::from",
             "GenericError",
             "GenericResult"
           ],
@@ -8752,7 +8778,7 @@
             "<DefaultWgpuShader as ShaderLoader>::load",
             "<DefaultWgpuShader as ShaderLoader>::normalize_debug_meta",
             "<DefaultWgpuShader as ShaderLoader>::rewrite_plan",
-            "<KernelConstId as From>::from",
+            "<KernelConstId as From<Constants>>::from",
             "Constants::get_const",
             "DefaultWgpuShader",
             "DefaultWgpuShader::new",
@@ -8766,7 +8792,7 @@
             "<DefaultWgpuShader as ShaderLoader>::load",
             "<DefaultWgpuShader as ShaderLoader>::normalize_debug_meta",
             "<DefaultWgpuShader as ShaderLoader>::rewrite_plan",
-            "<KernelConstId as From>::from",
+            "<KernelConstId as From<Constants>>::from",
             "Constants::get_const",
             "DefaultWgpuShader",
             "DefaultWgpuShader::new",
@@ -8787,9 +8813,9 @@
           "path": "wgpu-compute-layer/src/cache/bindgroup_layout.rs",
           "old_path": null,
           "items": [
-            "<BindgroupLayouts as Index>::Output",
-            "<BindgroupLayouts as Index>::index",
-            "<BindgroupLayouts as IndexMut>::index_mut",
+            "<BindgroupLayouts as Index<BindgroupAlignmentLayout>>::Output",
+            "<BindgroupLayouts as Index<BindgroupAlignmentLayout>>::index",
+            "<BindgroupLayouts as IndexMut<BindgroupAlignmentLayout>>::index_mut",
             "BindgroupAlignmentLayout",
             "BindgroupAlignmentLayout::get_dest",
             "BindgroupAlignmentLayout::get_index",
@@ -8800,9 +8826,9 @@
             "BindgroupLayouts::new"
           ],
           "added_items": [
-            "<BindgroupLayouts as Index>::Output",
-            "<BindgroupLayouts as Index>::index",
-            "<BindgroupLayouts as IndexMut>::index_mut",
+            "<BindgroupLayouts as Index<BindgroupAlignmentLayout>>::Output",
+            "<BindgroupLayouts as Index<BindgroupAlignmentLayout>>::index",
+            "<BindgroupLayouts as IndexMut<BindgroupAlignmentLayout>>::index_mut",
             "BindgroupAlignmentLayout",
             "BindgroupAlignmentLayout::get_dest",
             "BindgroupAlignmentLayout::get_index",
@@ -9018,7 +9044,7 @@
           "path": "wgpu-compute-layer/src/cache/mod.rs",
           "old_path": null,
           "items": [
-            "<BindgroupAlignment as From>::from",
+            "<BindgroupAlignment as From<crate::DType>>::from",
             "<BufferReferenceId as ReferenceTrait>::id",
             "<BufferReferenceId as ReferenceTrait>::new",
             "<BufferReferenceId as ReferenceTrait>::time",
@@ -9066,7 +9092,7 @@
             "mod shader"
           ],
           "added_items": [
-            "<BindgroupAlignment as From>::from",
+            "<BindgroupAlignment as From<crate::DType>>::from",
             "<BufferReferenceId as ReferenceTrait>::id",
             "<BufferReferenceId as ReferenceTrait>::new",
             "<BufferReferenceId as ReferenceTrait>::time",
@@ -9355,13 +9381,13 @@
           "old_path": null,
           "items": [
             "<Error as Debug>::fmt",
-            "<Error as From>::from",
+            "<Error as From<String>>::from",
             "Error",
             "Result"
           ],
           "added_items": [
             "<Error as Debug>::fmt",
-            "<Error as From>::from",
+            "<Error as From<String>>::from",
             "Error",
             "Result"
           ],
@@ -9532,8 +9558,9 @@
           "path": "wgpu-compute-layer/src/shader_loader.rs",
           "old_path": null,
           "items": [
-            "<LoaderIndex as From>::from",
-            "<ShaderIndex as From>::from",
+            "<LoaderIndex as From<PipelineIndex>>::from",
+            "<LoaderIndex as From<ShaderIndex>>::from",
+            "<ShaderIndex as From<PipelineIndex>>::from",
             "<ShaderLoaderCache as Default>::default",
             "CustomLoader",
             "InplaceRewriteDesc",
@@ -9571,8 +9598,9 @@
             "tests::shader_loader_cache_dynamic_replace"
           ],
           "added_items": [
-            "<LoaderIndex as From>::from",
-            "<ShaderIndex as From>::from",
+            "<LoaderIndex as From<PipelineIndex>>::from",
+            "<LoaderIndex as From<ShaderIndex>>::from",
+            "<ShaderIndex as From<PipelineIndex>>::from",
             "<ShaderLoaderCache as Default>::default",
             "CustomLoader",
             "InplaceRewriteDesc",
@@ -9650,22 +9678,22 @@
             "<FixedArray as Hash>::hash",
             "<FixedArray as PartialEq>::eq",
             "<ObjectToIdMapper as Default>::default",
-            "<Storage as StorageTrait>::delete",
-            "<Storage as StorageTrait>::get",
-            "<Storage as StorageTrait>::get_mut",
-            "<Storage as StorageTrait>::get_reference",
-            "<Storage as StorageTrait>::insert",
-            "<Storage as StorageTrait>::len",
-            "<Storage as StorageTrait>::new",
-            "<Storage as StorageTrait>::retain_mut",
-            "<StorageOptional as StorageTrait>::delete",
-            "<StorageOptional as StorageTrait>::get",
-            "<StorageOptional as StorageTrait>::get_mut",
-            "<StorageOptional as StorageTrait>::get_reference",
-            "<StorageOptional as StorageTrait>::insert",
-            "<StorageOptional as StorageTrait>::len",
-            "<StorageOptional as StorageTrait>::new",
-            "<StorageOptional as StorageTrait>::retain_mut",
+            "<Storage as StorageTrait<T,TREF>>::delete",
+            "<Storage as StorageTrait<T,TREF>>::get",
+            "<Storage as StorageTrait<T,TREF>>::get_mut",
+            "<Storage as StorageTrait<T,TREF>>::get_reference",
+            "<Storage as StorageTrait<T,TREF>>::insert",
+            "<Storage as StorageTrait<T,TREF>>::len",
+            "<Storage as StorageTrait<T,TREF>>::new",
+            "<Storage as StorageTrait<T,TREF>>::retain_mut",
+            "<StorageOptional as StorageTrait<T,TREF>>::delete",
+            "<StorageOptional as StorageTrait<T,TREF>>::get",
+            "<StorageOptional as StorageTrait<T,TREF>>::get_mut",
+            "<StorageOptional as StorageTrait<T,TREF>>::get_reference",
+            "<StorageOptional as StorageTrait<T,TREF>>::insert",
+            "<StorageOptional as StorageTrait<T,TREF>>::len",
+            "<StorageOptional as StorageTrait<T,TREF>>::new",
+            "<StorageOptional as StorageTrait<T,TREF>>::retain_mut",
             "<bool as ToF64>::to_f64",
             "<bool as ToU32>::to_u32",
             "<f32 as ToU32>::to_u32",
@@ -9725,22 +9753,22 @@
             "<FixedArray as Hash>::hash",
             "<FixedArray as PartialEq>::eq",
             "<ObjectToIdMapper as Default>::default",
-            "<Storage as StorageTrait>::delete",
-            "<Storage as StorageTrait>::get",
-            "<Storage as StorageTrait>::get_mut",
-            "<Storage as StorageTrait>::get_reference",
-            "<Storage as StorageTrait>::insert",
-            "<Storage as StorageTrait>::len",
-            "<Storage as StorageTrait>::new",
-            "<Storage as StorageTrait>::retain_mut",
-            "<StorageOptional as StorageTrait>::delete",
-            "<StorageOptional as StorageTrait>::get",
-            "<StorageOptional as StorageTrait>::get_mut",
-            "<StorageOptional as StorageTrait>::get_reference",
-            "<StorageOptional as StorageTrait>::insert",
-            "<StorageOptional as StorageTrait>::len",
-            "<StorageOptional as StorageTrait>::new",
-            "<StorageOptional as StorageTrait>::retain_mut",
+            "<Storage as StorageTrait<T,TREF>>::delete",
+            "<Storage as StorageTrait<T,TREF>>::get",
+            "<Storage as StorageTrait<T,TREF>>::get_mut",
+            "<Storage as StorageTrait<T,TREF>>::get_reference",
+            "<Storage as StorageTrait<T,TREF>>::insert",
+            "<Storage as StorageTrait<T,TREF>>::len",
+            "<Storage as StorageTrait<T,TREF>>::new",
+            "<Storage as StorageTrait<T,TREF>>::retain_mut",
+            "<StorageOptional as StorageTrait<T,TREF>>::delete",
+            "<StorageOptional as StorageTrait<T,TREF>>::get",
+            "<StorageOptional as StorageTrait<T,TREF>>::get_mut",
+            "<StorageOptional as StorageTrait<T,TREF>>::get_reference",
+            "<StorageOptional as StorageTrait<T,TREF>>::insert",
+            "<StorageOptional as StorageTrait<T,TREF>>::len",
+            "<StorageOptional as StorageTrait<T,TREF>>::new",
+            "<StorageOptional as StorageTrait<T,TREF>>::retain_mut",
             "<bool as ToF64>::to_f64",
             "<bool as ToU32>::to_u32",
             "<f32 as ToU32>::to_u32",
@@ -9829,6 +9857,7 @@
             "get_shader",
             "maybe_await!",
             "platform_fn!",
+            "platform_fn!(flush_gpu_command)",
             "prepare",
             "read_from_buffer_async",
             "read_from_buffer_reference_async",
@@ -9863,6 +9892,7 @@
             "get_shader",
             "maybe_await!",
             "platform_fn!",
+            "platform_fn!(flush_gpu_command)",
             "prepare",
             "read_from_buffer_async",
             "read_from_buffer_reference_async",
@@ -10403,14 +10433,16 @@
           "path": "candle-core/src/rocm_backend/error.rs",
           "old_path": null,
           "items": [
-            "<Error as From>::from",
-            "<Result as WrapErr>::w",
+            "<Error as From<HipError>>::from",
+            "<Error as From<RocmError>>::from",
+            "<Result as WrapErr<T>>::w",
             "RocmError",
             "WrapErr::w"
           ],
           "added_items": [
-            "<Error as From>::from",
-            "<Result as WrapErr>::w",
+            "<Error as From<HipError>>::from",
+            "<Error as From<RocmError>>::from",
+            "<Result as WrapErr<T>>::w",
             "RocmError",
             "WrapErr::w"
           ],
@@ -10879,11 +10911,11 @@
           "path": "candle-rocm-kernels/src/error.rs",
           "old_path": null,
           "items": [
-            "<KernelError as From>::from",
+            "<KernelError as From<rocm_rs::hip::Error>>::from",
             "KernelError"
           ],
           "added_items": [
-            "<KernelError as From>::from",
+            "<KernelError as From<rocm_rs::hip::Error>>::from",
             "KernelError"
           ],
           "change": "be4c8c1e3b088a46"
@@ -12458,13 +12490,13 @@
             "BarrierPool::new",
             "ExecGuard",
             "tests::nested_execute_runs_serially_no_deadlock",
-            "thread_local!(static)"
+            "thread_local!(IN_EXECUTE)"
           ],
           "added_items": [
             "<ExecGuard as Drop>::drop",
             "ExecGuard",
             "tests::nested_execute_runs_serially_no_deadlock",
-            "thread_local!(static)"
+            "thread_local!(IN_EXECUTE)"
           ],
           "change": "5bb05b214a3235da"
         }
@@ -12755,7 +12787,7 @@
           "path": "candle-core/src/quantized/metal.rs",
           "old_path": null,
           "items": [
-            "<GgmlDType as From>::from",
+            "<GgmlDType as From<GgmlDType>>::from",
             "QMetalStorage::dequantize"
           ],
           "change": "9884fa5a9d6e7821"
@@ -13198,7 +13230,7 @@
           "path": "candle-core/src/quantized/metal.rs",
           "old_path": null,
           "items": [
-            "<GgmlDType as From>::from",
+            "<GgmlDType as From<GgmlDType>>::from",
             "QMetalStorage::dequantize"
           ],
           "change": "9884fa5a9d6e7821"
@@ -13357,14 +13389,14 @@
             "ExecGuard",
             "par_chunks_mut",
             "tests::nested_execute_runs_serially_no_deadlock",
-            "thread_local!(static)"
+            "thread_local!(IN_EXECUTE)"
           ],
           "added_items": [
             "<ExecGuard as Drop>::drop",
             "ExecGuard",
             "par_chunks_mut",
             "tests::nested_execute_runs_serially_no_deadlock",
-            "thread_local!(static)"
+            "thread_local!(IN_EXECUTE)"
           ],
           "change": "7474b60f3520b4c1"
         },
@@ -15249,9 +15281,9 @@
           "path": "candle-core/src/custom_op.rs",
           "old_path": null,
           "items": [
-            "<C as InplaceOpN>::forward_op1!(rocm_fwd)",
-            "<C as InplaceOpN>::forward_op2!(rocm_fwd)",
-            "<C as InplaceOpN>::forward_op3!(rocm_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(rocm_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(rocm_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(rocm_fwd)",
             "CustomOp1::rocm_fwd",
             "CustomOp2::rocm_fwd",
             "CustomOp3::rocm_fwd",
@@ -15262,9 +15294,9 @@
             "InplaceOpN::rocm_fwd_aliased"
           ],
           "added_items": [
-            "<C as InplaceOpN>::forward_op1!(rocm_fwd)",
-            "<C as InplaceOpN>::forward_op2!(rocm_fwd)",
-            "<C as InplaceOpN>::forward_op3!(rocm_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(rocm_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(rocm_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(rocm_fwd)",
             "CustomOp1::rocm_fwd",
             "CustomOp2::rocm_fwd",
             "CustomOp3::rocm_fwd",
@@ -16153,8 +16185,9 @@
           "path": "candle-core/src/rocm_backend/error.rs",
           "old_path": null,
           "items": [
-            "<Error as From>::from",
-            "<Result as WrapErr>::w",
+            "<Error as From<HipError>>::from",
+            "<Error as From<RocmError>>::from",
+            "<Result as WrapErr<O>>::w",
             "RocmError",
             "WrapErr::w",
             "rocm_error",
@@ -16163,8 +16196,9 @@
             "tests::wrap_err_accepts_any_convertible_source"
           ],
           "added_items": [
-            "<Error as From>::from",
-            "<Result as WrapErr>::w",
+            "<Error as From<HipError>>::from",
+            "<Error as From<RocmError>>::from",
+            "<Result as WrapErr<O>>::w",
             "RocmError",
             "WrapErr::w",
             "rocm_error",
@@ -17771,8 +17805,8 @@
           "path": "candle-pyo3/src/lib.rs",
           "old_path": null,
           "items": [
-            "<PyDevice as FromPyObject>::extract",
-            "<PyDevice as IntoPyObject>::into_pyobject",
+            "<PyDevice as FromPyObject<'_,'_>>::extract",
+            "<PyDevice as IntoPyObject<'py>>::into_pyobject",
             "PyDevice",
             "PyDevice::as_device",
             "PyDevice::from_device",
@@ -18001,11 +18035,11 @@
           "path": "candle-rocm-kernels/src/error.rs",
           "old_path": null,
           "items": [
-            "<KernelError as From>::from",
+            "<KernelError as From<rocm_rs::hip::Error>>::from",
             "KernelError"
           ],
           "added_items": [
-            "<KernelError as From>::from",
+            "<KernelError as From<rocm_rs::hip::Error>>::from",
             "KernelError"
           ],
           "change": "5d8d04586aff834b"
@@ -18271,9 +18305,9 @@
           "path": "candle-core/src/custom_op.rs",
           "old_path": null,
           "items": [
-            "<C as InplaceOpN>::forward_op1!(sycl_fwd)",
-            "<C as InplaceOpN>::forward_op2!(sycl_fwd)",
-            "<C as InplaceOpN>::forward_op3!(sycl_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(sycl_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(sycl_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(sycl_fwd)",
             "CustomOp1::sycl_fwd",
             "CustomOp2::sycl_fwd",
             "CustomOp3::sycl_fwd",
@@ -18284,9 +18318,9 @@
             "InplaceOpN::sycl_fwd_aliased"
           ],
           "added_items": [
-            "<C as InplaceOpN>::forward_op1!(sycl_fwd)",
-            "<C as InplaceOpN>::forward_op2!(sycl_fwd)",
-            "<C as InplaceOpN>::forward_op3!(sycl_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(sycl_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(sycl_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(sycl_fwd)",
             "CustomOp1::sycl_fwd",
             "CustomOp2::sycl_fwd",
             "CustomOp3::sycl_fwd",
@@ -22051,9 +22085,9 @@
           "path": "candle-core/src/custom_op.rs",
           "old_path": null,
           "items": [
-            "<C as InplaceOpN>::forward_op1!(vulkan_fwd)",
-            "<C as InplaceOpN>::forward_op2!(vulkan_fwd)",
-            "<C as InplaceOpN>::forward_op3!(vulkan_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(vulkan_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(vulkan_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(vulkan_fwd)",
             "CustomOp1::vulkan_fwd",
             "CustomOp2::vulkan_fwd",
             "CustomOp3::vulkan_fwd",
@@ -22064,9 +22098,9 @@
             "InplaceOpN::vulkan_fwd_aliased"
           ],
           "added_items": [
-            "<C as InplaceOpN>::forward_op1!(vulkan_fwd)",
-            "<C as InplaceOpN>::forward_op2!(vulkan_fwd)",
-            "<C as InplaceOpN>::forward_op3!(vulkan_fwd)",
+            "<C as InplaceOpN<0>>::forward_op1!(vulkan_fwd)",
+            "<C as InplaceOpN<1>>::forward_op2!(vulkan_fwd)",
+            "<C as InplaceOpN<2>>::forward_op3!(vulkan_fwd)",
             "CustomOp1::vulkan_fwd",
             "CustomOp2::vulkan_fwd",
             "CustomOp3::vulkan_fwd",
@@ -22082,7 +22116,8 @@
           "path": "candle-core/src/device.rs",
           "old_path": null,
           "items": [
-            "<_ as NdArray>::to_cpu_storage",
+            "<&[[[S;N3];N2];N1] as NdArray>::to_cpu_storage",
+            "<&[[[[S;N4];N3];N2];N1] as NdArray>::to_cpu_storage",
             "Device",
             "Device::alloc_uninit",
             "Device::as_cuda_device",
@@ -22148,7 +22183,7 @@
             "<VulkanDevice as BackendDevice>::storage_from_slice",
             "<VulkanDevice as BackendDevice>::synchronize",
             "<VulkanDevice as BackendDevice>::zeros_impl",
-            "<VulkanError as From>::from",
+            "<VulkanError as From<String>>::from",
             "<VulkanStorage as BackendStorage>::Device",
             "<VulkanStorage as BackendStorage>::affine",
             "<VulkanStorage as BackendStorage>::avg_pool2d",
@@ -22209,7 +22244,7 @@
             "<VulkanDevice as BackendDevice>::storage_from_slice",
             "<VulkanDevice as BackendDevice>::synchronize",
             "<VulkanDevice as BackendDevice>::zeros_impl",
-            "<VulkanError as From>::from",
+            "<VulkanError as From<String>>::from",
             "<VulkanStorage as BackendStorage>::Device",
             "<VulkanStorage as BackendStorage>::affine",
             "<VulkanStorage as BackendStorage>::avg_pool2d",
@@ -22831,7 +22866,7 @@
             "<VulkanDevice as BackendDevice>::storage_from_slice",
             "<VulkanDevice as BackendDevice>::synchronize",
             "<VulkanDevice as BackendDevice>::zeros_impl",
-            "<VulkanError as From>::from",
+            "<VulkanError as From<String>>::from",
             "<VulkanStorage as BackendStorage>::Device",
             "<VulkanStorage as BackendStorage>::affine",
             "<VulkanStorage as BackendStorage>::affine_matmul",
@@ -22936,7 +22971,7 @@
             "<VulkanDevice as BackendDevice>::storage_from_slice",
             "<VulkanDevice as BackendDevice>::synchronize",
             "<VulkanDevice as BackendDevice>::zeros_impl",
-            "<VulkanError as From>::from",
+            "<VulkanError as From<String>>::from",
             "<VulkanStorage as BackendStorage>::Device",
             "<VulkanStorage as BackendStorage>::affine",
             "<VulkanStorage as BackendStorage>::affine_matmul",
@@ -23730,8 +23765,8 @@
           "path": "candle-pyo3/src/lib.rs",
           "old_path": null,
           "items": [
-            "<PyDevice as FromPyObject>::extract",
-            "<PyDevice as IntoPyObject>::into_pyobject",
+            "<PyDevice as FromPyObject<'_,'_>>::extract",
+            "<PyDevice as IntoPyObject<'py>>::into_pyobject",
             "PyDType",
             "PyDevice",
             "PyDevice::as_device",
@@ -25420,11 +25455,11 @@
           "path": "candle-vulkan-kernels/src/err.rs",
           "old_path": null,
           "items": [
-            "<VulkanKernelError as From>::from",
+            "<VulkanKernelError as From<String>>::from",
             "VulkanKernelError"
           ],
           "added_items": [
-            "<VulkanKernelError as From>::from",
+            "<VulkanKernelError as From<String>>::from",
             "VulkanKernelError"
           ],
           "change": "9116b62c6beff82d"
@@ -25433,7 +25468,7 @@
           "path": "candle-vulkan-kernels/src/kernel.rs",
           "old_path": null,
           "items": [
-            "<KernelName as AsRef>::as_ref",
+            "<KernelName as AsRef<str>>::as_ref",
             "<Kernels as Drop>::drop",
             "GEMV_T_TILE_N",
             "KernelName",
@@ -25457,7 +25492,7 @@
             "trace_reset"
           ],
           "added_items": [
-            "<KernelName as AsRef>::as_ref",
+            "<KernelName as AsRef<str>>::as_ref",
             "<Kernels as Drop>::drop",
             "GEMV_T_TILE_N",
             "KernelName",
@@ -26351,7 +26386,7 @@
           "path": "candle-vulkan-kernels/src/source.rs",
           "old_path": null,
           "items": [
-            "<Source as AsRef>::as_ref",
+            "<Source as AsRef<str>>::as_ref",
             "ADD_RMS_NORM_SPV",
             "AFFINE_BF16_NATIVE_SPV",
             "AFFINE_BF16_SPV",
@@ -26658,7 +26693,7 @@
             "ZERO_FILL_SPV"
           ],
           "added_items": [
-            "<Source as AsRef>::as_ref",
+            "<Source as AsRef<str>>::as_ref",
             "ADD_RMS_NORM_SPV",
             "AFFINE_BF16_NATIVE_SPV",
             "AFFINE_BF16_SPV",
