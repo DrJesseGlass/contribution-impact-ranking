@@ -707,8 +707,9 @@ mod tests {
             files: vec![FileFacts {
                 path: "src/lib.rs".into(),
                 old_path: None,
-                functions: ["neon_dot".to_string()].into(),
+                items: ["neon_dot".to_string()].into(),
                 cfgs: ["target_arch=\"aarch64\"".to_string()].into(),
+                ..FileFacts::default()
             }],
         }
     }

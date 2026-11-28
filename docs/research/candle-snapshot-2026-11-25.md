@@ -45,6 +45,11 @@ file. #4059 covers all three ops and CUDA, so it is the candidate to keep; the
 others become "superseded by" or "fold tests into" it. A maintainer reviews one
 PR instead of five.
 
+*Step 5 (below): five PRs, not six. #4060 adds a new op and merges cleanly
+with each of the five; #3526 also merges cleanly with #3724 and #3823,
+which change other ops. #4059 is the hub: each of the others adds a `bwd`
+it adds too.*
+
 ### conv_transpose1d backward pass
 
 | PR | Files |
@@ -53,6 +58,10 @@ PR instead of five.
 | #4082 | `backprop.rs` +34/-3, `cpu_backend/mod.rs` +2/-2, `tests/conv_tests.rs` +83 |
 
 Same three files, same feature. A textbook duplicate.
+
+*Step 5 (below): the pair conflicts in `backprop.rs` and `conv_tests.rs`,
+and sits in a cluster of six: #4082's `cpu_backend` change is the
+non-contiguous kernel fix in `conv1d` that #3836 and #4150 also make.*
 
 ### New device backends
 
@@ -74,6 +83,11 @@ risk. Votes sit on the issues, and none of them reach the PRs.
 Whichever merges first will force rebases on the others. The tool should
 surface "these conflict; suggested merge order" even when one person wrote
 them all.
+
+*Step 5 (below): #3723 and #3667 both add `vdot_laneq` and `par_chunks_mut`,
+making the same `utils.rs` change, so they are duplicates as well as an
+overlap. #3664 changes no item #3723 changes; sharing only a file rarely
+means a conflict.*
 
 ## Stacked series - f16 KV cache (#3664-#3668)
 
@@ -384,3 +398,90 @@ already make 34 of them `autograd-training`. The other four are three
 backends implementing the op trait (#1466, #3379, #3467) and a cumsum op
 (#3700), so a function-name rule would add noise, not recall.
 
+## Overlaps, duplicates and clusters (M1 step 5, 2026-11-27)
+
+Facts now hold, for each Rust file a PR changes, the items its added and
+removed lines fall in (functions, methods, types, constants, macro calls),
+found by parsing both sides of the diff with `syn`, and which of them the
+base lacks. All 2,366 changed Rust files in the 467 open PRs parse. Impl,
+trait and module blocks own no lines of their own, only the items inside
+them do: adding a method at the end of an impl moves its closing brace in
+the diff, which would make the impl itself a changed item.
+Macro calls are named by their first argument: `test_device!(conv1d)`.
+Named only `test_device!`, every new test in `conv_tests.rs` was the same
+item, which 17 PRs changed.
+
+**Hub items.** Changed by the most open PRs: the ONNX `simple_eval_` (28),
+`Tensor::backward` (25), `QStorage::from_data` (12), `Tensor`'s `Display`
+(11). These are why overlaps can't form clusters: through one of them, any
+two PRs would join.
+
+**Do overlaps predict conflicts?** Each sampled PR was merged onto `main`
+with `git merge-tree`, and the two results merged with `main` as the base,
+so that a PR cut from an older `main` doesn't count main's later changes.
+124 of the 320 PRs sampled already conflict with `main` on their own and
+were left out.
+
+| Pairs (no shared commits) | All | Tried | Conflict |
+|---|---|---|---|
+| Share a changed item | 1,945 | 65 | 17 (26%) |
+| Share a Rust file, no item | 4,180 | 63 | 3 (5%) |
+| Share only other files | 1,237 | 25 | 2 (8%) |
+
+So `overlaps` is a shared item, and a shared file alone isn't one. The
+sample used the old `test_device!` naming; naming calls by test cut the
+item pairs to 1,620. Conflicts with `main` are common enough to report on
+their own, and cheap: one `merge-tree` per PR.
+
+**Duplicate signals.** A PR and one it is stacked on are a stack's
+business and are left out. Over the rest:
+
+| Signal | Pairs | Most PRs on one key |
+|---|---|---|
+| Both hold the same commits, neither stacked on the other | 3 | 3 |
+| Both add the same item | 46 | 3 |
+| The same change to a file (lines compared with their words sorted) | 16 | 4 |
+| Both close the same issue | 11 | 3 |
+| Alike titles over a rare item | 10 more | - |
+
+Titles alone don't work: with IDF-weighted word overlap, template titles
+("candle-onnx: Implement LRN operator", "... layer normalization
+operator") over the ONNX dispatch function score 0.44, while real duplicates (#4054 and #4105,
+the Metal quantized matmul input offset) score 0.32. Requiring a shared
+item that at most 4 open PRs change, and a score of at least 0.25, adds 10
+pairs, each the same fix or rival work by title and items: #4071 and
+#4120 (NaN order in the CPU argsort), #4088 and #4100 (fused softmax in
+BERT), #2679 and #2783 (the basics example), #3484 with the Qwen3
+causal-mask fixes, #2536 and #3395 (aarch64 SDOT).
+
+A containment rule (the shared part must be at least half of one PR) was
+tried and dropped: tests dilute every ratio, so the fused backward passes
+scored 0.25 to 0.33 and fell apart.
+
+Shared commits without a stack: #3741 and #3757 carry the same commit, and
+#2982 is built on a commit #2920 and #2981 also hold (#2920 is stacked on
+#2981). Overlaps still leave out every pair that shares a commit, since the
+same commits merge cleanly.
+
+**Clusters.** 79 duplicate pairs form 36 clusters. They are families of
+shared work, not one PR and its copies:
+
+| Cluster | What they share |
+|---|---|
+| #3526, #3613, #3724, #3823, #4059 | Fused-op backward passes; each adds a `bwd` #4059 adds. The four duplicate pairs that can be tested (#3613 conflicts with `main`) all conflict in `ops.rs` |
+| #3836, #3895, #3920, #4079, #4082, #4150 | #3836, #4082 and #4150 make the same non-contiguous kernel fix in `conv1d`; #3836, #3895 and #4150 add the same test; #3895 and #3920 close #3884; #4079 and #4082 close #4064 |
+| #3484, #3610, #3611, #3624, #3646, #3780 | Six fixes of the Qwen3 causal mask for batch size > 1 (#3582) |
+| #2983, #3311, #3363, #3439, #3447, #3709, #3784, #4010, #4113 | KV-cache methods added to the same models; #3311 and #3439 are both AutoModel (#3120) |
+| #3427, #3433, #3521, #3576, #3577 | TurboQuant twice, and the same flash-attention kernel update three times |
+| #3379, #3682, #3684, #3741, #3757 | The same `cpu/mod.rs` SIMD gating, which the wgpu backend carries too; #3757 holds #3741's commit |
+| #3391, #3555, #3797, #3899 | MXFP4 and Metal MoE matmul |
+| #3424, #3801 | Two ROCm backends: 105 shared added items and 5 identical file changes |
+| #3419, #4110, #4160 | The Vulkan backend carries the preallocated KV cache and the FP8 crate switch |
+| #3667, #3668, #3723 | The packed aarch64 kernels' shared helpers |
+
+The SYCL backend (#3974) and the pinned-memory work (#3216) are in no
+cluster; #3216 overlaps #4059 through the softmax CPU kernel both edit.
+
+**Reading facts.** Items need both sides of each changed Rust file, read in
+one `git cat-file --batch` per PR. A cold read of all 467 heads took 17 s
+on 8 threads, and the facts cache grew to 1.5 MB.

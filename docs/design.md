@@ -79,12 +79,17 @@ Nodes are PRs and issues. Edges:
 |---|---|
 | `fixes` | GraphQL `closingIssuesReferences`; "fixes/closes #N" in body or commits; issue number mentioned in title |
 | `stacked-on` | PR B holds PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases), and has commits of its own. A base keeps moving after a stack is cut (#3668 holds 8 of #3667's 10 commits), so B may hold just half of A's commits, if that is at least two. If each holds the other this way, they only share history. Base branches are not compared: on Candle every stack targets `main` from a fork |
-| `overlaps` | Both PRs change the same items (L2/L3) or the same hunks (L0 fallback); predicts merge conflicts |
-| `duplicates` | `overlaps` plus similar title and body (token or shingle similarity; embeddings optional later), or both close the same issue (#4079 and #4082 both close #4064) |
+| `overlaps` | Both PRs change the same item: a function, method, type or macro call, from parsing both sides of each Rust file's diff with `syn` (L2). PRs that share commits are not compared, since the same commits merge cleanly. Predicts merge conflicts: of sampled Candle pairs that each merge cleanly onto `main`, 17 of 65 sharing an item conflict with each other, against 3 of 63 sharing only a Rust file and 2 of 25 sharing only other files, so a shared file alone (L0) is not an overlap |
+| `duplicates` | Both hold the same commits, by SHA or `patch-id`, with neither stacked on the other (the same fix submitted twice); both close the same issue (#4079 and #4082 close #4064); both add the same item (#3526 and #4059 add `RmsNorm`'s `bwd`); both make the same change to a file, compared line by line with each line's words sorted (#3741 repeats #3682's `cpu/mod.rs` change with `any(...)` reordered); or alike titles over a rare item: IDF-weighted word overlap of at least 0.25, and a shared item at most 4 open PRs change. Titles alone pair template titles ("candle-onnx: Implement X operator") over the ONNX dispatch function; bodies and embeddings are left for later |
 | `supersedes` | A's changed items are a superset of B's, with tests at least as complete |
 | `series` | Connected components of `stacked-on`. Author and branch prefix are not required: 4 of Candle's 13 stacks are built on another contributor's PR |
 
-Clusters are connected components over `overlaps` and `duplicates`.
+Clusters are connected components over `duplicates`. Overlaps don't join
+them: through one CPU kernel both edit, the fused backward passes would join
+the pinned-memory work, and through `Tensor::backward` 25 PRs would join. A
+cluster is a family of shared work rather than one PR and its copies: on
+Candle, the conv_transpose1d pair sits in a cluster of six with three PRs
+that each make the same non-contiguous kernel fix in `conv1d`.
 
 ## Scores
 
@@ -126,9 +131,10 @@ measured.
 
 ## Review order
 
-1. **Collapse clusters.** Each overlap/duplicate cluster becomes one item with
-   a chosen PR (superset of changed items, best tests, most recent activity).
-   The others are listed as "fold into" or "superseded by".
+1. **Collapse clusters.** Each duplicate cluster becomes one item with its
+   duplicate pairs and their evidence. Within a pair, one PR is chosen
+   (superset of changed items, best tests, most recent activity) and the
+   other is listed as "fold into" or "superseded by".
 2. **Order stacks.** Topological order: bases first; heads show the
    incremental size.
 3. **Assign lanes,** following bors rollups and nixpkgs `staging`:
@@ -351,11 +357,12 @@ settle.
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
 | `snapshot` | Incremental sync from the source into `store` |
-| `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts, files with rename sources, the functions each Rust file's diff touches, and cfg predicates. Later blame |
+| `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts, files with rename sources and a fingerprint of their change, the items each Rust file's diff changes and adds, and cfg predicates. Later blame |
+| `items` | Rust items and their line spans, from `syn`: what each changed line belongs to |
 | `local` | Facts for a set of PRs: fetches the heads the work clone lacks, reads facts in parallel, caches them by head and revision |
 | `classify` | Types from the config's rules; L0 reach: which end points a PR's files fall in, and which of them it adds (with facts, also the end points renamed files leave); machines |
 | `codegraph` | Levels L1-L3 and blast radius through references |
-| `workgraph` | Edges, clusters, stacks (with each stack's own commits and lines), series |
+| `workgraph` | Edges: stacks (with each stack's own commits and lines) and series; overlaps, duplicates with their evidence, and clusters |
 | `score` | Effective size, risk, value, coverage |
 | `order` | Lanes and review order |
 | `report` | Static HTML, CSV/JSON; Projects v2 sync |
@@ -446,7 +453,7 @@ they are not tests.
 | 2b (done) | `store` + `snapshot`: list open PRs and issues into SQLite, incremental by `updatedAt` | A full Candle snapshot fits in the hourly rate limit; a second run fetches only changed items. Measured 2026-11-26: 467 PRs and 547 issues for 44 points in 96 s; the next run fetched 4 items for 2 points |
 | 3 (done) | Path-rule types; file-to-end-point mapping (L0 reach); `analyze` | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model. Corrections and new findings are in the snapshot doc |
 | 4 (done) | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals: machines from `cfg` predicates and paths, rename sources in reach. A function-name rule for backward passes was measured and dropped (see `autograd-training`) | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64. Measured 2026-11-27 on 467 open PRs: 13 stacks in 13 series; #3668 has 8 commits of its own (3 merges), +293 -139, and #3684 6 on #3682. Fetching every head took about 50 s and 27 MB, reading their facts 25 s on 8 threads; a run with nothing new takes under a second |
-| 5 | `overlaps`, `duplicates`, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap |
+| 5 (done) | `items`: changed and added Rust items from `syn`; per-file change fingerprints; `overlaps`, `duplicates` with evidence, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap. Measured 2026-11-27 on 467 open PRs: 2,366 Rust files parsed, none failing; 1,620 overlapping pairs and 79 duplicate pairs in 36 clusters; reading every head's facts took 17 s on 8 threads |
 | 6 | `fixes` edges, demand flowing through them, effective size, risk tier | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
 | 8 | [Graphical interface](#graphical-interface): work graph, overlap, dependency tree and reach map over `report.json`, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding |
@@ -530,8 +537,10 @@ Candle's shape:
   reading, ask what they would want from stage 2.
 - **Benchmark block format.** TOML as above; YAML; or parse `llama-bench`
   style tables directly.
-- **Choosing the PR to keep in a cluster.** Rule only, or rule plus a human
-  confirmation stored in the target config.
+- **Choosing the PR to keep in a duplicate pair.** Rule only, or rule plus a
+  human confirmation stored in the target config. Clusters are families
+  (Candle's largest holds 9 PRs that add KV-cache methods to models), so
+  one PR to keep per cluster doesn't fit.
 - **Demand decay.** Half-life for thumbs-up on old issues.
 - **Graph layout in the browser or in Rust.** elkjs in the browser allows
   expanding ellipses in place. Layout in Rust would give static SVG that

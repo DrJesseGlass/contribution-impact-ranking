@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,7 +13,7 @@ use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
 use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
-use contribution_impact_ranking::workgraph::{self, Stack};
+use contribution_impact_ranking::workgraph::{self, Duplicate, Evidence, Stack, Work};
 use jiff::Timestamp;
 
 /// Ranks a GitHub repository's open pull requests and issues by impact.
@@ -249,6 +249,34 @@ fn analyze(
             tops.entry(base).or_default().push(stack.number);
         }
     }
+    let by_number: HashMap<u64, &Item> = related.iter().map(|item| (item.number, *item)).collect();
+    let works: Vec<Work> = gathered
+        .facts
+        .iter()
+        .map(|facts| {
+            let item = by_number[&facts.number];
+            Work {
+                facts,
+                title: &item.title,
+                closes: item.change.as_ref().map_or(&[], |change| &change.closes),
+            }
+        })
+        .collect();
+    let overlaps = workgraph::overlaps(&gathered.facts);
+    let duplicates = workgraph::duplicates(&works);
+    let clusters = workgraph::clusters(&duplicates);
+    let mut duplicates_of: BTreeMap<u64, Vec<(u64, &Duplicate)>> = BTreeMap::new();
+    for duplicate in &duplicates {
+        let (a, b) = duplicate.pair;
+        duplicates_of.entry(a).or_default().push((b, duplicate));
+        duplicates_of.entry(b).or_default().push((a, duplicate));
+    }
+    let mut overlapping: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for overlap in &overlaps {
+        let (a, b) = overlap.pair;
+        overlapping.entry(a).or_default().insert(b);
+        overlapping.entry(b).or_default().insert(a);
+    }
 
     println!(
         "{repo}: {} pull requests, compared with {rev} ({})",
@@ -278,6 +306,23 @@ fn analyze(
         }
         if let Some(tops) = tops.get(&item.number) {
             println!("       base of {}", numbered(tops));
+        }
+        let mut others = overlapping.remove(&item.number).unwrap_or_default();
+        for &(other, duplicate) in duplicates_of.get(&item.number).into_iter().flatten() {
+            others.remove(&other);
+            println!(
+                "       duplicates #{other}: {}",
+                describe_duplicate(&duplicate.evidence, &repo)
+            );
+        }
+        if !others.is_empty() {
+            let others: Vec<u64> = others.into_iter().collect();
+            let shown = &others[..others.len().min(12)];
+            let more = match others.len() - shown.len() {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            println!("       overlaps {}{more}", numbered(shown));
         }
         for machine in machines {
             *machine_tally.entry(machine).or_default() += 1;
@@ -312,6 +357,22 @@ fn analyze(
     if !series.is_empty() {
         println!("series: {}", series.join("; "));
     }
+    println!(
+        "among the {} pull requests compared: {} overlapping pairs, \
+         {} duplicate pairs in {} clusters",
+        gathered.facts.len(),
+        overlaps.len(),
+        duplicates.len(),
+        clusters.len()
+    );
+    let clusters: Vec<String> = clusters
+        .iter()
+        .filter(|c| c.iter().any(|n| items.iter().any(|item| item.number == *n)))
+        .map(|c| numbered(c))
+        .collect();
+    if !clusters.is_empty() {
+        println!("clusters: {}", clusters.join("; "));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -340,6 +401,13 @@ fn gather_warnings(gathered: &local::Gathered, rev: &str) -> Vec<String> {
             numbered(&gathered.unrelated)
         ));
     }
+    let unparsed = gathered.unparsed();
+    if !unparsed.is_empty() {
+        warnings.push(format!(
+            "{} have Rust files that don't parse; their items there are not compared",
+            numbered(&unparsed)
+        ));
+    }
     warnings
 }
 
@@ -347,6 +415,49 @@ fn gather_warnings(gathered: &local::Gathered, rev: &str) -> Vec<String> {
 fn numbered(numbers: &[u64]) -> String {
     let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
     all.join(", ")
+}
+
+/// Why two pull requests look like the same work, briefly.
+fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
+    // The first two names, and how many more.
+    let some = |names: Vec<String>| match names.len() {
+        0..=2 => names.join(", "),
+        n => format!("{}, {} and {} more", names[0], names[1], n - 2),
+    };
+    let mut shared = None;
+    let mut issues = Vec::new();
+    let mut added = Vec::new();
+    let mut files = Vec::new();
+    let mut parts = Vec::new();
+    for found in evidence {
+        match found {
+            Evidence::SharedCommits(n) => shared = Some(*n),
+            Evidence::Closes(issue) if issue.repo == repo => {
+                issues.push(format!("#{}", issue.number))
+            }
+            Evidence::Closes(issue) => issues.push(format!("{}#{}", issue.repo, issue.number)),
+            Evidence::Adds(item) => added.push(item.item.clone()),
+            Evidence::SameChange(path) => files.push(path.clone()),
+            Evidence::Title { similarity, items } => parts.push(format!(
+                "alike titles ({similarity:.2}), both changing {}",
+                some(items.iter().map(|i| i.item.clone()).collect())
+            )),
+        }
+    }
+    if !files.is_empty() {
+        parts.insert(0, format!("the same change to {}", some(files)));
+    }
+    if !added.is_empty() {
+        parts.insert(0, format!("both add {}", some(added)));
+    }
+    if !issues.is_empty() {
+        parts.insert(0, format!("both close {}", issues.join(", ")));
+    }
+    if let Some(n) = shared {
+        let commits = if n == 1 { "commit" } else { "commits" };
+        parts.insert(0, format!("they share {n} {commits}"));
+    }
+    parts.join("; ")
 }
 
 /// What a stacked pull request is built on, and what it adds to that.

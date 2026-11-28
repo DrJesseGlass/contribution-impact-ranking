@@ -113,7 +113,7 @@ impl Change {
 }
 
 /// A reference to an item, possibly in another repository.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ItemRef {
     pub repo: String,
     pub number: u64,
