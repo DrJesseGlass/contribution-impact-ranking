@@ -100,8 +100,8 @@ pub struct SizeClass {
 /// The risk tier's rules. A change is high risk when it changes a
 /// `careful` file or edits widely, lowered to medium when it has tests and
 /// little shared source; low when it only adds end points, has only
-/// `low_types`, or edits at most one end point and no shared source;
-/// otherwise medium.
+/// `low_types` and little shared source, or edits at most one end point
+/// and no shared source; otherwise medium.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Risk {
@@ -118,7 +118,8 @@ pub struct Risk {
     /// to be lowered.
     #[serde(default = "Risk::default_small")]
     pub small: u64,
-    /// Types that make a change low risk when it has no others.
+    /// Types that make a change low risk when it has no others and at most
+    /// `small` effective lines of shared source.
     #[serde(default)]
     pub low_types: Vec<String>,
     /// End point kinds other code runs on, such as device backends: their

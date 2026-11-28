@@ -248,8 +248,9 @@ paths = [
 # file or edits at least `wide` of a kind's end points (and at least three),
 # lowered to medium when it has tests and at most `small` effective lines of
 # shared source. It is low risk when it only adds end points, has only
-# `low_types`, or edits at most one end point and no shared source;
-# otherwise medium. Shared source is source in no end point, in an end
+# `low_types` and at most `small` lines of shared source (a dependency bump
+# may need code changes), or edits at most one end point and no shared
+# source; otherwise medium. Shared source is source in no end point, in an end
 # point of a `depended_on` kind, or in a careful file.
 #
 # Careful files are autograd core, device dispatch, and each backend's

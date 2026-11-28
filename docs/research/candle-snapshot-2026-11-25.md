@@ -495,9 +495,12 @@ of them to open issues. Contributors also write "This fixes issue <url>",
 over a list of links, or the number in the title. The rule: a fixing
 keyword (fix, close, resolve, solve, address, toward, part of, implement,
 requested) at most 60 characters before a reference in the same sentence,
-with no negation in that sentence; a keyword in a heading or a label
-covers the list of references under it; and any issue the title names.
-Measured on the 467 open PRs:
+with no negation within three words before the keyword, between it and the
+reference, or two words after; a keyword in a heading or a label covers
+the references a list under it starts its items with; and any issue the
+title names. "close" and "address" count only right before a reference
+("close to the approach in #2168" is no fix), and a paragraph's wrapped
+lines are read as one. Measured on the 467 open PRs:
 
 | Check | Result |
 |---|---|
@@ -521,7 +524,9 @@ Measured and dropped:
   PR implements (the ONNX operator requests), half context ("Related:
   #4063 (separate underflow in conv_transpose1d, not touched here)").
 - Negation only before the keyword: "A fix for #3534 would not address it"
-  negates after it, so the whole sentence is checked.
+  negates after the reference. Negation anywhere in the sentence goes too
+  far the other way: "This fixes issue #12 where f16 weights don't load".
+  Neither changes an edge on Candle; the words-near rule handles both.
 
 Not reached: the most-voted issue, #346 (AMD support, 60), is named by
 neither ROCm PR (#3424, #3801), and the fused backward passes say "This
@@ -561,8 +566,8 @@ counts as shared source wherever it is, so a large change to a backend's
 |---|---|---|
 | High | 41 | A careful file (38); editing all three backends (6), 29 to 56 models (3) or 26 examples (1); a PR can have several |
 | Medium, lowered from high | 15 | Tests and at most 50 effective lines of shared source, e.g. the conv_transpose1d backward arm (#4079, #4082) |
-| Medium | 307 | Everything else |
-| Low | 104 | Edits at most one end point and no shared source (71); only infra (13); only adds models (11); only docs (9) |
+| Medium | 309 | Everything else |
+| Low | 102 | Edits at most one end point and no shared source (71); only adds models (11); only infra (11); only docs (9) |
 
 Medium is two thirds of the backlog, because L0 can't tell widely used
 shared code from rarely used: #3723's aarch64 kernel and a change to
@@ -581,7 +586,7 @@ The labeled set:
 | #3722 | medium | 133 lines of shared source, tests | 133 |
 | #3684 | medium | 22 lines of shared source in its own commits, no tests | 350 |
 | #3682 | medium | 240 lines of shared source, no tests | 314 |
-| #3668 | medium | 65 lines of shared source in its own commits, tests | 338 |
+| #3668 | medium | 65 lines of shared source in its own commits, no tests | 338 |
 | #3667 | medium | 1,396 lines of shared source, tests | 1,491 |
 | #3666 | low | edits one model (`quantized_qwen3`) | 133 |
 | #3665 | medium | 611 lines of shared source, tests | 641 |

@@ -308,11 +308,13 @@ fn analyze(
             println!("{line}");
         }
         let own = Own::of(item, stacks.get(&item.number).copied());
+        // Like reach, risk reads renames and test modules from facts only
+        // when they describe the head the snapshot's file list is for.
         let risk = scorer.risk(
             &classifier,
             &own,
             &classification,
-            gathered.facts(item.number),
+            gathered.for_reach(item.number),
         );
         println!("       {}", describe_risk(&risk));
         println!("       {}", describe_size(&scorer.size(&own), &own));

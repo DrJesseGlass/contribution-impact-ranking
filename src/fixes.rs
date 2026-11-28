@@ -7,8 +7,10 @@
 //! <url>", "Closes the kernel part of #3515", "Toward #3708", a heading
 //! "Related issues fixed with this PR" over a list of links, or the number
 //! in the title. A keyword within the sentence before a reference counts,
-//! unless the sentence negates it ("A fix for #3534 would not address
-//! it"). On Candle's open pull requests the text alone finds all 101 of
+//! unless a negation near them says otherwise ("A fix for #3534 would not
+//! address it", but not "Fixes #12 where weights don't load"). Lines of
+//! one paragraph are read as one, since bodies are often wrapped. On
+//! Candle's open pull requests the text alone finds all 101 of
 //! GitHub's closing references, and 28 more edges to open issues, one of
 //! them wrong: a body that describes another pull request "addressing issue
 //! #3011". "Related issue: #N" is left out: as often as not the issue is
@@ -62,6 +64,24 @@ static NEGATION: LazyLock<Regex> =
 /// A Markdown heading.
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6}\s").unwrap());
 
+/// A Markdown list item.
+static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s").unwrap());
+
+/// A line that starts a block of its own rather than continuing a
+/// paragraph: a heading, a list item, a fence, a table row or a quote.
+static BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|```|~~~|\||>)").unwrap());
+
+/// Keywords that also mean something else ("close to", "an address"), so
+/// they count only right before a reference.
+const BARE: &[&str] = &["close", "address"];
+
+/// How many words before a keyword, and after a reference, a negation
+/// reaches: "This doesn't fix #8", "A fix for #8 would not address it",
+/// but not "Fixes #8 where weights don't load".
+const NEGATION_BEFORE: usize = 3;
+const NEGATION_AFTER: usize = 2;
+
 /// What may surround references on a line that only lists them.
 static LIST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:[\s*+\-.,:;()\[\]]|issues?\b)*$").unwrap());
@@ -75,9 +95,10 @@ pub struct Finder {
 impl Finder {
     /// For `owner/name`.
     pub fn new(repo: &str) -> Self {
+        // GitHub's owner and repository names ignore case.
         let quoted = regex::escape(repo);
         let reference = Regex::new(&format!(
-            r"(?:https?://github\.com/{quoted}/(?:issues|pull)/|(?P<full>\b{quoted})?#)(?P<number>\d+)\b"
+            r"(?:https?://github\.com/(?i:{quoted})/(?:issues|pull)/|(?P<full>\b(?i:{quoted}))?#)(?P<number>\d+)\b"
         ))
         .unwrap();
         Self {
@@ -154,27 +175,30 @@ impl Finder {
     fn fixed_in(&self, text: &str, sections: bool) -> Vec<u64> {
         let mut numbers = Vec::new();
         let mut section_fixes = false;
-        for line in text.lines() {
+        for line in paragraphs(text) {
+            let line = line.as_str();
             let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
             let refs: Vec<(usize, usize, u64)> = self.references(line).collect();
-            let mut rest = String::new();
-            let mut at = 0;
-            for &(start, end, _) in &refs {
-                rest.push_str(&line[at..start]);
-                at = end;
-            }
-            rest.push_str(&line[at..]);
-            if sections && !refs.is_empty() && LIST.is_match(&rest) {
+            // The references a line starts with, before any words: all of
+            // a list of them, or the subject of a list item.
+            let mut at = ITEM.find(line).map_or(0, |m| m.end());
+            let leading = refs
+                .iter()
+                .take_while(|&&(start, end, _)| {
+                    let before = LIST.is_match(&line[at..start]);
+                    at = end;
+                    before
+                })
+                .count();
+            let listed = leading > 0 && (ITEM.is_match(line) || LIST.is_match(&line[at..]));
+            if sections && listed {
                 if section_fixes {
-                    numbers.extend(refs.iter().map(|&(_, _, n)| n));
+                    numbers.extend(refs[..leading].iter().map(|&(_, _, n)| n));
                 }
-                continue;
+            } else {
+                let label = trimmed.trim_end_matches(['*', '_']).ends_with(':');
+                section_fixes = (HEADING.is_match(trimmed) || label) && says_fixed(trimmed);
             }
-            let label = trimmed.trim_end_matches(['*', '_']).ends_with(':');
-            section_fixes = (HEADING.is_match(trimmed) || label) && says_fixed(trimmed);
             for &(start, end, number) in &refs {
                 if fixed_by_keyword(line, start, end) {
                     numbers.push(number);
@@ -185,12 +209,39 @@ impl Finder {
     }
 }
 
+/// The lines of `text` with blank lines dropped and each paragraph's
+/// wrapped lines joined: a line continues the one before unless it starts
+/// a block, or follows a heading. Headings and list items stay lines.
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            open = false;
+            continue;
+        }
+        match lines.last_mut() {
+            Some(last) if open && !BLOCK.is_match(line) => {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+            _ => lines.push(line.to_string()),
+        }
+        open = !HEADING.is_match(line.trim_start());
+    }
+    lines
+}
+
 /// Whether a keyword comes before the reference at `start..end` within
-/// its sentence, which doesn't negate it.
+/// its sentence, and no negation near them says otherwise.
 fn fixed_by_keyword(line: &str, start: usize, end: usize) -> bool {
     KEYWORD.find_iter(&line[..start]).any(|keyword| {
         let gap = &line[keyword.end()..start];
         if gap.len() > WINDOW || BREAK.is_match(gap) {
+            return false;
+        }
+        let bare = BARE.contains(&keyword.as_str().to_lowercase().as_str());
+        if bare && !gap.chars().all(|c| c.is_whitespace() || ":[(".contains(c)) {
             return false;
         }
         let from = BREAK
@@ -198,7 +249,15 @@ fn fixed_by_keyword(line: &str, start: usize, end: usize) -> bool {
             .last()
             .map_or(0, |b| b.end());
         let to = BREAK.find_at(line, end).map_or(line.len(), |b| b.start());
-        !NEGATION.is_match(&line[from..to])
+        let before: Vec<&str> = line[from..keyword.start()].split_whitespace().collect();
+        let before = before[before.len().saturating_sub(NEGATION_BEFORE)..].join(" ");
+        let after: Vec<&str> = line[end..to]
+            .split_whitespace()
+            .take(NEGATION_AFTER)
+            .collect();
+        ![before.as_str(), gap, &after.join(" ")]
+            .iter()
+            .any(|text| NEGATION.is_match(text))
     })
 }
 
@@ -300,11 +359,37 @@ mod tests {
     }
 
     #[test]
-    fn a_negated_sentence_fixes_nothing() {
+    fn a_negation_near_the_keyword_or_reference_fixes_nothing() {
         assert!(in_body("A fix for #8 would not address it.").is_empty());
         assert!(in_body("This doesn't fix #8.").is_empty());
         // The next sentence is not negated.
         assert_eq!(in_body("Not a duplicate. Fixes #8."), [8]);
+        // Words describing the bug may negate.
+        assert_eq!(
+            in_body(
+                "This fixes issue https://github.com/o/n/issues/12 where f16 weights don't load.\n\n\
+                 Fixes #5 so the loader no longer crashes.\n\n\
+                 Not ideal, but this fixes #3."
+            ),
+            [3, 5, 12]
+        );
+    }
+
+    #[test]
+    fn close_and_address_count_only_right_before_a_reference() {
+        assert!(in_body("This is close to the approach in #9, but fused.").is_empty());
+        assert!(in_body("It moves the address of #9 elsewhere.").is_empty());
+        assert_eq!(in_body("Close #9. Address: [#10](x)."), [9, 10]);
+    }
+
+    #[test]
+    fn a_sentence_wrapped_across_lines_is_one() {
+        let body = "This PR fixes the out-of-bounds read that was reported\n\
+                    in #34 when the batch is empty.\n\
+                    \n\
+                    ## Notes\n\
+                    See #35.";
+        assert_eq!(in_body(body), [34]);
     }
 
     #[test]
@@ -318,8 +403,12 @@ mod tests {
                     ## Related Issues\n\
                     - #15\n\
                     **Part of:**\n\
-                    issue #16";
-        assert_eq!(in_body(body), [11, 12, 16]);
+                    issue #16\n\
+                    \n\
+                    ## Fixes\n\
+                    - #17 Model fails to load in f16, unlike #18\n\
+                    - #19 Wrong dtype";
+        assert_eq!(in_body(body), [11, 12, 16, 17, 19]);
     }
 
     #[test]
@@ -348,5 +437,10 @@ mod tests {
     fn a_number_inside_a_word_or_path_is_no_reference() {
         assert!(in_body("Fixes abc#41, x/#42, #43abc and other/repo#44.").is_empty());
         assert!(in_body("Fixes https://github.com/o/n2/issues/45.").is_empty());
+        // Names ignore case.
+        assert_eq!(
+            in_body("Fixes https://github.com/O/N/issues/46 and O/n#47."),
+            [46, 47]
+        );
     }
 }

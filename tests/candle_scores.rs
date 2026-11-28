@@ -52,7 +52,11 @@ fn score_all() -> BTreeMap<u64, Scored> {
             let classification = classifier.classify_with(item, facts);
             let own = Own::of(item, stacks.get(&item.number).copied());
             let fixes = finder.fixes(item, |n| issues.contains_key(&n));
-            let votes = scores::votes(item, &fixes, |r| issues.get(&r.number).copied());
+            let votes = scores::votes(item, &fixes, |r| {
+                (r.repo == "huggingface/candle")
+                    .then(|| issues.get(&r.number).copied())
+                    .flatten()
+            });
             let scored = Scored {
                 size: scorer.size(&own),
                 risk: scorer.risk(&classifier, &own, &classification, facts),

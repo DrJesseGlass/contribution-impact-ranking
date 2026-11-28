@@ -77,7 +77,7 @@ Nodes are PRs and issues. Edges:
 
 | Edge | Detected by |
 |---|---|
-| `fixes` | GraphQL `closingIssuesReferences`; a fixing keyword (fix, close, resolve, address, toward, part of, implement, requested) before an issue's number in the same sentence of the body or a commit headline, unless the sentence negates it; a keyword in a heading or label over a list of references; an issue named in the title. On Candle the text alone finds all 101 of GitHub's closing references, and 28 more edges to open issues, one of them wrong |
+| `fixes` | GraphQL `closingIssuesReferences`; a fixing keyword (fix, close, resolve, address, toward, part of, implement, requested) before an issue's number in the same sentence of the body or a commit headline, unless a negation near them says otherwise; a keyword in a heading or label over a list of references; an issue named in the title. On Candle the text alone finds all 101 of GitHub's closing references, and 28 more edges to open issues, one of them wrong |
 | `stacked-on` | PR B holds PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases), and has commits of its own. A base keeps moving after a stack is cut (#3668 holds 8 of #3667's 10 commits), so B may hold just half of A's commits, if that is at least two. If each holds the other this way, they only share history. Base branches are not compared: on Candle every stack targets `main` from a fork |
 | `overlaps` | Both PRs change the same item: a function, method, type or macro call, from parsing both sides of each Rust file's diff with `syn` (L2). PRs that share commits are not compared, since the same commits merge cleanly. Predicts merge conflicts: of sampled Candle pairs that each merge cleanly onto `main`, 17 of 65 sharing an item conflict with each other, against 3 of 63 sharing only a Rust file and 2 of 25 sharing only other files, so a shared file alone (L0) is not an overlap |
 | `duplicates` | Both hold the same commits, by SHA or `patch-id`, with neither stacked on the other (the same fix submitted twice); both close the same issue (#4079 and #4082 close #4064); both add the same item (#3526 and #4059 add `RmsNorm`'s `bwd`); both make the same change to a file, compared line by line with each line's words sorted (#3741 repeats #3682's `cpu/mod.rs` change with `any(...)` reordered); or alike titles over a rare item: IDF-weighted word overlap of at least 0.25, and a shared item at most 4 open PRs change. Titles alone pair template titles ("candle-onnx: Implement X operator") over the ONNX dispatch function; bodies and embeddings are left for later |
@@ -109,8 +109,11 @@ regression history of the touched area. Shown as a tier (low / medium / high)
 plus its parts. M1 has L0 reach, effective size and tests; coverage gaps
 (M5) and regression history (M6) join later. *Shared source* is source in no
 end point (except an addition's registration), in an end point other code
-runs on (Candle's backends), or in a careful file. The rules, judged like
-size on a stacked PR's own commits:
+runs on (Candle's backends), or in a careful file. A test is any change to
+a file under the tests class's paths, or to a Rust item in a `tests`
+module. The rules, judged like size on a stacked PR's own commits (whose
+renames and test modules are left out, since facts describe the whole
+diff):
 
 - *High:* changes a careful file (autograd core, device dispatch, a
   backend's device layer), or edits at least 10% of a kind's end points and
@@ -120,8 +123,8 @@ size on a stacked PR's own commits:
   is: with tests and at most 50 effective lines of shared source, high
   becomes medium.
 - *Low:* only adds end points (a new model and its registration); or has
-  only infra and docs types; or edits at most one end point and no shared
-  source.
+  only infra and docs types and at most 50 effective lines of shared
+  source; or edits at most one end point and no shared source.
 - *Medium:* everything else. On Candle that is two thirds of the backlog,
   because L0 can't tell widely used shared code from rarely used; M2's
   reach can.
@@ -462,7 +465,7 @@ they are not tests.
 | 3 (done) | Path-rule types; file-to-end-point mapping (L0 reach); `analyze` | Types match the hand-labeled set in the snapshot (after correcting the guesses); #3458 is flagged as a model-add that edits another model. Corrections and new findings are in the snapshot doc |
 | 4 (done) | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals: machines from `cfg` predicates and paths, rename sources in reach. A function-name rule for backward passes was measured and dropped (see `autograd-training`) | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64. Measured 2026-11-27 on 467 open PRs: 13 stacks in 13 series; #3668 has 8 commits of its own (3 merges), +293 -139, and #3684 6 on #3682. Fetching every head took about 50 s and 27 MB, reading their facts 25 s on 8 threads; a run with nothing new takes under a second |
 | 5 (done) | `items`: changed and added Rust items from `syn`; per-file change fingerprints; `overlaps`, `duplicates` with evidence, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap. Measured 2026-11-27 on 467 open PRs: 2,366 Rust files parsed, none failing; 1,620 overlapping pairs and 79 duplicate pairs in 36 clusters; reading every head's facts took 17 s on 8 threads |
-| 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 322 medium (15 lowered from high) and 104 low; #3668 is 338 effective lines in its own commits |
+| 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 324 medium (15 lowered from high) and 102 low; #3668 is 338 effective lines in its own commits |
 | 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
 | 8 | [Graphical interface](#graphical-interface): work graph, overlap, dependency tree and reach map over `report.json`, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding |
 

@@ -114,6 +114,9 @@ pub struct Scorer {
     classes: Vec<(&'static str, f64, Vec<GlobMatcher>)>,
     lines_per_hour: f64,
     careful: Vec<GlobMatcher>,
+    /// The tests class's paths: a change to any file there has tests,
+    /// whatever class weighs it.
+    tests: Vec<GlobMatcher>,
     wide: f64,
     small: u64,
     low_types: BTreeSet<String>,
@@ -180,6 +183,10 @@ impl Scorer {
             classes,
             lines_per_hour: config.size.lines_per_hour,
             careful: config::globs(&config.risk.careful)?,
+            tests: match &config.size.tests {
+                Some(class) => config::globs(&class.paths)?,
+                None => Vec::new(),
+            },
             wide: config.risk.wide,
             small: config.risk.small,
             low_types: config.risk.low_types.iter().cloned().collect(),
@@ -216,7 +223,9 @@ impl Scorer {
 
     /// The risk tier of a change with these own changes and this
     /// classification. `facts` add where renamed files came from, which
-    /// the change edits too, and tests found in Rust test modules.
+    /// the change edits too, and tests found in Rust test modules. They
+    /// describe the whole diff, so a stacked change, judged by its own
+    /// commits, goes without them.
     pub fn risk(
         &self,
         classifier: &Classifier,
@@ -242,6 +251,7 @@ impl Scorer {
         let mut edited: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut careful = Vec::new();
         let mut tests = false;
+        let facts = facts.filter(|_| !own.own_commits);
         let renamed_from: BTreeMap<&str, &str> = facts
             .into_iter()
             .flat_map(|facts| &facts.files)
@@ -249,7 +259,7 @@ impl Scorer {
             .collect();
         for (path, &lines) in &own.files {
             let (class, weight) = self.class_of(path);
-            tests |= class == "tests";
+            tests |= config::matches_within(&self.tests, path);
             let from = renamed_from.get(path.as_str()).copied();
             let is_careful = std::iter::once(path.as_str())
                 .chain(from)
@@ -324,7 +334,10 @@ impl Scorer {
         if let Some(kind) = only_adds {
             return risk(Tier::Low, vec![Reason::OnlyAdds(kind)], false);
         }
-        if !types.is_empty() && types.iter().all(|t| self.low_types.contains(&t.name)) {
+        // A low type such as a dependency bump may bring code changes;
+        // more than a little is not low.
+        let low_types = !types.is_empty() && types.iter().all(|t| self.low_types.contains(&t.name));
+        if low_types && shared_source <= self.small as f64 {
             let names = types.iter().map(|t| t.name.clone()).collect();
             return risk(Tier::Low, vec![Reason::OnlyTypes(names)], false);
         }
@@ -362,12 +375,19 @@ mod tests {
         [[types.docs]]
         match = "all"
         paths = ["**/*.md"]
+        [[types.infra]]
+        match = "any"
+        paths = ["**/Cargo.toml"]
+        title = '(?i)^bump\b'
 
         [size]
         lines_per_hour = 100
         [size.tests]
         weight = 0.25
         paths = ["**/tests"]
+        [size.examples]
+        weight = 0.1
+        paths = ["examples"]
         [size.docs]
         weight = 0.5
         paths = ["**/*.md"]
@@ -376,7 +396,7 @@ mod tests {
         careful = ["core/src/backprop.rs", "core/src/*_backend/device.rs"]
         wide = 0.1
         small = 20
-        low_types = ["docs"]
+        low_types = ["docs", "infra"]
         depended_on = ["backends"]
     "#;
 
@@ -399,6 +419,8 @@ mod tests {
                 "core/src/metal_backend/mod.rs",
                 "core/tests/grad.rs",
                 "README.md",
+                "Cargo.toml",
+                "examples/tests/run.rs",
             ]
             .map(String::from),
         );
@@ -626,6 +648,33 @@ mod tests {
             s.risk(&[("core/src/backprop.rs", Modified, 20)]).tier,
             Tier::High
         );
+        // A stacked change's test modules may be its bases', so they don't
+        // count.
+        let item = change(&[]);
+        let stack = Stack {
+            number: 1,
+            bases: vec![2],
+            new_commits: 1,
+            new_merges: 0,
+            additions: 20,
+            deletions: 0,
+            files: BTreeMap::from([("core/src/backprop.rs".to_string(), 20)]),
+        };
+        let own = Own::of(&item, Some(&stack));
+        let stacked = s.scorer.risk(
+            &s.classifier,
+            &own,
+            &s.classifier.classify(&item),
+            Some(&facts),
+        );
+        assert_eq!((stacked.tier, stacked.tests), (Tier::High, false));
+        // A test file is a test whatever class weighs it least.
+        let example = s.risk(&[
+            ("core/src/backprop.rs", Modified, 20),
+            ("examples/tests/run.rs", Modified, 5),
+        ]);
+        assert_eq!(s.scorer.class_of("examples/tests/run.rs").0, "examples");
+        assert!(example.tests && example.lowered);
     }
 
     #[test]
@@ -650,6 +699,21 @@ mod tests {
         assert_eq!(titled.reasons, [Reason::OnlyAdds("models".into())]);
         let docs = s.risk(&[("README.md", Modified, 30)]);
         assert_eq!(docs.reasons, [Reason::OnlyTypes(vec!["docs".into()])]);
+        // A low type with more than `small` lines of shared source is not.
+        let mut bump = change(&[
+            ("Cargo.toml", Modified, 2),
+            ("core/src/lib.rs", Modified, 10),
+        ]);
+        bump.title = "Bump a dependency".into();
+        let classified = s.classifier.classify(&bump);
+        assert_eq!(classified.types.len(), 1);
+        let own = Own::of(&bump, None);
+        let low = s.scorer.risk(&s.classifier, &own, &classified, None);
+        assert_eq!(low.reasons, [Reason::OnlyTypes(vec!["infra".into()])]);
+        bump.change.as_mut().unwrap().files[1].additions = 40;
+        let own = Own::of(&bump, None);
+        let large = s.scorer.risk(&s.classifier, &own, &classified, None);
+        assert_eq!((large.tier, large.shared_source), (Tier::Medium, 42.0));
         let one = s.risk(&[
             ("models/m1.rs", Modified, 30),
             ("core/tests/grad.rs", Modified, 5),
