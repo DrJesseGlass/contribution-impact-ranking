@@ -182,8 +182,10 @@ pub struct Duplicate {
 
 /// How alike two titles must be, for changes that also change a rare item:
 /// the weight of the words they share over the weight of all their words,
-/// a word weighing the log of how many changes there are over how many
-/// have it in the title. On Candle's 467 open pull requests this adds ten
+/// a word weighing the log of one more than how many changes there are over
+/// how many have it in the title. The one more keeps a word in every title
+/// from weighing nothing, which with two changes would be every word they
+/// share. On Candle's 467 open pull requests this adds ten
 /// pairs, each by title and items the same fix or rival work on one
 /// feature; without the rare item, template titles ("candle-onnx:
 /// Implement X operator") over a shared dispatch function pass too.
@@ -413,7 +415,7 @@ impl Titles {
         let n = words.len() as f64;
         let weight = count
             .into_iter()
-            .map(|(word, count)| (word.to_string(), (n / count as f64).ln()))
+            .map(|(word, count)| (word.to_string(), ((n + 1.0) / count as f64).ln()))
             .collect();
         Self { words, weight }
     }
@@ -794,6 +796,30 @@ mod tests {
         assert!(overlaps(&facts).is_empty());
         let stacked = stacked_pairs(&facts.iter().collect::<Vec<_>>());
         assert!(stacked.contains(&(1, 4)) && stacked.contains(&(3, 4)));
+    }
+
+    #[test]
+    fn two_changes_alone_can_have_alike_titles() {
+        // Every word the titles share is in every title compared.
+        let facts = [
+            touching(1, "qwen3.rs", &["mask"], &[]),
+            touching(2, "qwen3.rs", &["mask"], &[]),
+        ];
+        let title = "Fix Qwen3 causal mask for batch size > 1";
+        let found = duplicates(&works(&facts, &[title, title]));
+        let [
+            Duplicate {
+                pair: (1, 2),
+                evidence,
+            },
+        ] = &found[..]
+        else {
+            panic!("{found:?}");
+        };
+        let [Evidence::Title { similarity, .. }] = &evidence[..] else {
+            panic!("{evidence:?}");
+        };
+        assert!((similarity - 1.0).abs() < 1e-9, "{similarity}");
     }
 
     #[test]
