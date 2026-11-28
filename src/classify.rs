@@ -667,11 +667,11 @@ mod tests {
                 .map(|(i, &(path, old_path))| crate::repo::FileFacts {
                     path: path.into(),
                     old_path: old_path.map(String::from),
-                    functions: Default::default(),
                     cfgs: match i {
                         0 => cfgs.iter().map(|cfg| cfg.to_string()).collect(),
                         _ => Default::default(),
                     },
+                    ..Default::default()
                 })
                 .collect(),
         }

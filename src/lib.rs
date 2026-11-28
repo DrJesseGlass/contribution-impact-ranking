@@ -5,6 +5,7 @@ pub mod classify;
 pub mod config;
 pub mod fixtures;
 pub mod github;
+pub mod items;
 pub mod local;
 pub mod model;
 pub mod repo;

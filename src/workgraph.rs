@@ -1,8 +1,10 @@
-//! Edges between changes. So far: `stacked-on`, from shared commits, and
-//! the series that stacks form.
+//! Edges between changes: `stacked-on`, from shared commits, and the
+//! series that stacks form; `overlaps` and `duplicates`, from the items and
+//! lines changes change, and the clusters duplicates form.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::model::ItemRef;
 use crate::repo::{CommitFacts, Facts};
 
 /// A change built on other open changes.
@@ -87,6 +89,184 @@ pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
 /// Series: groups of changes connected by stacking, each in number order,
 /// ordered by their first change.
 pub fn series(stacks: &[Stack]) -> Vec<Vec<u64>> {
+    components(
+        stacks
+            .iter()
+            .flat_map(|stack| stack.bases.iter().map(|&base| (stack.number, base))),
+    )
+}
+
+/// An item in a file, named as [`crate::items`] names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileItem {
+    pub path: String,
+    pub item: String,
+}
+
+/// Two changes that change the same items, so that merging one may make
+/// the other conflict. Of sampled Candle pairs that each merge cleanly onto
+/// `main`, 17 of 65 that share an item conflict with each other, against 3
+/// of 63 that share only a Rust file, so a shared file alone doesn't count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlap {
+    /// The two changes, lower number first.
+    pub pair: (u64, u64),
+    pub items: Vec<FileItem>,
+}
+
+/// Changes that share commits are not compared: their overlap is that
+/// history, which `stacks` reports.
+pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
+    let mut by_item: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
+    for (i, change) in facts.iter().enumerate() {
+        for key in changed_items(change) {
+            by_item.entry(key).or_default().insert(i);
+        }
+    }
+    let unrelated = Unrelated::new(facts);
+    let mut overlaps: Vec<Overlap> = pairs(&by_item)
+        .into_iter()
+        .filter(|&((a, b), _)| unrelated.check(a, b))
+        .map(|((a, b), items)| Overlap {
+            pair: ordered(facts[a].number, facts[b].number),
+            items: items.into_iter().cloned().collect(),
+        })
+        .collect();
+    overlaps.sort_by_key(|overlap| overlap.pair);
+    overlaps
+}
+
+/// What duplicate detection reads of a change.
+#[derive(Debug, Clone, Copy)]
+pub struct Work<'a> {
+    pub facts: &'a Facts,
+    pub title: &'a str,
+    /// Issues it says it closes.
+    pub closes: &'a [ItemRef],
+}
+
+/// Why two changes look like the same work.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Evidence {
+    /// Both say they close this issue.
+    Closes(ItemRef),
+    /// Both add this item, which neither base has.
+    Adds(FileItem),
+    /// Both make this change to the file (see
+    /// [`crate::repo::FileFacts::change`]).
+    SameChange(String),
+    /// Their titles are alike (see [`TITLE_SIMILARITY`]), and both change
+    /// these items, which few other changes do.
+    Title {
+        similarity: f64,
+        items: Vec<FileItem>,
+    },
+}
+
+/// Two changes that look like the same work, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Duplicate {
+    /// The two changes, lower number first.
+    pub pair: (u64, u64),
+    pub evidence: Vec<Evidence>,
+}
+
+/// How alike two titles must be, for changes that also change a rare item:
+/// the weight of the words they share over the weight of all their words,
+/// a word weighing the log of how many changes there are over how many
+/// have it in the title. On Candle's 467 open pull requests this adds ten
+/// pairs, each by title and items the same fix or rival work on one
+/// feature; without the rare item, template titles ("candle-onnx:
+/// Implement X operator") over a shared dispatch function pass too.
+pub const TITLE_SIMILARITY: f64 = 0.25;
+
+/// An item is rare when at most this many of the changes compared change it.
+pub const RARE_ITEM: usize = 4;
+
+/// Finds changes that look like the same work: they close the same issue,
+/// add the same item, make the same change to a file, or have alike titles
+/// and change the same rare item. Changes that share commits are not
+/// compared, as in [`overlaps`].
+pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
+    let mut by_issue: BTreeMap<&ItemRef, BTreeSet<usize>> = BTreeMap::new();
+    let mut by_added: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
+    let mut by_change: BTreeMap<(&str, &str), BTreeSet<usize>> = BTreeMap::new();
+    let mut by_item: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
+    for (i, work) in works.iter().enumerate() {
+        for issue in work.closes {
+            by_issue.entry(issue).or_default().insert(i);
+        }
+        for file in &work.facts.files {
+            for item in &file.added_items {
+                by_added
+                    .entry(file_item(&file.path, item))
+                    .or_default()
+                    .insert(i);
+            }
+            if let Some(change) = &file.change {
+                by_change.entry((&file.path, change)).or_default().insert(i);
+            }
+        }
+        for key in changed_items(work.facts) {
+            by_item.entry(key).or_default().insert(i);
+        }
+    }
+
+    let mut evidence: BTreeMap<(usize, usize), Vec<Evidence>> = BTreeMap::new();
+    for (pair, issues) in pairs(&by_issue) {
+        let found = issues
+            .into_iter()
+            .map(|issue| Evidence::Closes((*issue).clone()));
+        evidence.entry(pair).or_default().extend(found);
+    }
+    for (pair, items) in pairs(&by_added) {
+        let found = items.into_iter().map(|item| Evidence::Adds(item.clone()));
+        evidence.entry(pair).or_default().extend(found);
+    }
+    for (pair, files) in pairs(&by_change) {
+        let found = files
+            .into_iter()
+            .map(|(path, _)| Evidence::SameChange(path.to_string()));
+        evidence.entry(pair).or_default().extend(found);
+    }
+    by_item.retain(|_, holders| holders.len() <= RARE_ITEM);
+    let titles = Titles::new(works.iter().map(|work| work.title));
+    for ((a, b), items) in pairs(&by_item) {
+        let similarity = titles.similarity(a, b);
+        if similarity >= TITLE_SIMILARITY {
+            evidence.entry((a, b)).or_default().push(Evidence::Title {
+                similarity,
+                items: items.into_iter().cloned().collect(),
+            });
+        }
+    }
+
+    let facts: Vec<&Facts> = works.iter().map(|work| work.facts).collect();
+    let unrelated = Unrelated::new(facts.iter().copied());
+    let mut duplicates: Vec<Duplicate> = evidence
+        .into_iter()
+        .filter(|&((a, b), _)| unrelated.check(a, b))
+        .map(|((a, b), evidence)| Duplicate {
+            pair: ordered(facts[a].number, facts[b].number),
+            evidence,
+        })
+        .collect();
+    duplicates.sort_by_key(|duplicate| duplicate.pair);
+    duplicates
+}
+
+/// Clusters: groups of changes connected by `duplicates`, each in number
+/// order, ordered by their first change. Overlaps don't join clusters: on
+/// Candle, the fused-op backward passes would join the pinned-memory work
+/// through one CPU kernel both edit, and 25 changes would join through
+/// `Tensor::backward`.
+pub fn clusters(duplicates: &[Duplicate]) -> Vec<Vec<u64>> {
+    components(duplicates.iter().map(|duplicate| duplicate.pair))
+}
+
+/// Groups of numbers connected by `edges`, each in order, ordered by their
+/// first number.
+fn components(edges: impl Iterator<Item = (u64, u64)>) -> Vec<Vec<u64>> {
     let mut parent: HashMap<u64, u64> = HashMap::new();
     fn root(parent: &mut HashMap<u64, u64>, x: u64) -> u64 {
         let p = *parent.entry(x).or_insert(x);
@@ -97,11 +277,9 @@ pub fn series(stacks: &[Stack]) -> Vec<Vec<u64>> {
         parent.insert(x, r);
         r
     }
-    for stack in stacks {
-        for &base in &stack.bases {
-            let (a, b) = (root(&mut parent, stack.number), root(&mut parent, base));
-            parent.insert(a, b);
-        }
+    for (one, other) in edges {
+        let (a, b) = (root(&mut parent, one), root(&mut parent, other));
+        parent.insert(a, b);
     }
     let members: Vec<u64> = parent.keys().copied().collect();
     let mut groups: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -109,12 +287,109 @@ pub fn series(stacks: &[Stack]) -> Vec<Vec<u64>> {
         let r = root(&mut parent, x);
         groups.entry(r).or_default().insert(x);
     }
-    let mut series: Vec<Vec<u64>> = groups
+    let mut groups: Vec<Vec<u64>> = groups
         .into_values()
         .map(|group| group.into_iter().collect())
         .collect();
-    series.sort();
-    series
+    groups.sort();
+    groups
+}
+
+fn file_item(path: &str, item: &str) -> FileItem {
+    FileItem {
+        path: path.to_string(),
+        item: item.to_string(),
+    }
+}
+
+/// The items a change changes, each once.
+fn changed_items(facts: &Facts) -> impl Iterator<Item = FileItem> + '_ {
+    facts.files.iter().flat_map(|file| {
+        file.items
+            .iter()
+            .map(move |item| file_item(&file.path, item))
+    })
+}
+
+fn ordered(a: u64, b: u64) -> (u64, u64) {
+    (a.min(b), a.max(b))
+}
+
+/// Every pair of holders of a key, lower index first, with the keys they
+/// share in key order.
+fn pairs<K: Ord>(index: &BTreeMap<K, BTreeSet<usize>>) -> BTreeMap<(usize, usize), Vec<&K>> {
+    let mut pairs: BTreeMap<(usize, usize), Vec<&K>> = BTreeMap::new();
+    for (key, holders) in index {
+        let holders: Vec<usize> = holders.iter().copied().collect();
+        for (n, &a) in holders.iter().enumerate() {
+            for &b in &holders[n + 1..] {
+                pairs.entry((a, b)).or_default().push(key);
+            }
+        }
+    }
+    pairs
+}
+
+/// Tells changes that share no commit.
+struct Unrelated<'a> {
+    sets: Vec<Commits<'a>>,
+}
+
+impl<'a> Unrelated<'a> {
+    fn new(facts: impl IntoIterator<Item = &'a Facts>) -> Self {
+        Self {
+            sets: facts.into_iter().map(Commits::new).collect(),
+        }
+    }
+
+    fn check(&self, a: usize, b: usize) -> bool {
+        !self.sets[a].commits.iter().any(|c| self.sets[b].has(c))
+    }
+}
+
+/// Title words and their weights, for [`TITLE_SIMILARITY`].
+struct Titles {
+    words: Vec<BTreeSet<String>>,
+    weight: HashMap<String, f64>,
+}
+
+impl Titles {
+    fn new<'a>(titles: impl Iterator<Item = &'a str>) -> Self {
+        let words: Vec<BTreeSet<String>> = titles.map(title_words).collect();
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for title in &words {
+            for word in title {
+                *count.entry(word).or_default() += 1;
+            }
+        }
+        let n = words.len() as f64;
+        let weight = count
+            .into_iter()
+            .map(|(word, count)| (word.to_string(), (n / count as f64).ln()))
+            .collect();
+        Self { words, weight }
+    }
+
+    fn similarity(&self, a: usize, b: usize) -> f64 {
+        let weigh = |words: &mut dyn Iterator<Item = &String>| -> f64 {
+            words.map(|word| self.weight[word]).sum()
+        };
+        let (a, b) = (&self.words[a], &self.words[b]);
+        let all = weigh(&mut a.union(b));
+        if all == 0.0 {
+            return 0.0;
+        }
+        weigh(&mut a.intersection(b)) / all
+    }
+}
+
+/// Lowercase words of two or more letters or digits.
+fn title_words(title: &str) -> BTreeSet<String> {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// A change's commits, for matching against another's.
@@ -158,6 +433,7 @@ fn contains(outer: &Commits, inner: &Commits) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::FileFacts;
 
     fn commit(sha: &str, patch_id: Option<&str>) -> CommitFacts {
         CommitFacts {
@@ -311,5 +587,148 @@ mod tests {
         // Its own work excludes the base's base too.
         assert_eq!(three.new_commits, 1);
         assert_eq!(series(&found), [vec![1, 2, 3]]);
+    }
+
+    /// A change with one commit of its own and one file.
+    fn touching(number: u64, path: &str, items: &[&str], added: &[&str]) -> Facts {
+        let sha = format!("c{number}");
+        let mut facts = change(number, vec![commit(&sha, Some(&sha))]);
+        facts.files.push(FileFacts {
+            path: path.into(),
+            items: items.iter().map(|i| i.to_string()).collect(),
+            added_items: added.iter().map(|i| i.to_string()).collect(),
+            ..FileFacts::default()
+        });
+        facts
+    }
+
+    fn at(path: &str, item: &str) -> FileItem {
+        file_item(path, item)
+    }
+
+    fn works<'a>(facts: &'a [Facts], titles: &[&'a str]) -> Vec<Work<'a>> {
+        facts
+            .iter()
+            .zip(titles)
+            .map(|(facts, title)| Work {
+                facts,
+                title,
+                closes: &[],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn changes_sharing_an_item_overlap() {
+        let mut stacked = touching(4, "ops.rs", &["f"], &[]);
+        stacked.commits.push(commit("c1", Some("c1")));
+        let facts = [
+            touching(2, "ops.rs", &["g", "h"], &[]),
+            touching(1, "ops.rs", &["f", "g"], &[]),
+            // The same file, another item.
+            touching(3, "ops.rs", &["k"], &[]),
+            // Holds #1's commit, so their shared item is that history.
+            stacked,
+        ];
+        assert_eq!(
+            overlaps(&facts),
+            [Overlap {
+                pair: (1, 2),
+                items: vec![at("ops.rs", "g")],
+            }]
+        );
+    }
+
+    #[test]
+    fn the_same_issue_item_or_file_change_is_a_duplicate() {
+        let issue = ItemRef {
+            repo: "o/n".into(),
+            number: 9,
+        };
+        let mut facts = vec![
+            touching(1, "a.rs", &["x"], &["x"]),
+            touching(2, "a.rs", &["x"], &["x"]),
+            touching(3, "README.md", &[], &[]),
+            touching(4, "README.md", &[], &[]),
+            touching(5, "b.rs", &["y"], &[]),
+            touching(6, "c.rs", &["z"], &[]),
+        ];
+        for facts in &mut facts[2..4] {
+            facts.files[0].change = Some("abc".into());
+        }
+        // Editing the same item is an overlap, not a duplicate.
+        facts[5].files[0].path = "b.rs".into();
+        facts[5].files[0].items = ["y".to_string()].into();
+        let closes = std::slice::from_ref(&issue);
+        let mut works = works(&facts, &["one", "two", "three", "four", "five", "six"]);
+        works[0].closes = closes;
+        works[4].closes = closes;
+        let found = duplicates(&works);
+        assert_eq!(
+            found,
+            [
+                Duplicate {
+                    pair: (1, 2),
+                    evidence: vec![Evidence::Adds(at("a.rs", "x"))],
+                },
+                Duplicate {
+                    pair: (1, 5),
+                    evidence: vec![Evidence::Closes(issue.clone())],
+                },
+                Duplicate {
+                    pair: (3, 4),
+                    evidence: vec![Evidence::SameChange("README.md".into())],
+                },
+            ]
+        );
+        assert_eq!(clusters(&found), [vec![1, 2, 5], vec![3, 4]]);
+        assert_eq!(overlaps(&facts).len(), 2);
+    }
+
+    #[test]
+    fn alike_titles_count_only_over_a_rare_item() {
+        let mut facts = vec![
+            touching(1, "qwen3.rs", &["mask"], &[]),
+            touching(2, "qwen3.rs", &["mask"], &[]),
+        ];
+        let mut titles = vec![
+            "Fix Qwen3 causal mask for batch size > 1",
+            "Fix the causal mask of Qwen3 when batch_size > 1",
+        ];
+        // Template titles, over an item five changes edit.
+        for number in 3..8 {
+            facts.push(touching(number, "eval.rs", &["simple_eval"], &[]));
+        }
+        titles.extend([
+            "candle-onnx: Implement LRN operator",
+            "candle-onnx: Implement EyeLike operator",
+            "candle-onnx: Implement Pad operator",
+            "candle-onnx: Implement Mod operator",
+            "Add Gemma 4",
+        ]);
+        let found = duplicates(&works(&facts, &titles));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].pair, (1, 2));
+        let Evidence::Title { similarity, items } = &found[0].evidence[0] else {
+            panic!("{found:?}");
+        };
+        assert!(*similarity >= TITLE_SIMILARITY);
+        assert_eq!(items, &[at("qwen3.rs", "mask")]);
+
+        // With one change fewer editing it, the item is rare, and the
+        // template titles are alike enough.
+        facts.pop();
+        titles.pop();
+        assert!(duplicates(&works(&facts, &titles)).len() > 1);
+    }
+
+    #[test]
+    fn title_words_are_lowercase_and_longer_than_one() {
+        let words = title_words("Fix Qwen3 mask (#3582) for batch_size > 1");
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert_eq!(
+            words,
+            ["3582", "batch", "fix", "for", "mask", "qwen3", "size"]
+        );
     }
 }

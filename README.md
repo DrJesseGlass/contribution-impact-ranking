@@ -30,7 +30,8 @@ plans for other Hugging Face repositories and the Linux kernel) is in
 (M1 step 1), `record-fixtures` (step 2a), `snapshot` (step 2b), and
 `analyze`, which shows types and reach (step 3) and, from PR heads fetched
 into a work clone, machines and stacks (step 4; `record-facts` freezes those
-facts for tests).
+facts for tests), and overlapping and duplicate PRs with their clusters
+(step 5).
 
 ## Documents
 

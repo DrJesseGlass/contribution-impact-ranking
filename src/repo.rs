@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::items;
+
 /// Every path in a commit's tree: the files, plus the directories that
 /// contain them. Paths are relative to the repository root and use `/`.
 #[derive(Debug, Clone, Default)]
@@ -438,9 +440,9 @@ impl WorkClone {
         parse_name_status(&out)
     }
 
-    /// Reads the diff into `files`: for each Rust file, the functions its
-    /// hunks fall in or change, and the cfg predicates its changed lines
-    /// name.
+    /// Reads the diff into `files`: for each file, a fingerprint of its
+    /// change; for each Rust file, also the items it changes and adds, and
+    /// the cfg predicates its changed lines name.
     fn read_patch(&self, base: &str, head: &str, files: &mut [FileFacts]) -> Result<()> {
         let out = self.git(&[
             "diff",
@@ -458,9 +460,12 @@ impl WorkClone {
             .enumerate()
             .map(|(i, file)| (file.path.clone(), i))
             .collect();
+        let mut changed: Vec<Vec<Changed>> = vec![Vec::new(); files.len()];
         let mut current: Option<usize> = None;
         let mut in_header = false;
         let mut old_path: Option<String> = None;
+        // The next line number on each side of the current hunk.
+        let (mut old_line, mut new_line) = (0, 0);
         for line in patch.lines() {
             if line.starts_with("diff --git ") {
                 in_header = true;
@@ -485,27 +490,129 @@ impl WorkClone {
             if in_header {
                 continue;
             }
-            let rust = current.filter(|&i| files[i].path.ends_with(".rs"));
-            if let Some(context) = line.strip_prefix("@@") {
-                // `@@ -a,b +c,d @@ <enclosing line>`
-                if let (Some(i), Some((_, context))) = (rust, context.split_once("@@")) {
-                    files[i].functions.extend(function_names(context));
-                }
-            } else if let (Some(i), Some(text)) = (
-                rust,
-                line.strip_prefix('+').or_else(|| line.strip_prefix('-')),
-            ) {
-                files[i].cfgs.extend(cfg_predicates(text));
-                files[i].functions.extend(function_names(text));
+            let Some(i) = current else { continue };
+            if line.starts_with("@@") {
+                (old_line, new_line) = hunk_starts(line).unwrap_or((0, 0));
+            } else if let Some(text) = line.strip_prefix('-') {
+                changed[i].push(Changed::new(false, old_line, text));
+                old_line += 1;
+            } else if let Some(text) = line.strip_prefix('+') {
+                changed[i].push(Changed::new(true, new_line, text));
+                new_line += 1;
             }
         }
+
+        // Both sides of each changed Rust file, from one git call. A path
+        // that holds a newline can't be asked for, and one decoded lossily
+        // isn't the real path, so those files are left unparsed.
+        let mut rust: Vec<usize> = Vec::new();
+        for (i, file) in files.iter_mut().enumerate() {
+            if !file.path.ends_with(".rs") || changed[i].is_empty() {
+                continue;
+            }
+            let readable = |path: &str| !path.contains(['\n', '\u{fffd}']);
+            if readable(&file.path) && file.old_path.as_deref().is_none_or(readable) {
+                rust.push(i);
+            } else {
+                file.unparsed = true;
+            }
+        }
+        let specs: Vec<String> = rust
+            .iter()
+            .flat_map(|&i| {
+                let file = &files[i];
+                let before = file.old_path.as_ref().unwrap_or(&file.path);
+                [format!("{base}:{before}"), format!("{head}:{}", file.path)]
+            })
+            .collect();
+        let blobs = self.blobs(&specs)?;
+        for (n, &i) in rust.iter().enumerate() {
+            let parse = |blob: &Option<Vec<u8>>| match blob {
+                None => Some(Vec::new()),
+                Some(bytes) => items::items(&String::from_utf8_lossy(bytes)),
+            };
+            let (Some(before), Some(after)) = (parse(&blobs[2 * n]), parse(&blobs[2 * n + 1]))
+            else {
+                files[i].unparsed = true;
+                continue;
+            };
+            let existing: HashSet<&str> = before.iter().map(|s| s.path.as_str()).collect();
+            for line in &changed[i] {
+                files[i].cfgs.extend(cfg_predicates(&line.text));
+                let side = if line.added { &after } else { &before };
+                if let Some(item) = items::item_at(side, line.line) {
+                    if line.added && !existing.contains(item) {
+                        files[i].added_items.insert(item.to_string());
+                    }
+                    files[i].items.insert(item.to_string());
+                }
+            }
+        }
+        for (file, lines) in files.iter_mut().zip(&changed) {
+            file.change = fingerprint(lines);
+        }
         Ok(())
+    }
+
+    /// The contents of each `<commit>:<path>`, or `None` where there is no
+    /// such file, from one `git cat-file --batch`.
+    fn blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if specs.iter().any(|spec| spec.contains('\n')) {
+            bail!("a path holds a newline");
+        }
+        let mut child = command(&self.path)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run git cat-file")?;
+        let mut stdin = child.stdin.take().context("cat-file stdin")?;
+        let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("cat-file writer panicked"))??;
+        if !out.status.success() {
+            bail!("git cat-file failed{}", detail(&out.stderr));
+        }
+        let mut rest = out.stdout.as_slice();
+        let mut blobs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .context("git cat-file ended early")?;
+            let header = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            // `<oid> <type> <size>`, then the contents and a newline; or
+            // `<spec> missing`.
+            let mut words = header.rsplitn(2, ' ');
+            let last = words.next().unwrap_or_default();
+            if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+                blobs.push(None);
+                continue;
+            }
+            let size: usize = last
+                .parse()
+                .with_context(|| format!("git cat-file: unexpected `{header}` for {spec}"))?;
+            if !header.contains(" blob ") || rest.len() < size + 1 {
+                bail!("git cat-file: unexpected `{header}` for {spec}");
+            }
+            blobs.push(Some(rest[..size].to_vec()));
+            rest = &rest[size + 1..];
+        }
+        Ok(blobs)
     }
 }
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 5;
+pub const FACTS_VERSION: i64 = 6;
 
 /// What the local clone says about one change, beyond what the source's API
 /// reports: its commits with patch ids, and facts from its diff.
@@ -532,18 +639,86 @@ pub struct CommitFacts {
     pub deletions: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFacts {
     pub path: String,
     /// Where a renamed file came from.
     pub old_path: Option<String>,
-    /// Rust only: functions whose definition the diff adds, removes or
-    /// changes, or whose body a hunk falls in, by name.
-    pub functions: BTreeSet<String>,
+    /// Rust only: the items (see [`items`]) whose lines the diff adds or
+    /// removes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub items: BTreeSet<String>,
+    /// Rust only: of `items`, those the base version lacks.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub added_items: BTreeSet<String>,
+    /// Rust only: one side doesn't parse, so `items` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unparsed: bool,
     /// Rust only: cfg predicates on added or removed lines, outside
     /// `not(...)` and without spaces, e.g. `target_arch="aarch64"`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cfgs: BTreeSet<String>,
+    /// A fingerprint of the change, equal for two diffs that add and remove
+    /// the same lines, compared token by token in any order, so that the
+    /// same edit made separately matches. None for fewer than three
+    /// changed lines that aren't blank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+}
+
+/// One added or removed line, with its number on its own side.
+#[derive(Clone)]
+struct Changed {
+    added: bool,
+    line: usize,
+    text: String,
+}
+
+impl Changed {
+    fn new(added: bool, line: usize, text: &str) -> Self {
+        Self {
+            added,
+            line,
+            text: text.to_string(),
+        }
+    }
+}
+
+/// The first line number on each side of a hunk header,
+/// `@@ -a[,b] +c[,d] @@`. A side with no lines names the line before the
+/// hunk, so its next line is `a + 1`; it is never read then.
+fn hunk_starts(header: &str) -> Option<(usize, usize)> {
+    let mut words = header.split(' ');
+    let old = words.nth(1)?.strip_prefix('-')?;
+    let new = words.next()?.strip_prefix('+')?;
+    let start = |range: &str| range.split(',').next()?.parse::<usize>().ok();
+    Some((start(old)?, start(new)?))
+}
+
+/// See [`FileFacts::change`].
+fn fingerprint(lines: &[Changed]) -> Option<String> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9_.]+").expect("valid regex"));
+    let mut normalized: Vec<String> = lines
+        .iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .map(|line| {
+            let mut words: Vec<&str> = WORD.find_iter(&line.text).map(|m| m.as_str()).collect();
+            words.sort_unstable();
+            format!("{}{}", if line.added { '+' } else { '-' }, words.join(" "))
+        })
+        .collect();
+    if normalized.len() < 3 {
+        return None;
+    }
+    normalized.sort_unstable();
+    // FNV-1a, which is stable across builds, unlike std's hasher.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.join("\n").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(format!("{hash:016x}"))
 }
 
 /// What `fetch` got: the remote refs it could not fetch and, if it stopped
@@ -632,8 +807,7 @@ fn parse_name_status(out: &[u8]) -> Result<Vec<FileFacts>> {
         files.push(FileFacts {
             path,
             old_path,
-            functions: BTreeSet::new(),
-            cfgs: BTreeSet::new(),
+            ..FileFacts::default()
         });
     }
     Ok(files)
@@ -665,12 +839,6 @@ pub fn cfg_predicates(text: &str) -> Vec<String> {
         }
     }
     found
-}
-
-fn function_names(text: &str) -> impl Iterator<Item = String> + '_ {
-    static FN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex"));
-    FN.captures_iter(text).map(|c| c[1].to_string())
 }
 
 /// Runs git and returns its stdout, failing if git exits non-zero.
@@ -849,9 +1017,12 @@ mod tests {
             paths,
             [("models/b.rs", Some("models/a.rs")), ("src/lib.rs", None)]
         );
-        // The added function, and the one its hunk header names.
-        let lib = &facts.files[1].functions;
-        assert!(lib.contains("neon_dot"), "{lib:?}");
+        // The added function is a changed item and a new one; the pure
+        // rename changes none.
+        let lib = &facts.files[1];
+        assert_eq!(lib.items, BTreeSet::from(["neon_dot".to_string()]));
+        assert_eq!(lib.added_items, lib.items);
+        assert!(facts.files[0].items.is_empty() && facts.files[0].change.is_none());
         // The negated predicate is left out.
         assert_eq!(
             facts.files[1].cfgs.iter().collect::<Vec<_>>(),
@@ -964,11 +1135,134 @@ mod tests {
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let facts = work.facts(1, &head, &main).unwrap().unwrap();
         assert_eq!(facts.files[0].path, "src/we\"ird.rs");
-        assert!(facts.files[0].functions.contains("avx"));
+        assert!(facts.files[0].items.contains("avx"));
         assert_eq!(
             facts.files[0].cfgs.iter().collect::<Vec<_>>(),
             ["target_arch=\"x86_64\""]
         );
+    }
+
+    #[test]
+    fn items_are_read_from_both_sides_of_the_diff() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let before = "pub struct Softmax;
+
+impl CustomOp1 for Softmax {
+    fn name(&self) -> &'static str {
+        \"softmax\"
+    }
+
+    fn cpu_fwd(&self) -> u32 {
+        1
+    }
+}
+
+pub fn gone() {}
+";
+        write(&root, "src/ops.rs", before);
+        let main = commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "pr"]);
+        let after = before
+            .replace("        1\n", "        2\n")
+            .replace(
+                "        2\n    }\n",
+                "        2\n    }\n\n    fn bwd(&self) -> u32 {\n        3\n    }\n",
+            )
+            .replace("\npub fn gone() {}\n", "");
+        write(&root, "src/ops.rs", &after);
+        let head = commit(&root, "bwd");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let file = &work.facts(1, &head, &main).unwrap().unwrap().files[0];
+        let set = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<BTreeSet<_>>();
+        // The edited method, the added one, and the deleted function; not
+        // the impl, whose only own lines here are blank.
+        assert_eq!(
+            file.items,
+            set(&[
+                "<Softmax as CustomOp1>::bwd",
+                "<Softmax as CustomOp1>::cpu_fwd",
+                "gone"
+            ])
+        );
+        assert_eq!(file.added_items, set(&["<Softmax as CustomOp1>::bwd"]));
+        assert!(!file.unparsed && file.change.is_some());
+    }
+
+    #[test]
+    fn a_renamed_file_is_read_at_its_old_path_on_the_base() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let body = (1..=12)
+            .map(|n| format!("    let x{n} = {n};\n"))
+            .collect::<String>();
+        let before =
+            format!("pub fn kept() {{\n{body}}}\n\npub fn edited() -> u32 {{\n    1\n}}\n");
+        write(&root, "src/old.rs", &before);
+        let main = commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "pr"]);
+        std::fs::remove_file(root.join("src/old.rs")).unwrap();
+        write(&root, "src/new.rs", &before.replace("    1\n", "    2\n"));
+        let head = commit(&root, "rename and edit");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let file = &work.facts(1, &head, &main).unwrap().unwrap().files[0];
+        assert_eq!(file.old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(file.items, BTreeSet::from(["edited".to_string()]));
+        // It was there before, under the old name.
+        assert!(file.added_items.is_empty(), "{:?}", file.added_items);
+    }
+
+    #[test]
+    fn the_same_edit_written_twice_has_one_fingerprint() {
+        let lines = |texts: &[(bool, &str)]| -> Vec<Changed> {
+            texts
+                .iter()
+                .enumerate()
+                .map(|(n, &(added, text))| Changed::new(added, n + 1, text))
+                .collect()
+        };
+        let one = lines(&[
+            (false, "#[cfg(target_feature = \"neon\")]"),
+            (
+                true,
+                "#[cfg(any(target_feature = \"neon\", target_feature = \"avx2\"))]",
+            ),
+            (true, ""),
+            (true, "fn vec_dot() {}"),
+        ]);
+        // The arguments of `any` swapped, and the lines in another order.
+        let two = lines(&[
+            (true, "fn vec_dot() {}"),
+            (
+                true,
+                "#[cfg(any(target_feature = \"avx2\", target_feature = \"neon\"))]",
+            ),
+            (false, "#[cfg(target_feature = \"neon\")]"),
+        ]);
+        assert!(fingerprint(&one).is_some());
+        assert_eq!(fingerprint(&one), fingerprint(&two));
+        // Adding a line instead of removing it is another change.
+        let mut three = two.clone();
+        three[2].added = true;
+        assert_ne!(fingerprint(&one), fingerprint(&three));
+        // Too small to tell.
+        assert_eq!(fingerprint(&one[..2]), None);
+    }
+
+    #[test]
+    fn hunk_headers_give_each_side_its_first_line() {
+        assert_eq!(
+            hunk_starts("@@ -619,0 +620,39 @@ fn metal_fwd("),
+            Some((619, 620))
+        );
+        assert_eq!(hunk_starts("@@ -4 +4 @@"), Some((4, 4)));
+        assert_eq!(hunk_starts("@@ junk"), None);
     }
 
     #[test]
@@ -1020,19 +1314,39 @@ mod tests {
         git(&root, &["init", "-q", "-b", "main"]);
         write(&root, "a.txt", "a\n");
         let base = commit(&root, "base");
-        // macOS won't create such a file, so build the tree directly.
-        let blob = git_with_input(&root, &["hash-object", "-w", "--stdin"], b"x\ny\n");
-        let mut listing = git(&root, &["ls-tree", "main"]).into_bytes();
-        listing.extend_from_slice(format!("\n100644 blob {blob}\t").as_bytes());
-        listing.extend_from_slice(b"caf\xff.txt\n");
-        let tree = git_with_input(&root, &["mktree"], &listing);
+        // macOS won't create such files, so build the tree directly.
+        let text = git_with_input(&root, &["hash-object", "-w", "--stdin"], b"x\ny\n");
+        let code = git_with_input(&root, &["hash-object", "-w", "--stdin"], b"fn a() {}\n");
+        // Each entry ends in a NUL, which trimming keeps.
+        let mut listing = git(&root, &["ls-tree", "-z", "main"]).into_bytes();
+        for (blob, name) in [
+            (&text, &b"caf\xff.txt"[..]),
+            (&code, b"we\xffird.rs"),
+            (&code, b"new\nline.rs"),
+        ] {
+            listing.extend_from_slice(format!("100644 blob {blob}\t").as_bytes());
+            listing.extend_from_slice(name);
+            listing.push(0);
+        }
+        let tree = git_with_input(&root, &["mktree", "-z"], &listing);
         let head = git(&root, &["commit-tree", &tree, "-p", &base, "-m", "add"]);
         git(&root, &["update-ref", "refs/heads/pr", &head]);
 
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let facts = work.facts(1, &head, &base).unwrap().unwrap();
-        assert_eq!(facts.commits[0].additions, 2);
-        assert_eq!(facts.files[0].path, "caf\u{fffd}.txt");
+        assert_eq!(facts.commits[0].additions, 4);
+        let file = |path: &str| facts.files.iter().find(|f| f.path == path).unwrap();
+        assert!(
+            !file("caf\u{fffd}.txt").unparsed,
+            "only Rust files are parsed"
+        );
+        // Rust files that can't be read back by path are left unparsed.
+        for path in ["we\u{fffd}ird.rs", "new\nline.rs"] {
+            assert!(
+                file(path).unparsed && file(path).items.is_empty(),
+                "{path:?}"
+            );
+        }
         let tree = tree_at(&root, &head).unwrap();
         assert!(tree.entries().any(|path| path == "caf\u{fffd}.txt"));
     }
