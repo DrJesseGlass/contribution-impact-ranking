@@ -211,3 +211,61 @@ cfg = ['feature = "rocm"', 'feature = "miopen"']
 
 [machines.wgpu]
 cfg = ['feature = "wgpu*"']
+
+# Effective size (M1 step 6): lines changed, each weighted by the class of
+# its file. A file in no class is source and weighs 1; a file in several
+# takes the lowest weight. The weights are first guesses, for M6 to
+# calibrate against review history.
+[size]
+# Effective lines a reviewer reads in an hour, for the estimated review
+# time. Also a first guess.
+lines_per_hour = 400
+
+# Any change to a file here counts as having tests, for risk.
+[size.tests]
+weight = 0.25
+paths = ["**/tests", "**/benches"]
+
+[size.examples]
+weight = 0.5
+paths = ["candle-examples", "candle-wasm-examples"]
+
+[size.docs]
+weight = 0.25
+paths = ["**/*.md", "candle-book"]
+
+# Kernels vendored from flash-attention, and the Python stubs stub.py
+# generates.
+[size.generated]
+weight = 0
+paths = [
+  "candle-flash-attn/kernels",
+  "candle-flash-attn-v3/hkernel",
+  "candle-pyo3/py_src/**/*.pyi",
+]
+
+# Risk tier (M1 step 6). A change is high risk when it changes a careful
+# file or edits at least `wide` of a kind's end points (and at least three),
+# lowered to medium when it has tests and at most `small` effective lines of
+# shared source. It is low risk when it only adds end points, has only
+# `low_types`, or edits at most one end point and no shared source;
+# otherwise medium. Shared source is source in no end point, in an end
+# point of a `depended_on` kind, or in a careful file.
+#
+# Careful files are autograd core, device dispatch, and each backend's
+# device, where its buffers are allocated. A backend's mod.rs, where its
+# ops are, is not: 60 of the 467 open PRs change one.
+[risk]
+careful = [
+  "candle-core/src/backprop.rs",
+  "candle-core/src/variable.rs",
+  "candle-core/src/backend.rs",
+  "candle-core/src/device.rs",
+  "candle-core/src/storage.rs",
+  "candle-core/src/*_backend/device.rs",
+]
+wide = 0.1
+small = 50
+low_types = ["infra", "docs"]
+# Every model runs on a backend.
+depended_on = ["backends"]

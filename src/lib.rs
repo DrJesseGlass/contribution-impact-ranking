@@ -3,12 +3,14 @@
 
 pub mod classify;
 pub mod config;
+pub mod fixes;
 pub mod fixtures;
 pub mod github;
 pub mod items;
 pub mod local;
 pub mod model;
 pub mod repo;
+pub mod scores;
 pub mod snapshot;
 pub mod store;
 pub mod workgraph;

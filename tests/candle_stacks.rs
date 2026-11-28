@@ -73,8 +73,25 @@ fn the_git_fixture_matches_the_item_and_tree_fixtures() {
 fn the_cpu_series_and_the_wasm_pair_are_the_only_stacks() {
     let candle = Candle::load();
     let stacks = workgraph::stacks(&candle.git.facts);
+    // Each stack's own lines by path add up to its own commits'.
+    for stack in &stacks {
+        let lines: u64 = stack.files.values().sum();
+        assert_eq!(
+            lines,
+            stack.additions + stack.deletions,
+            "#{}",
+            stack.number
+        );
+    }
+    let without_files: Vec<Stack> = stacks
+        .iter()
+        .map(|stack| Stack {
+            files: Default::default(),
+            ..stack.clone()
+        })
+        .collect();
     assert_eq!(
-        stacks,
+        without_files,
         [
             // #3667 gained 2 commits after #3668 was cut, and #3666 one.
             Stack {
@@ -84,6 +101,7 @@ fn the_cpu_series_and_the_wasm_pair_are_the_only_stacks() {
                 new_merges: 3,
                 additions: 293,
                 deletions: 139,
+                files: Default::default(),
             },
             Stack {
                 number: 3684,
@@ -92,6 +110,7 @@ fn the_cpu_series_and_the_wasm_pair_are_the_only_stacks() {
                 new_merges: 0,
                 additions: 413,
                 deletions: 140,
+                files: Default::default(),
             },
         ]
     );

@@ -1,6 +1,6 @@
 //! Read-only access to a local clone of a target repository.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -355,34 +355,12 @@ impl WorkClone {
             "--reverse",
             "--no-color",
             "-M",
+            "-z",
             "--format=%x01%H %P",
             "--numstat",
             range,
         ])?;
-        let mut commits: Vec<CommitFacts> = Vec::new();
-        // Paths may be any bytes, and only the counts are read.
-        for line in String::from_utf8_lossy(&out).lines() {
-            if let Some(header) = line.strip_prefix('\u{1}') {
-                let mut words = header.split(' ');
-                let sha = words.next().unwrap_or_default().to_string();
-                commits.push(CommitFacts {
-                    sha,
-                    merge: words.count() > 1,
-                    patch_id: None,
-                    additions: 0,
-                    deletions: 0,
-                });
-            } else if let Some(commit) = commits.last_mut() {
-                // `added<TAB>deleted<TAB>path`; binary files count `-`.
-                let mut fields = line.split('\t');
-                let (Some(added), Some(deleted)) = (fields.next(), fields.next()) else {
-                    continue;
-                };
-                commit.additions += added.parse::<u64>().unwrap_or(0);
-                commit.deletions += deleted.parse::<u64>().unwrap_or(0);
-            }
-        }
-        Ok(commits)
+        Ok(parse_commits(&out))
     }
 
     /// Patch id of each non-merge commit in `range`, by commit. Equal patch
@@ -615,7 +593,58 @@ impl WorkClone {
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 6;
+pub const FACTS_VERSION: i64 = 7;
+
+/// `git log -z --format=%x01%H %P --numstat`: each commit's header, then
+/// `added<TAB>deleted<TAB>path` per file, every field ending in a NUL. A
+/// rename leaves the path empty and gives the old and new path as the next
+/// two fields. Binary files count `-`. Paths may be any bytes.
+fn parse_commits(out: &[u8]) -> Vec<CommitFacts> {
+    let mut commits: Vec<CommitFacts> = Vec::new();
+    let mut fields = out.split(|&b| b == 0).map(String::from_utf8_lossy);
+    while let Some(field) = fields.next() {
+        // The header ends in a newline before the first file.
+        let field = field.strip_prefix('\n').unwrap_or(&field);
+        if let Some(header) = field.strip_prefix('\u{1}') {
+            let mut words = header.split(' ');
+            let sha = words.next().unwrap_or_default().to_string();
+            commits.push(CommitFacts {
+                sha,
+                merge: words.count() > 1,
+                patch_id: None,
+                additions: 0,
+                deletions: 0,
+                files: BTreeMap::new(),
+            });
+            continue;
+        }
+        let Some(commit) = commits.last_mut() else {
+            continue;
+        };
+        let mut counts = field.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (counts.next(), counts.next(), counts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            // A rename: the old path, then the new.
+            fields.next();
+            fields
+                .next()
+                .map(|new| new.into_owned())
+                .unwrap_or_default()
+        } else {
+            path.to_string()
+        };
+        let added = added.parse::<u64>().unwrap_or(0);
+        let deleted = deleted.parse::<u64>().unwrap_or(0);
+        commit.additions += added;
+        commit.deletions += deleted;
+        *commit.files.entry(path).or_default() += added + deleted;
+    }
+    commits
+}
 
 /// What the local clone says about one change, beyond what the source's API
 /// reports: its commits with patch ids, and facts from its diff.
@@ -640,6 +669,10 @@ pub struct CommitFacts {
     pub patch_id: Option<String>,
     pub additions: u64,
     pub deletions: u64,
+    /// Lines added and deleted, by the path the commit leaves each file at.
+    /// Binary files count none. Empty for merges.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1011,6 +1044,15 @@ mod tests {
             (facts.commits[1].additions, facts.commits[1].deletions),
             (0, 0)
         );
+        // Each commit's files, a renamed one at its new path.
+        assert_eq!(
+            facts.commits[0].files,
+            BTreeMap::from([("src/lib.rs".to_string(), 2)])
+        );
+        assert_eq!(
+            facts.commits[1].files,
+            BTreeMap::from([("models/b.rs".to_string(), 0)])
+        );
         let paths: Vec<(&str, Option<&str>)> = facts
             .files
             .iter()
@@ -1381,6 +1423,15 @@ pub fn gone() {}
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let facts = work.facts(1, &head, &base).unwrap().unwrap();
         assert_eq!(facts.commits[0].additions, 4);
+        // Even a newline in a path stays in it.
+        assert_eq!(
+            facts.commits[0].files,
+            BTreeMap::from([
+                ("caf\u{fffd}.txt".to_string(), 2),
+                ("new\nline.rs".to_string(), 1),
+                ("we\u{fffd}ird.rs".to_string(), 1),
+            ])
+        );
         let file = |path: &str| facts.files.iter().find(|f| f.path == path).unwrap();
         assert!(
             !file("caf\u{fffd}.txt").unparsed,

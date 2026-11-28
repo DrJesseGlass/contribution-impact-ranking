@@ -1,0 +1,352 @@
+//! `fixes` edges: the issues a change fixes, from the source's closing
+//! references and from what the change's title, body and commit headlines
+//! say.
+//!
+//! GitHub links an issue only when a closing keyword comes right before
+//! its number ("fixes #12"). Contributors also write "This fixes issue
+//! <url>", "Closes the kernel part of #3515", "Toward #3708", a heading
+//! "Related issues fixed with this PR" over a list of links, or the number
+//! in the title. A keyword within the sentence before a reference counts,
+//! unless the sentence negates it ("A fix for #3534 would not address
+//! it"). On Candle's open pull requests the text alone finds all 101 of
+//! GitHub's closing references, and 28 more edges to open issues, one of
+//! them wrong: a body that describes another pull request "addressing issue
+//! #3011". "Related issue: #N" is left out: as often as not the issue is
+//! context rather than the request the change implements.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::model::{Item, ItemRef};
+
+/// An issue a change fixes, and how that was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub issue: ItemRef,
+    pub how: How,
+}
+
+/// Strongest first: an issue found several ways keeps the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum How {
+    /// The source links the issue as closed by the change.
+    Closes,
+    /// The title names it.
+    Title,
+    /// A fixing keyword before it in the body.
+    Body,
+    /// A fixing keyword before it in a commit headline.
+    Commit,
+}
+
+/// How far after a keyword a reference may be, in bytes: "Closes the
+/// long-context divergence portion of #3515" is 40.
+const WINDOW: usize = 60;
+
+static KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|solve[sd]?|address(?:e[sd]|ing)?|towards?|part of|implement(?:s|ed|ing)?|requested)\b",
+    )
+    .unwrap()
+});
+
+/// Where a sentence ends: a stop, a semicolon, or a dash between words.
+static BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.?!;](?:\s|$)|\s-+\s|\x{2014}").unwrap());
+
+static NEGATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:not|never|no longer)\b|n't\b").unwrap());
+
+/// A Markdown heading.
+static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6}\s").unwrap());
+
+/// What may surround references on a line that only lists them.
+static LIST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[\s*+\-.,:;()\[\]]|issues?\b)*$").unwrap());
+
+/// Finds references to one repository's issues and pull requests.
+pub struct Finder {
+    repo: String,
+    reference: Regex,
+}
+
+impl Finder {
+    /// For `owner/name`.
+    pub fn new(repo: &str) -> Self {
+        let quoted = regex::escape(repo);
+        let reference = Regex::new(&format!(
+            r"(?:https?://github\.com/{quoted}/(?:issues|pull)/|(?P<full>\b{quoted})?#)(?P<number>\d+)\b"
+        ))
+        .unwrap();
+        Self {
+            repo: repo.to_string(),
+            reference,
+        }
+    }
+
+    /// The issues `item` fixes. References in its text count only when
+    /// `is_issue` says the number is an issue of this repository; closing
+    /// references from the source always count.
+    pub fn fixes(&self, item: &Item, is_issue: impl Fn(u64) -> bool) -> Vec<Fix> {
+        let mut found: BTreeMap<ItemRef, How> = BTreeMap::new();
+        let mut add = |issue: ItemRef, how: How| {
+            let kept = found.entry(issue).or_insert(how);
+            *kept = (*kept).min(how);
+        };
+        if let Some(change) = &item.change {
+            for issue in &change.closes {
+                add(issue.clone(), How::Closes);
+            }
+        }
+        let own = |number: u64| ItemRef {
+            repo: self.repo.clone(),
+            number,
+        };
+        let mut texts = vec![(How::Title, item.title.as_str())];
+        texts.push((How::Body, &item.body));
+        if let Some(change) = &item.change {
+            texts.extend(
+                change
+                    .commits
+                    .iter()
+                    .map(|c| (How::Commit, c.headline.as_str())),
+            );
+        }
+        for (how, text) in texts {
+            let numbers = match how {
+                How::Title => self.references(text).map(|(_, _, n)| n).collect(),
+                _ => self.fixed_in(text, how == How::Body),
+            };
+            for number in numbers {
+                if number != item.number && is_issue(number) {
+                    add(own(number), how);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(issue, how)| Fix { issue, how })
+            .collect()
+    }
+
+    /// References in `text`, as (start, end, number).
+    fn references<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize, u64)> + 'a {
+        self.reference.captures_iter(text).filter_map(move |c| {
+            let all = c.get(0)?;
+            // `#12` inside a word or path is something else.
+            let inside = text[..all.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '/');
+            if inside && c.name("full").is_none() && all.as_str().starts_with('#') {
+                return None;
+            }
+            let number = c.name("number")?.as_str().parse().ok()?;
+            Some((all.start(), all.end(), number))
+        })
+    }
+
+    /// The numbers `text` says are fixed: after a keyword in the same
+    /// sentence, or, with `sections`, listed under a heading or label that
+    /// has a keyword.
+    fn fixed_in(&self, text: &str, sections: bool) -> Vec<u64> {
+        let mut numbers = Vec::new();
+        let mut section_fixes = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let refs: Vec<(usize, usize, u64)> = self.references(line).collect();
+            let mut rest = String::new();
+            let mut at = 0;
+            for &(start, end, _) in &refs {
+                rest.push_str(&line[at..start]);
+                at = end;
+            }
+            rest.push_str(&line[at..]);
+            if sections && !refs.is_empty() && LIST.is_match(&rest) {
+                if section_fixes {
+                    numbers.extend(refs.iter().map(|&(_, _, n)| n));
+                }
+                continue;
+            }
+            let label = trimmed.trim_end_matches(['*', '_']).ends_with(':');
+            section_fixes = (HEADING.is_match(trimmed) || label) && says_fixed(trimmed);
+            for &(start, end, number) in &refs {
+                if fixed_by_keyword(line, start, end) {
+                    numbers.push(number);
+                }
+            }
+        }
+        numbers
+    }
+}
+
+/// Whether a keyword comes before the reference at `start..end` within
+/// its sentence, which doesn't negate it.
+fn fixed_by_keyword(line: &str, start: usize, end: usize) -> bool {
+    KEYWORD.find_iter(&line[..start]).any(|keyword| {
+        let gap = &line[keyword.end()..start];
+        if gap.len() > WINDOW || BREAK.is_match(gap) {
+            return false;
+        }
+        let from = BREAK
+            .find_iter(&line[..keyword.start()])
+            .last()
+            .map_or(0, |b| b.end());
+        let to = BREAK.find_at(line, end).map_or(line.len(), |b| b.start());
+        !NEGATION.is_match(&line[from..to])
+    })
+}
+
+/// Whether a heading or label says what follows is fixed.
+fn says_fixed(line: &str) -> bool {
+    KEYWORD.is_match(line) && !NEGATION.is_match(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Change, Commit, ItemKind, ItemState};
+
+    fn item(title: &str, body: &str, headlines: &[&str], closes: &[u64]) -> Item {
+        let at = "2026-01-01T00:00:00Z".parse().unwrap();
+        Item {
+            repo: "o/n".into(),
+            number: 100,
+            kind: ItemKind::Change,
+            url: "https://github.com/o/n/pull/100".into(),
+            title: title.into(),
+            body: body.into(),
+            author: None,
+            state: ItemState::Open,
+            state_reason: None,
+            created_at: at,
+            updated_at: at,
+            closed_at: None,
+            labels: Vec::new(),
+            thumbs_up: 0,
+            comment_count: 0,
+            change: Some(Change {
+                draft: false,
+                merged_at: None,
+                base_ref: "main".into(),
+                base_sha: String::new(),
+                head_ref: "pr".into(),
+                head_sha: String::new(),
+                head_repo: None,
+                additions: 0,
+                deletions: 0,
+                file_count: 0,
+                commit_count: 0,
+                files: Vec::new(),
+                commits: headlines
+                    .iter()
+                    .map(|headline| Commit {
+                        sha: String::new(),
+                        headline: headline.to_string(),
+                        author: None,
+                        authored_at: at,
+                    })
+                    .collect(),
+                closes: closes
+                    .iter()
+                    .map(|&number| ItemRef {
+                        repo: "o/n".into(),
+                        number,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    /// Every number below 90 is an issue.
+    fn fixed(item: &Item) -> Vec<(u64, How)> {
+        Finder::new("o/n")
+            .fixes(item, |n| n < 90)
+            .into_iter()
+            .map(|fix| (fix.issue.number, fix.how))
+            .collect()
+    }
+
+    fn in_body(body: &str) -> Vec<u64> {
+        fixed(&item("t", body, &[], &[]))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    #[test]
+    fn a_keyword_before_a_reference_in_its_sentence_fixes_it() {
+        assert_eq!(
+            in_body(
+                "Fixes #1. This fixes issue https://github.com/o/n/issues/2 and adds f16.\n\
+                 Closes the kernel-vendoring portion of #3.\n\
+                 Fix for o/n#4, and toward #5 and #6."
+            ),
+            [1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn a_reference_in_another_sentence_or_far_away_is_not_fixed() {
+        assert!(in_body("Fixes a crash in the loader. See #7 for details.").is_empty());
+        assert!(in_body("Fixes a crash; #7 is another one.").is_empty());
+        let far = format!("Fixes the {} in #7", "x".repeat(WINDOW));
+        assert!(in_body(&far).is_empty());
+    }
+
+    #[test]
+    fn a_negated_sentence_fixes_nothing() {
+        assert!(in_body("A fix for #8 would not address it.").is_empty());
+        assert!(in_body("This doesn't fix #8.").is_empty());
+        // The next sentence is not negated.
+        assert_eq!(in_body("Not a duplicate. Fixes #8."), [8]);
+    }
+
+    #[test]
+    fn a_heading_that_fixes_covers_the_list_under_it() {
+        let body = "## Related issues fixed with this PR\n\n\
+                    * https://github.com/o/n/issues/11\n\
+                    * #12\n\
+                    \n\
+                    The rest mentions #13.\n\
+                    - #14\n\
+                    ## Related Issues\n\
+                    - #15\n\
+                    **Part of:**\n\
+                    issue #16";
+        assert_eq!(in_body(body), [11, 12, 16]);
+    }
+
+    #[test]
+    fn the_title_names_what_it_fixes_and_commits_need_a_keyword() {
+        let found = fixed(&item(
+            "Fix RmsNorm backward (issue #21)",
+            "",
+            &["Fix #22", "Mention #23"],
+            &[24],
+        ));
+        assert_eq!(
+            found,
+            [(21, How::Title), (22, How::Commit), (24, How::Closes)]
+        );
+    }
+
+    #[test]
+    fn only_issues_count_and_the_strongest_way_is_kept() {
+        // #95 is a pull request; #31 is closed by the source and named in
+        // the body too.
+        let found = fixed(&item("t", "Fixes #95 and #31.", &[], &[31]));
+        assert_eq!(found, [(31, How::Closes)]);
+    }
+
+    #[test]
+    fn a_number_inside_a_word_or_path_is_no_reference() {
+        assert!(in_body("Fixes abc#41, x/#42, #43abc and other/repo#44.").is_empty());
+        assert!(in_body("Fixes https://github.com/o/n2/issues/45.").is_empty());
+    }
+}

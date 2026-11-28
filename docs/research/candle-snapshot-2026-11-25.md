@@ -485,3 +485,112 @@ cluster; #3216 overlaps #4059 through the softmax CPU kernel both edit.
 **Reading facts.** Items need both sides of each changed Rust file, read in
 one `git cat-file --batch` per PR. A cold read of all 467 heads took 17 s
 on 8 threads, and the facts cache grew to 1.5 MB.
+
+## Fixes, votes, effective size and risk (M1 step 6, 2026-11-28)
+
+**`fixes` edges.** GitHub links 101 closing references from open PRs, 93
+of them to open issues. Contributors also write "This fixes issue <url>",
+"Closes the kernel-vendoring portion of #3515", "Toward #3708",
+"huggingface/candle#975", a heading "Related issues fixed with this PR"
+over a list of links, or the number in the title. The rule: a fixing
+keyword (fix, close, resolve, solve, address, toward, part of, implement,
+requested) at most 60 characters before a reference in the same sentence,
+with no negation in that sentence; a keyword in a heading or a label
+covers the list of references under it; and any issue the title names.
+Measured on the 467 open PRs:
+
+| Check | Result |
+|---|---|
+| GitHub's closing references, found from the text alone | 101 of 101 |
+| Further edges to open issues | 28: 26 from bodies, 2 from titles, none from commit headlines |
+| Of those, wrong | 1: #3406 describes #3823 "addressing issue #3011" |
+| Votes inherited through GitHub's links | 40 |
+| Votes inherited through the further edges | 101 |
+| PRs that inherit votes | 25 |
+
+The two largest are the ones GitHub doesn't link: #3379 (wgpu) inherits
+#344's 37 through "fixes (#344)", and #4110 (Vulkan) inherits #1810's 35
+and #3985's 1 through its heading. #3469 and #3470 each inherit the model
+wishlist's 9 ("Requested in model wishlist #1177").
+
+Measured and dropped:
+
+- "reported": "Reported by @oetiker in #3863" is the bug being fixed, but
+  "Reported separately in #3603" is a known limitation left alone.
+- "Related issue: #N", about a dozen references: half are the request the
+  PR implements (the ONNX operator requests), half context ("Related:
+  #4063 (separate underflow in conv_transpose1d, not touched here)").
+- Negation only before the keyword: "A fix for #3534 would not address it"
+  negates after it, so the whole sentence is checked.
+
+Not reached: the most-voted issue, #346 (AMD support, 60), is named by
+neither ROCm PR (#3424, #3801), and the fused backward passes say "This
+was raised in #2168, #2977, and #3011", with no keyword. Both need
+matching by meaning. Age decay is left out too: the snapshot has thumbs-up
+counts, not when each was given.
+
+**Effective size.** Lines changed, weighted by class: tests and benches
+0.25, examples 0.5, docs 0.25, vendored flash-attention kernels and
+generated Python stubs 0, everything else 1. The median open PR is 83
+effective lines, the 90th percentile 1,111, and 251 of 467 are under 100.
+A stack head is sized by its own commits: #3668 is 338 effective lines
+(245 of source, 187 of examples) where its diff is 2,538, and #3684 is
+350. That needs line counts per file for every commit, which grew the git
+fixture from 924 KB to 1.4 MB, mostly for #4110's 287 commits. The review
+time uses 400 effective lines an hour, a first guess.
+
+**Risk.** Careful files, and how many open PRs change each:
+
+| File | PRs |
+|---|---|
+| `candle-core/src/backprop.rs` (autograd) | 25 |
+| `candle-core/src/*_backend/device.rs` (each backend's buffers) | 19 |
+| `candle-core/src/storage.rs` (device dispatch) | 16 |
+| `candle-core/src/device.rs` | 11 |
+| `candle-core/src/backend.rs` (the backend traits) | 9 |
+| `candle-core/src/variable.rs` | 2 |
+| A backend's `mod.rs`, where its ops are (left out) | 60 |
+
+Backends are end points, but every model runs on one, so their lines count
+as shared source: without that, 15 PRs that change one backend's kernels
+(#2648, a CPU kernel; #4030, a Metal one) were low risk. A careful file
+counts as shared source wherever it is, so a large change to a backend's
+`device.rs` isn't lowered for having no shared source.
+
+| Tier | PRs | Set by |
+|---|---|---|
+| High | 41 | A careful file (38); editing all three backends (6), 29 to 56 models (3) or 26 examples (1); a PR can have several |
+| Medium, lowered from high | 15 | Tests and at most 50 effective lines of shared source, e.g. the conv_transpose1d backward arm (#4079, #4082) |
+| Medium | 307 | Everything else |
+| Low | 104 | Edits at most one end point and no shared source (71); only infra (13); only adds models (11); only docs (9) |
+
+Medium is two thirds of the backlog, because L0 can't tell widely used
+shared code from rarely used: #3723's aarch64 kernel and a change to
+`Tensor::matmul` are both "shared source". The code graph (M2) gives that
+reach.
+
+The labeled set:
+
+| PR | Tier | Why | Effective size |
+|---|---|---|---|
+| #4137 | low | only infra | 6 |
+| #4060 | medium | 285 lines of shared source, tests | 299 |
+| #4059 | medium | 429 lines of shared source, tests | 487 |
+| #3741 | medium | 54 lines of shared source, no tests | 88 |
+| #3723 | medium | 439 lines of shared source, no tests | 439 |
+| #3722 | medium | 133 lines of shared source, tests | 133 |
+| #3684 | medium | 22 lines of shared source in its own commits, no tests | 350 |
+| #3682 | medium | 240 lines of shared source, no tests | 314 |
+| #3668 | medium | 65 lines of shared source in its own commits, tests | 338 |
+| #3667 | medium | 1,396 lines of shared source, tests | 1,491 |
+| #3666 | low | edits one model (`quantized_qwen3`) | 133 |
+| #3665 | medium | 611 lines of shared source, tests | 641 |
+| #3664 | medium | 218 lines of shared source, tests | 218 |
+| #3482 | medium | 301 lines of shared source, tests | 301 |
+| #3466 | medium | 844 lines of shared source (`candle-datasets`), tests | 844 |
+| #3458 | medium | edits a second end point, the stray `gemma4` model and example | 726 |
+| #3450 | medium | edits two other models and `candle-datasets` | 2,709 |
+| #3325 | medium | moves four models (`gemma`, `gemma2`, `gemma3`, `quantized_gemma3`) into a new `gemma` module, which edits each | 760 |
+
+The four backends (#3379, #3424, #3801, #3974) and the pinned-memory work
+(#3216) are high through `device.rs` and `storage.rs`.

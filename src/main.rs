@@ -6,11 +6,13 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use contribution_impact_ranking::classify::{Classification, Classifier, Touch};
 use contribution_impact_ranking::config::{Config, Repository};
+use contribution_impact_ranking::fixes::{Finder, How};
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::local;
 use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
 use contribution_impact_ranking::repo::{self, WorkClone};
+use contribution_impact_ranking::scores::{self, Own, Reason, Risk, Scorer, Size, Tier, Votes};
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
 use contribution_impact_ranking::workgraph::{self, Duplicate, Evidence, Stack, Work};
@@ -187,12 +189,14 @@ fn analyze(
     let mut store = Store::open(&db)?;
     let commit = repo::resolve_commit(repo_path, rev)?;
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
+    let scorer = Scorer::new(&config)?;
 
-    let changes: Vec<Item> = store
+    let (changes, issues): (Vec<Item>, Vec<Item>) = store
         .items(&repo)?
         .into_iter()
-        .filter(|item| item.kind == ItemKind::Change)
-        .collect();
+        .partition(|item| item.kind == ItemKind::Change);
+    let issues: HashMap<u64, &Item> = issues.iter().map(|issue| (issue.number, issue)).collect();
+    let finder = Finder::new(&repo);
     let shown = |item: &&Item| {
         if numbers.is_empty() {
             item.state == ItemState::Open
@@ -293,6 +297,8 @@ fn analyze(
 
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     let mut machine_tally: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
+    let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
     for &item in &items {
         let classification = classifier.classify_with(item, gathered.for_reach(item.number));
         let machines = gathered
@@ -301,6 +307,27 @@ fn analyze(
         for line in describe(&classifier, item, &classification, &machines) {
             println!("{line}");
         }
+        let own = Own::of(item, stacks.get(&item.number).copied());
+        let risk = scorer.risk(
+            &classifier,
+            &own,
+            &classification,
+            gathered.facts(item.number),
+        );
+        println!("       {}", describe_risk(&risk));
+        println!("       {}", describe_size(&scorer.size(&own), &own));
+        let fixes = finder.fixes(item, |number| issues.contains_key(&number));
+        let votes = scores::votes(item, &fixes, |issue| {
+            (issue.repo == repo)
+                .then(|| issues.get(&issue.number).copied())
+                .flatten()
+        });
+        println!("       {}", describe_votes(&votes, &repo));
+        *tiers.entry(risk.tier).or_default() += 1;
+        let open = votes.through.iter().filter(|i| i.votes.is_some());
+        fix_edges += open.clone().count();
+        found_in_text += open.filter(|i| i.how != How::Closes).count();
+        inheriting += usize::from(votes.inherited() > 0);
         if let Some(stack) = stacks.get(&item.number) {
             println!("       {}", describe_stack(stack));
         }
@@ -348,6 +375,16 @@ fn analyze(
     if !machine_tally.is_empty() {
         println!("machines: {}", machine_tally.join(", "));
     }
+    let tiers: Vec<String> = tiers
+        .iter()
+        .rev()
+        .map(|(tier, count)| format!("{} {count}", tier.name()))
+        .collect();
+    println!("risk: {}", tiers.join(", "));
+    println!(
+        "fixes: {fix_edges} edges to open issues, {found_in_text} of them found in titles, \
+         bodies and commits; {inheriting} pull requests inherit votes"
+    );
     // Series found among all open pull requests, holding one shown here.
     let series: Vec<String> = series
         .iter()
@@ -458,6 +495,109 @@ fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
         parts.insert(0, format!("they share {n} {commits}"));
     }
     parts.join("; ")
+}
+
+/// The risk tier and what set it.
+fn describe_risk(risk: &Risk) -> String {
+    let some = |paths: &[String]| match paths {
+        [one] => format!("careful file {one}"),
+        [a, b] => format!("careful files {a}, {b}"),
+        [a, b, rest @ ..] => format!("careful files {a}, {b} and {} more", rest.len()),
+        [] => String::new(),
+    };
+    let reasons: Vec<String> = risk
+        .reasons
+        .iter()
+        .map(|reason| match reason {
+            Reason::Careful(paths) => format!("changes {}", some(paths)),
+            Reason::Wide { kind, edited, of } => format!("edits {edited} of {of} {kind}"),
+            Reason::OnlyAdds(kind) => format!("only adds {kind}"),
+            Reason::OnlyTypes(names) => format!("only {}", names.join(" and ")),
+            Reason::Contained => "edits at most one end point".into(),
+        })
+        .collect();
+    let tier = if risk.lowered {
+        format!("{}, lowered from high", risk.tier.name())
+    } else {
+        risk.tier.name().to_string()
+    };
+    let lines = risk.shared_source.round();
+    let mut parts = vec![format!(
+        "{lines} line{} of shared source",
+        if lines == 1.0 { "" } else { "s" }
+    )];
+    parts.push(if risk.tests { "tests" } else { "no tests" }.into());
+    match reasons.is_empty() {
+        true => format!("risk {tier}: {}", parts.join(", ")),
+        false => format!("risk {tier}: {}; {}", reasons.join("; "), parts.join(", ")),
+    }
+}
+
+/// Effective size, the review time it suggests, and lines by class.
+fn describe_size(size: &Size, own: &Own) -> String {
+    let minutes = size.hours * 60.0;
+    let time = if minutes < 59.5 {
+        format!("{} min", minutes.round().max(1.0))
+    } else if size.hours < 9.95 {
+        format!("{:.1} h", size.hours)
+    } else {
+        format!("{:.0} h", size.hours)
+    };
+    let mut classes: Vec<String> = Vec::new();
+    if let Some((lines, _)) = size.classes.get(scores::SOURCE) {
+        classes.push(format!("{} {lines}", scores::SOURCE));
+    }
+    for (class, (lines, weight)) in &size.classes {
+        if *class != scores::SOURCE {
+            classes.push(format!("{class} {lines} at {weight}"));
+        }
+    }
+    let at_least = if own.partial { "at least " } else { "" };
+    let commits = if own.own_commits {
+        " in its own commits"
+    } else {
+        ""
+    };
+    let lines = format!(
+        "size {at_least}{:.0} effective lines{commits}, about {time}",
+        size.effective
+    );
+    match classes.is_empty() {
+        true => lines,
+        false => format!("{lines}: {}", classes.join(", ")),
+    }
+}
+
+/// Votes of its own and through the issues it fixes.
+fn describe_votes(votes: &Votes, repo: &str) -> String {
+    let fixes: Vec<String> = votes
+        .through
+        .iter()
+        .map(|inherited| {
+            let issue = &inherited.issue;
+            let mut text = if issue.repo == repo {
+                format!("#{}", issue.number)
+            } else {
+                format!("{}#{}", issue.repo, issue.number)
+            };
+            match inherited.votes {
+                Some(votes) => text.push_str(&format!(" +{votes}")),
+                None => text.push_str(" not open"),
+            }
+            match inherited.how {
+                How::Closes => {}
+                How::Title => text.push_str(" (title)"),
+                How::Body => text.push_str(" (body)"),
+                How::Commit => text.push_str(" (commit)"),
+            }
+            text
+        })
+        .collect();
+    let mut text = format!("votes {}: own {}", votes.total(), votes.own);
+    if !fixes.is_empty() {
+        text.push_str(&format!(", fixes {}", fixes.join(", ")));
+    }
+    text
 }
 
 /// What a stacked pull request is built on, and what it adds to that.
