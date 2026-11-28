@@ -94,14 +94,11 @@ pub fn tree_at(repo: &Path, commit: &str) -> Result<Tree> {
         repo,
         &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
     )?;
+    // A path that isn't UTF-8 is kept, lossily; no rule can name it.
     let files = out
         .split(|&b| b == 0)
         .filter(|name| !name.is_empty())
-        .map(|name| {
-            String::from_utf8(name.to_vec())
-                .with_context(|| format!("non-UTF-8 path in {commit}: {name:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|name| String::from_utf8_lossy(name).into_owned());
     Ok(Tree::from_files(files))
 }
 
@@ -164,6 +161,15 @@ impl WorkClone {
         std::fs::create_dir_all(&info)?;
         std::fs::write(info.join("attributes"), "*.rs diff=rust\n")?;
         let source = source.to_str().context("the clone's path is not UTF-8")?;
+        // git fetch skips a shallow clone's refs with only a warning, and
+        // copies their commits without the history merge bases need.
+        let shallow = git(Path::new(source), &["rev-parse", "--is-shallow-repository"])?;
+        if String::from_utf8_lossy(&shallow).trim() == "true" {
+            bail!(
+                "{source} is a shallow clone, without the history merge bases need; \
+                 run `git fetch --unshallow` in it"
+            );
+        }
         git(
             path,
             &[
@@ -305,8 +311,7 @@ impl WorkClone {
         let mut args: Vec<&str> = PINNED.to_vec();
         args.extend(["merge-base", rev, head]);
         let out = run(&self.path, &args)?;
-        // Exit 1 with no output: no common ancestor.
-        if out.status.code() == Some(1) && out.stdout.is_empty() {
+        if no_common_ancestor(&out) {
             return Ok(None);
         }
         if !out.status.success() {
@@ -353,7 +358,8 @@ impl WorkClone {
             range,
         ])?;
         let mut commits: Vec<CommitFacts> = Vec::new();
-        for line in String::from_utf8(out)?.lines() {
+        // Paths may be any bytes, and only the counts are read.
+        for line in String::from_utf8_lossy(&out).lines() {
             if let Some(header) = line.strip_prefix('\u{1}') {
                 let mut words = header.split(' ');
                 let sha = words.next().unwrap_or_default().to_string();
@@ -696,6 +702,12 @@ fn command(repo: &Path) -> Command {
     command
 }
 
+/// Whether `git merge-base` found no common ancestor: exit 1 with no output.
+/// A missing commit is an error, which some git versions also exit 1 for.
+fn no_common_ancestor(out: &Output) -> bool {
+    out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty()
+}
+
 /// git's stderr as a `: ...` suffix for an error message, or nothing.
 fn detail(stderr: &[u8]) -> String {
     match String::from_utf8_lossy(stderr).trim() {
@@ -979,6 +991,91 @@ mod tests {
             header_path(r#""a/caf\303\251.rs""#, "a/").as_deref(),
             Some("caf\u{e9}.rs")
         );
+    }
+
+    /// Runs git in `dir` with `input` on stdin, as `testing::git` does.
+    fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_read_lossily() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", "a\n");
+        let base = commit(&root, "base");
+        // macOS won't create such a file, so build the tree directly.
+        let blob = git_with_input(&root, &["hash-object", "-w", "--stdin"], b"x\ny\n");
+        let mut listing = git(&root, &["ls-tree", "main"]).into_bytes();
+        listing.extend_from_slice(format!("\n100644 blob {blob}\t").as_bytes());
+        listing.extend_from_slice(b"caf\xff.txt\n");
+        let tree = git_with_input(&root, &["mktree"], &listing);
+        let head = git(&root, &["commit-tree", &tree, "-p", &base, "-m", "add"]);
+        git(&root, &["update-ref", "refs/heads/pr", &head]);
+
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &base).unwrap().unwrap();
+        assert_eq!(facts.commits[0].additions, 2);
+        assert_eq!(facts.files[0].path, "caf\u{fffd}.txt");
+        let tree = tree_at(&root, &head).unwrap();
+        assert!(tree.entries().any(|path| path == "caf\u{fffd}.txt"));
+    }
+
+    #[test]
+    fn a_shallow_clone_is_refused() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full");
+        std::fs::create_dir_all(&full).unwrap();
+        git(&full, &["init", "-q", "-b", "main"]);
+        for n in 1..=3 {
+            write(&full, "a.txt", &format!("{n}\n"));
+            commit(&full, "change");
+        }
+        let url = format!("file://{}", full.display());
+        git(
+            dir.path(),
+            &["clone", "-q", "--depth", "1", &url, "shallow"],
+        );
+        let err = WorkClone::open(&dir.path().join("work.git"), &dir.path().join("shallow"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shallow clone"), "{err}");
+        assert!(WorkClone::open(&dir.path().join("work.git"), &full).is_ok());
+    }
+
+    #[test]
+    fn merge_base_failing_is_not_unrelated_history() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &[u8], stderr: &[u8]| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(no_common_ancestor(&out(1, b"", b"")));
+        assert!(!no_common_ancestor(&out(
+            1,
+            b"",
+            b"error: Could not read 3992"
+        )));
+        assert!(!no_common_ancestor(&out(0, b"3992\n", b"")));
+        assert!(!no_common_ancestor(&out(255, b"", b"")));
     }
 
     #[test]
