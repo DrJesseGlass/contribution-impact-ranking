@@ -599,3 +599,44 @@ The labeled set:
 
 The four backends (#3379, #3424, #3801, #3974) and the pinned-memory work
 (#3216) are high through `device.rs` and `storage.rs`.
+
+## Report and review order (M1 step 7, 2026-11-28)
+
+`report` writes the analysis of the 467 open PRs as `index.html` (827 KB),
+`report.csv` (118 KB) and `report.json` (1.7 MB), in a second once the facts
+are cached. Each lane lists its PRs in review order:
+
+| Lane | PRs | With votes | Drafts |
+|---|---|---|---|
+| Fast (low risk) | 102 | 14 | 8 |
+| Standard | 324 | 41 | 14 |
+| Careful (high risk) | 41 | 10 | 5 |
+
+No low-risk PR is a `cpu-perf` change, so `unbatched` moves none of them
+today.
+
+Within a lane the order is votes per hour of review. Most PRs have no votes,
+so most of each lane goes by review time, quick reviews first. At the top:
+
+- Fast: #3406, a one-line docs change with one vote (its own), then #3517
+  and #3506, each one vote, and #3506's cluster (#3518, #3914, #3551: three
+  Qwen3-VL mask and cache fixes) right after it.
+- Standard: #4053 and #3742, two CUDA kernel build fixes, each one vote and
+  a minute or two of review.
+- Careful: #3851 (a Metal buffer cap, one vote, 11 minutes) before #2745
+  (DeepSeek V3, 16 votes, 4.3 hours), which value per minute puts second.
+
+Where the M1 fixtures land:
+
+| Fixture | In the report |
+|---|---|
+| Fused backward passes | Cluster 21, at 111-115 of the standard lane, with the evidence for each pair |
+| conv_transpose1d pair | Cluster 31: #4150, #3836, #4082 and #4079 at 135-138 of the standard lane; #3920 and #3895, high risk, at 18 and 19 of the careful lane |
+| #3668 stack | At 274, right after #3665, #3667 and #3723 (#3667's duplicate); #3664 is at 246 on its own, and #3666, low risk, is in the fast lane. The row says "stacked on #3664, #3665, #3666, #3667: 8 commits of its own (3 merges), +293 -139" |
+| #3723 and #3667 | Duplicates (both add `vdot_laneq` and `par_chunks_mut`, the same change to `utils.rs`), and their overlap lists the three files both change |
+| #3458 stray edits | "model-add also changes 6 files: candle-transformers/src/models/gemma4 (5 files), candle-examples/examples/gemma4" |
+
+Eight titles have characters past ASCII (an ellipsis where GitHub cut a
+long commit subject, em dashes, word joiners around one title). The HTML
+writes them as character references and the JSON as `\u` escapes, so
+neither loses them; the CSV spells them in ASCII.

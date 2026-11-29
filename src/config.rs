@@ -38,6 +38,19 @@ pub struct Config {
     pub size: Size,
     #[serde(default)]
     pub risk: Risk,
+    #[serde(default)]
+    pub lanes: Lanes,
+}
+
+/// Review lanes. High risk goes to the careful lane, low risk to the fast
+/// lane, which is reviewed in batches, and the rest to the standard lane.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lanes {
+    /// Types never reviewed in a batch, so not in the fast lane: a
+    /// performance change needs measurements of its own.
+    #[serde(default)]
+    pub unbatched: Vec<String>,
 }
 
 /// Effective size: lines changed, each weighted by the class of its file.
@@ -373,6 +386,14 @@ impl Config {
                 ));
             }
         }
+        for (i, name) in self.lanes.unbatched.iter().enumerate() {
+            if !self.types.contains_key(name) {
+                problems.push(problem(
+                    format!("lanes.unbatched[{i}]"),
+                    format!("`{name}` is not a type"),
+                ));
+            }
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -690,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn size_and_risk_are_checked() {
+    fn size_risk_and_lanes_are_checked() {
         let problems = check(&format!(
             "{HEADER}
             [endpoints.models]
@@ -710,7 +731,9 @@ mod tests {
             careful = [\"core/src/backprop.rs\", \"core/src/device.rs\"]
             wide = 0
             low_types = [\"docs\", \"infra\"]
-            depended_on = [\"backends\"]"
+            depended_on = [\"backends\"]
+            [lanes]
+            unbatched = [\"perf\"]"
         ))
         .unwrap_err();
         assert_eq!(
@@ -724,6 +747,7 @@ mod tests {
                 "risk.wide",
                 "risk.low_types[1]",
                 "risk.depended_on[0]",
+                "lanes.unbatched[0]",
             ]
         );
         // Left out, they weigh nothing less than source and mark nothing.
@@ -735,6 +759,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.size.classes().count(), 0);
         assert_eq!((config.risk.wide, config.risk.small), (0.1, 50));
+        assert!(config.lanes.unbatched.is_empty());
     }
 
     #[test]

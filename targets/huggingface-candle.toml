@@ -270,3 +270,10 @@ small = 50
 low_types = ["infra", "docs"]
 # Every model runs on a backend.
 depended_on = ["backends"]
+
+# Review lanes (M1 step 7). High risk goes to the careful lane and low risk
+# to the fast lane, which is reviewed in batches; the rest is the standard
+# lane. A performance change is never batched, since it needs measurements
+# of its own, so a low-risk one goes to the standard lane.
+[lanes]
+unbatched = ["cpu-perf"]

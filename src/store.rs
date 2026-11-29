@@ -269,6 +269,23 @@ impl Store {
         watermark.map(|w| parse_time(&w)).transpose()
     }
 
+    /// When `repo` was last synced: the older of its kinds' last syncs, so
+    /// the snapshot is at least that fresh. `None` if it was never synced.
+    pub fn synced_at(&self, repo: &str) -> Result<Option<Timestamp>> {
+        // Compared as times: the text has as many fractional digits as it
+        // needs, so it doesn't sort.
+        let mut statement = self
+            .conn
+            .prepare("SELECT synced_at FROM sync WHERE repo = ?1")?;
+        let rows = statement.query_map(params![repo], |row| row.get::<_, String>(0))?;
+        let mut oldest: Option<Timestamp> = None;
+        for row in rows {
+            let synced = parse_time(&row?)?;
+            oldest = Some(oldest.map_or(synced, |o| o.min(synced)));
+        }
+        Ok(oldest)
+    }
+
     /// The state of every stored item of `kind`.
     pub fn states(&self, repo: &str, kind: ItemKind) -> Result<HashMap<u64, ItemState>> {
         let mut statement = self
@@ -613,15 +630,19 @@ mod tests {
         let mut store = Store::in_memory().unwrap();
         let repo = "huggingface/candle";
         assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), None);
+        assert_eq!(store.synced_at(repo).unwrap(), None);
 
         let mark: Timestamp = "2026-11-26T12:00:00Z".parse().unwrap();
         let (changes, issues): (Vec<Item>, Vec<Item>) =
             items.into_iter().partition(|i| i.kind == ItemKind::Change);
+        let before = Timestamp::now();
         store
             .save_sync(repo, ItemKind::Change, &changes, &[], Some(mark))
             .unwrap();
         assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
         assert_eq!(store.watermark(repo, ItemKind::Issue).unwrap(), None);
+        let synced = store.synced_at(repo).unwrap().unwrap();
+        assert!(before <= synced && synced <= Timestamp::now());
 
         store
             .save_sync(repo, ItemKind::Issue, &issues, &[], None)
@@ -652,6 +673,28 @@ mod tests {
             .unwrap();
         assert_eq!(files, 0);
         assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
+
+        // The snapshot is as fresh as its older kind, compared as times:
+        // text with fewer fractional digits in the same second sorts wrongly.
+        store
+            .save_sync(repo, ItemKind::Issue, &[], &[], Some(mark))
+            .unwrap();
+        for (kind, at) in [
+            (ItemKind::Change, "2026-11-27T01:07:37.6757Z"),
+            (ItemKind::Issue, "2026-11-27T01:07:37.675704Z"),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE sync SET synced_at = ?3 WHERE repo = ?1 AND kind = ?2",
+                    params![repo, text(&kind), at],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.synced_at(repo).unwrap(),
+            Some("2026-11-27T01:07:37.6757Z".parse().unwrap())
+        );
     }
 
     #[test]

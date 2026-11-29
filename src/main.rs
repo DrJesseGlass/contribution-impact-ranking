@@ -1,21 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use contribution_impact_ranking::classify::{Classification, Classifier, Touch};
+use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::config::{Config, Repository};
-use contribution_impact_ranking::fixes::{Finder, How};
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::local;
-use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
+use contribution_impact_ranking::model::{Item, ItemKind};
+use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::{self, WorkClone};
-use contribution_impact_ranking::scores::{self, Own, Reason, Risk, Scorer, Size, Tier, Votes};
+use contribution_impact_ranking::report::{self, Inputs, Report};
+use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
-use contribution_impact_ranking::workgraph::{self, Duplicate, Evidence, Stack, Work};
 use jiff::Timestamp;
 
 /// Ranks a GitHub repository's open pull requests and issues by impact.
@@ -132,6 +131,31 @@ enum Command {
         /// Only these pull requests, in any state. Defaults to every open one.
         numbers: Vec<u64>,
     },
+    /// Write the analysis of every open pull request as a static HTML page,
+    /// CSV and JSON.
+    ///
+    /// Compares and fetches like `analyze`. Each lane lists its pull
+    /// requests in review order, with the parts behind every score; the
+    /// page needs no server or network, and the JSON is what later views
+    /// read. Text from GitHub is escaped, so every file is ASCII.
+    Report {
+        /// The target's TOML file.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The directory to write index.html, report.csv and report.json
+        /// to. Defaults to data/<owner>-<name>-report.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -162,6 +186,13 @@ fn main() -> Result<ExitCode> {
             db,
             numbers,
         } => analyze(&target, &repo, &rev, db, &numbers),
+        Command::Report {
+            target,
+            repo,
+            rev,
+            db,
+            out,
+        } => write_report(&target, &repo, &rev, db, out),
     }
 }
 
@@ -172,13 +203,14 @@ fn default_db(repository: &Repository) -> PathBuf {
     ))
 }
 
-fn analyze(
+/// Builds the report `analyze` prints and `report` writes.
+fn build_report(
     target: &Path,
     repo_path: &Path,
     rev: &str,
     db: Option<PathBuf>,
     numbers: &[u64],
-) -> Result<ExitCode> {
+) -> Result<Report> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
     let repo = format!("{owner}/{name}");
@@ -190,32 +222,20 @@ fn analyze(
     let commit = repo::resolve_commit(repo_path, rev)?;
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
     let scorer = Scorer::new(&config)?;
-
-    let (changes, issues): (Vec<Item>, Vec<Item>) = store
-        .items(&repo)?
-        .into_iter()
-        .partition(|item| item.kind == ItemKind::Change);
-    let issues: HashMap<u64, &Item> = issues.iter().map(|issue| (issue.number, issue)).collect();
-    let finder = Finder::new(&repo);
-    let shown = |item: &&Item| {
-        if numbers.is_empty() {
-            item.state == ItemState::Open
-        } else {
-            numbers.contains(&item.number)
-        }
-    };
-    let mut items: Vec<&Item> = changes.iter().filter(shown).collect();
+    let items = store.items(&repo)?;
     for number in numbers {
-        if !items.iter().any(|item| item.number == *number) {
+        if !items
+            .iter()
+            .any(|item| item.kind == ItemKind::Change && item.number == *number)
+        {
             eprintln!(
                 "warning: #{number} is not a pull request in {}",
                 db.display()
             );
         }
     }
-    items.sort_by_key(|item| std::cmp::Reverse(item.number));
 
-    // Stacks are found among every open pull request, not just those shown.
+    // Edges are found among every open pull request, not just those shown.
     let work = WorkClone::open(&db.with_extension("git"), repo_path)?;
     if work.commit_of(&commit)?.is_none() {
         bail!(
@@ -223,17 +243,13 @@ fn analyze(
             repo_path.display()
         );
     }
-    let related: Vec<&Item> = changes
-        .iter()
-        .filter(|item| item.state == ItemState::Open || shown(item))
-        .collect();
     let gathered = local::gather(
         &work,
         &mut store,
         &repo,
         &format!("https://github.com/{repo}"),
         &commit,
-        &related,
+        &report::related(&items, numbers),
         |n| {
             eprintln!(
                 "fetching {n} pull request heads into {}",
@@ -241,468 +257,78 @@ fn analyze(
             )
         },
     )?;
-    for warning in gather_warnings(&gathered, rev) {
+    let report = Report::build(&Inputs {
+        repo: &repo,
+        rev,
+        commit: &commit,
+        synced_at: store.synced_at(&repo)?,
+        classifier: &classifier,
+        scorer: &scorer,
+        unbatched: &config.lanes.unbatched,
+        items: &items,
+        numbers,
+        gathered: &gathered,
+    });
+    for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    let stacks = workgraph::stacks(&gathered.facts);
-    let series = workgraph::series(&stacks);
-    let stacks: BTreeMap<u64, &Stack> = stacks.iter().map(|s| (s.number, s)).collect();
-    let mut tops: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for stack in stacks.values() {
-        for &base in &stack.bases {
-            tops.entry(base).or_default().push(stack.number);
-        }
-    }
-    let by_number: HashMap<u64, &Item> = related.iter().map(|item| (item.number, *item)).collect();
-    let works: Vec<Work> = gathered
-        .facts
-        .iter()
-        .map(|facts| {
-            let item = by_number[&facts.number];
-            Work {
-                facts,
-                title: &item.title,
-                closes: item.change.as_ref().map_or(&[], |change| &change.closes),
-            }
-        })
-        .collect();
-    let overlaps = workgraph::overlaps(&gathered.facts);
-    let duplicates = workgraph::duplicates(&works);
-    let clusters = workgraph::clusters(&duplicates);
-    let mut duplicates_of: BTreeMap<u64, Vec<(u64, &Duplicate)>> = BTreeMap::new();
-    for duplicate in &duplicates {
-        let (a, b) = duplicate.pair;
-        duplicates_of.entry(a).or_default().push((b, duplicate));
-        duplicates_of.entry(b).or_default().push((a, duplicate));
-    }
-    let mut overlapping: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    for overlap in &overlaps {
-        let (a, b) = overlap.pair;
-        overlapping.entry(a).or_default().insert(b);
-        overlapping.entry(b).or_default().insert(a);
-    }
+    Ok(report)
+}
 
-    println!(
-        "{repo}: {} pull requests, compared with {rev} ({})",
-        items.len(),
-        &commit[..12]
-    );
-    let counts: Vec<String> = classifier
-        .counts()
-        .iter()
-        .map(|(kind, count)| format!("{kind} {count}"))
-        .collect();
-    println!("end points: {}", counts.join(", "));
-    println!("reach: +N end points added, ~N edited\n");
-
-    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    let mut machine_tally: BTreeMap<String, usize> = BTreeMap::new();
-    let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
-    let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
-    for &item in &items {
-        let current = gathered.current(item.number);
-        let classification = classifier.classify_with(item, current);
-        let machines = gathered
-            .facts(item.number)
-            .map_or_else(Vec::new, |f| classifier.machines(f));
-        for line in describe(&classifier, item, &classification, &machines) {
-            println!("{line}");
-        }
-        // Scores are judged on the revision the classification is: a moved
-        // head's stack and facts describe a newer one, so they are left out
-        // and the snapshot's files stand.
-        let stack = stacks.get(&item.number).copied();
-        let own = Own::of(item, stack.filter(|_| current.is_some()));
-        let risk = scorer.risk(&classifier, &own, &classification, current);
-        println!("       {}", describe_risk(&risk));
-        println!("       {}", describe_size(&scorer.size(&own), &own));
-        let fixes = finder.fixes(item, |number| issues.contains_key(&number));
-        let votes = scores::votes(item, &fixes, |issue| {
-            (issue.repo == repo)
-                .then(|| issues.get(&issue.number).copied())
-                .flatten()
-        });
-        println!("       {}", describe_votes(&votes, &repo));
-        *tiers.entry(risk.tier).or_default() += 1;
-        let open = votes.through.iter().filter(|i| i.votes.is_some());
-        fix_edges += open.clone().count();
-        found_in_text += open.filter(|i| i.how != How::Closes).count();
-        inheriting += usize::from(votes.inherited() > 0);
-        if let Some(stack) = stacks.get(&item.number) {
-            println!("       {}", describe_stack(stack));
-        }
-        if let Some(tops) = tops.get(&item.number) {
-            println!("       base of {}", numbered(tops));
-        }
-        let mut others = overlapping.remove(&item.number).unwrap_or_default();
-        for &(other, duplicate) in duplicates_of.get(&item.number).into_iter().flatten() {
-            others.remove(&other);
-            println!(
-                "       duplicates #{other}: {}",
-                describe_duplicate(&duplicate.evidence, &repo)
-            );
-        }
-        if !others.is_empty() {
-            let others: Vec<u64> = others.into_iter().collect();
-            let shown = &others[..others.len().min(12)];
-            let more = match others.len() - shown.len() {
-                0 => String::new(),
-                n => format!(" and {n} more"),
-            };
-            println!("       overlaps {}{more}", numbered(shown));
-        }
-        for machine in machines {
-            *machine_tally.entry(machine).or_default() += 1;
-        }
-        let names = classification.types.iter().map(|t| t.name.clone());
-        let names: Vec<String> = names.collect();
-        if names.is_empty() {
-            *tally.entry("(none)".to_string()).or_default() += 1;
-        }
-        for name in names {
-            *tally.entry(name).or_default() += 1;
-        }
-    }
-    let tally: Vec<String> = tally
-        .iter()
-        .map(|(name, count)| format!("{name} {count}"))
-        .collect();
-    println!("\ntypes: {}", tally.join(", "));
-    let machine_tally: Vec<String> = machine_tally
-        .iter()
-        .map(|(name, count)| format!("{name} {count}"))
-        .collect();
-    if !machine_tally.is_empty() {
-        println!("machines: {}", machine_tally.join(", "));
-    }
-    let tiers: Vec<String> = tiers
-        .iter()
-        .rev()
-        .map(|(tier, count)| format!("{} {count}", tier.name()))
-        .collect();
-    println!("risk: {}", tiers.join(", "));
-    println!(
-        "fixes: {fix_edges} edges to open issues, {found_in_text} of them found in titles, \
-         bodies and commits; {inheriting} pull requests inherit votes"
-    );
-    // Series found among all open pull requests, holding one shown here.
-    let series: Vec<String> = series
-        .iter()
-        .filter(|s| s.iter().any(|n| items.iter().any(|item| item.number == *n)))
-        .map(|s| numbered(s))
-        .collect();
-    if !series.is_empty() {
-        println!("series: {}", series.join("; "));
-    }
-    println!(
-        "among the {} pull requests compared: {} overlapping pairs, \
-         {} duplicate pairs in {} clusters",
-        gathered.facts.len(),
-        overlaps.len(),
-        duplicates.len(),
-        clusters.len()
-    );
-    let clusters: Vec<String> = clusters
-        .iter()
-        .filter(|c| c.iter().any(|n| items.iter().any(|item| item.number == *n)))
-        .map(|c| numbered(c))
-        .collect();
-    if !clusters.is_empty() {
-        println!("clusters: {}", clusters.join("; "));
-    }
+fn analyze(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    numbers: &[u64],
+) -> Result<ExitCode> {
+    let report = build_report(target, repo_path, rev, db, numbers)?;
+    print!("{}", report::text(&report));
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `gather` could not do, one line each.
-fn gather_warnings(gathered: &local::Gathered, rev: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if let Some(error) = &gathered.fetch_error {
-        warnings.push(format!("fetching stopped: {error}"));
+fn write_report(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    out: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let report = build_report(target, repo_path, rev, db, &[])?;
+    let out = out.unwrap_or_else(|| {
+        let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));
+        PathBuf::from(format!("data/{owner}-{name}-report"))
+    });
+    std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+    let files = [
+        ("index.html", report::html(&report)),
+        ("report.csv", report::csv(&report)),
+        ("report.json", report.json()?),
+    ];
+    for (name, text) in &files {
+        let path = out.join(name);
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
-    if !gathered.unfetched.is_empty() {
-        warnings.push(format!(
-            "could not fetch the head of {}; they have no stacks or machines",
-            numbered(&gathered.unfetched)
-        ));
-    }
-    if !gathered.moved.is_empty() {
-        warnings.push(format!(
-            "{} moved since the snapshot; their stacks and machines are for the new head, \
-             and `snapshot` updates the rest",
-            numbered(&gathered.moved)
-        ));
-    }
-    if !gathered.unrelated.is_empty() {
-        warnings.push(format!(
-            "{} share no history with {rev}; they have no stacks or machines",
-            numbered(&gathered.unrelated)
-        ));
-    }
-    let unparsed = gathered.unparsed();
-    if !unparsed.is_empty() {
-        warnings.push(format!(
-            "{} have Rust files that don't parse; their items there are not compared",
-            numbered(&unparsed)
-        ));
-    }
-    warnings
-}
-
-/// `#1, #2, #3`.
-fn numbered(numbers: &[u64]) -> String {
-    let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
-    all.join(", ")
-}
-
-/// Why two pull requests look like the same work, briefly.
-fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
-    // The first two names, and how many more.
-    let some = |names: Vec<String>| match names.len() {
-        0..=2 => names.join(", "),
-        n => format!("{}, {} and {} more", names[0], names[1], n - 2),
-    };
-    let mut shared = None;
-    let mut issues = Vec::new();
-    let mut added = Vec::new();
-    let mut files = Vec::new();
-    let mut parts = Vec::new();
-    for found in evidence {
-        match found {
-            Evidence::SharedCommits(n) => shared = Some(*n),
-            Evidence::Closes(issue) if issue.repo == repo => {
-                issues.push(format!("#{}", issue.number))
-            }
-            Evidence::Closes(issue) => issues.push(format!("{}#{}", issue.repo, issue.number)),
-            Evidence::Adds(item) => added.push(item.item.clone()),
-            Evidence::SameChange(path) => files.push(path.clone()),
-            Evidence::Title { similarity, items } => parts.push(format!(
-                "alike titles ({similarity:.2}), both changing {}",
-                some(items.iter().map(|i| i.item.clone()).collect())
-            )),
-        }
-    }
-    if !files.is_empty() {
-        parts.insert(0, format!("the same change to {}", some(files)));
-    }
-    if !added.is_empty() {
-        parts.insert(0, format!("both add {}", some(added)));
-    }
-    if !issues.is_empty() {
-        parts.insert(0, format!("both close {}", issues.join(", ")));
-    }
-    if let Some(n) = shared {
-        let commits = if n == 1 { "commit" } else { "commits" };
-        parts.insert(0, format!("they share {n} {commits}"));
-    }
-    parts.join("; ")
-}
-
-/// The risk tier and what set it.
-fn describe_risk(risk: &Risk) -> String {
-    let some = |paths: &[String]| match paths {
-        [one] => format!("careful file {one}"),
-        [a, b] => format!("careful files {a}, {b}"),
-        [a, b, rest @ ..] => format!("careful files {a}, {b} and {} more", rest.len()),
-        [] => String::new(),
-    };
-    let reasons: Vec<String> = risk
-        .reasons
+    let lanes: Vec<String> = Lane::ALL
         .iter()
-        .map(|reason| match reason {
-            Reason::Careful(paths) => format!("changes {}", some(paths)),
-            Reason::Wide { kind, edited, of } => format!("edits {edited} of {of} {kind}"),
-            Reason::OnlyAdds(kind) => format!("only adds {kind}"),
-            Reason::OnlyTypes(names) => format!("only {}", names.join(" and ")),
-            Reason::Contained => "edits at most one end point".into(),
+        .map(|lane| {
+            let count = report.lanes.get(lane).map_or(0, Vec::len);
+            format!("{} {count}", lane.name())
         })
         .collect();
-    let tier = if risk.lowered {
-        format!("{}, lowered from high", risk.tier.name())
-    } else {
-        risk.tier.name().to_string()
-    };
-    let lines = risk.shared_source.round();
-    let mut parts = vec![format!(
-        "{lines} line{} of shared source",
-        if lines == 1.0 { "" } else { "s" }
-    )];
-    parts.push(if risk.tests { "tests" } else { "no tests" }.into());
-    match reasons.is_empty() {
-        true => format!("risk {tier}: {}", parts.join(", ")),
-        false => format!("risk {tier}: {}; {}", reasons.join("; "), parts.join(", ")),
-    }
-}
-
-/// Effective size, the review time it suggests, and lines by class.
-fn describe_size(size: &Size, own: &Own) -> String {
-    let minutes = size.hours * 60.0;
-    let time = if minutes < 59.5 {
-        format!("{} min", minutes.round().max(1.0))
-    } else if size.hours < 9.95 {
-        format!("{:.1} h", size.hours)
-    } else {
-        format!("{:.0} h", size.hours)
-    };
-    let mut classes: Vec<String> = Vec::new();
-    if let Some((lines, _)) = size.classes.get(scores::SOURCE) {
-        classes.push(format!("{} {lines}", scores::SOURCE));
-    }
-    for (class, (lines, weight)) in &size.classes {
-        if *class != scores::SOURCE {
-            classes.push(format!("{class} {lines} at {weight}"));
-        }
-    }
-    let at_least = if own.partial { "at least " } else { "" };
-    let commits = if own.own_commits {
-        " in its own commits"
-    } else {
-        ""
-    };
-    let lines = format!(
-        "size {at_least}{:.0} effective lines{commits}, about {time}",
-        size.effective
+    println!(
+        "{}: {} pull requests ({}), compared with {rev} ({})",
+        out.join("index.html").display(),
+        report.changes.len(),
+        lanes.join(", "),
+        &report.commit[..12]
     );
-    match classes.is_empty() {
-        true => lines,
-        false => format!("{lines}: {}", classes.join(", ")),
-    }
-}
-
-/// Votes of its own and through the issues it fixes.
-fn describe_votes(votes: &Votes, repo: &str) -> String {
-    let fixes: Vec<String> = votes
-        .through
+    let sizes: Vec<String> = files
         .iter()
-        .map(|inherited| {
-            let issue = &inherited.issue;
-            let mut text = if issue.repo == repo {
-                format!("#{}", issue.number)
-            } else {
-                format!("{}#{}", issue.repo, issue.number)
-            };
-            match inherited.votes {
-                Some(votes) => text.push_str(&format!(" +{votes}")),
-                None => text.push_str(" not open"),
-            }
-            match inherited.how {
-                How::Closes => {}
-                How::Title => text.push_str(" (title)"),
-                How::Body => text.push_str(" (body)"),
-                How::Commit => text.push_str(" (commit)"),
-            }
-            text
-        })
+        .map(|(name, text)| format!("{name} {} KB", text.len().div_ceil(1024)))
         .collect();
-    let mut text = format!("votes {}: own {}", votes.total(), votes.own);
-    if !fixes.is_empty() {
-        text.push_str(&format!(", fixes {}", fixes.join(", ")));
-    }
-    text
-}
-
-/// What a stacked pull request is built on, and what it adds to that.
-fn describe_stack(stack: &Stack) -> String {
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let merges = match stack.new_merges {
-        0 => String::new(),
-        n => format!(" ({n} merge{})", plural(n)),
-    };
-    format!(
-        "stacked on {}: {} commit{} of its own{merges}, +{} -{}",
-        numbered(&stack.bases),
-        stack.new_commits,
-        plural(stack.new_commits),
-        stack.additions,
-        stack.deletions
-    )
-}
-
-/// One line per pull request, plus one per type that also changes more.
-fn describe(
-    classifier: &Classifier,
-    item: &Item,
-    c: &Classification,
-    machines: &[String],
-) -> Vec<String> {
-    let types: Vec<&str> = c.types.iter().map(|t| t.name.as_str()).collect();
-    let mut types = if types.is_empty() {
-        "-".to_string()
-    } else {
-        types.join(", ")
-    };
-    if !machines.is_empty() {
-        types = format!("{types} [{}]", machines.join(", "));
-    }
-    let mut reach: Vec<String> = c
-        .reach
-        .endpoints
-        .keys()
-        .map(|kind| {
-            let added = c.reach.touching(kind, Touch::Adds).count();
-            let edited = c.reach.touching(kind, Touch::Edits).count();
-            let mut parts = vec![kind.to_string()];
-            if added > 0 {
-                parts.push(format!("+{added}"));
-            }
-            if edited > 0 {
-                parts.push(format!("~{edited}"));
-            }
-            parts.join(" ")
-        })
-        .collect();
-    if !c.reach.shared.is_empty() {
-        let n = c.reach.shared.len();
-        reach.push(format!("{n} shared file{}", if n == 1 { "" } else { "s" }));
-    }
-    if let Some(change) = &item.change
-        && (change.files.len() as u64) < change.file_count
-    {
-        // Types that need every file can't match, and reach is partial.
-        reach.push(format!(
-            "file list incomplete: {} of {}",
-            change.files.len(),
-            change.file_count
-        ));
-    }
-    let mut lines = vec![format!(
-        "#{:<5} {types:<32} {}",
-        item.number,
-        reach.join(", ")
-    )];
-    for t in c.types.iter().filter(|t| !t.also_changes.is_empty()) {
-        // Group by end point, and other files by top-level directory, so
-        // 40 files in one place read as one entry.
-        let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for path in &t.also_changes {
-            let label = match classifier.endpoint_of(path) {
-                Some((_, endpoint)) => endpoint.to_string(),
-                None => path.split('/').next().unwrap_or(path).to_string(),
-            };
-            groups.entry(label).or_default().push(path);
-        }
-        let mut groups: Vec<(String, Vec<&str>)> = groups.into_iter().collect();
-        groups.sort_by_key(|(_, paths)| std::cmp::Reverse(paths.len()));
-        let mut shown: Vec<String> = groups
-            .iter()
-            .take(6)
-            .map(|(label, paths)| match paths.as_slice() {
-                [only] if classifier.endpoint_of(only).is_none() => only.to_string(),
-                [_] => label.clone(),
-                _ => format!("{label} ({} files)", paths.len()),
-            })
-            .collect();
-        if groups.len() > 6 {
-            shown.push(format!("and {} more", groups.len() - 6));
-        }
-        lines.push(format!(
-            "       {} also changes {} file{}: {}",
-            t.name,
-            t.also_changes.len(),
-            if t.also_changes.len() == 1 { "" } else { "s" },
-            shown.join(", ")
-        ));
-    }
-    lines
+    println!("wrote {}", sizes.join(", "));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn record_facts(
@@ -748,7 +374,7 @@ fn record_facts(
             )
         },
     )?;
-    let warnings = gather_warnings(&gathered, rev);
+    let warnings = report::warnings(&gathered, rev);
     if !warnings.is_empty() {
         bail!(
             "the fixture's heads can't all be recorded; re-record {} first if they moved:\n  {}",

@@ -1,0 +1,466 @@
+//! The report: each change with its types, reach, scores and lane, and the
+//! edges between changes, built once from the snapshot and the work
+//! clone's facts. `analyze` prints it as text; `report` writes it as HTML,
+//! CSV and JSON. Every format shows the same parts, so a ranking can be
+//! explained from any of them.
+
+mod csv;
+mod html;
+mod text;
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::Result;
+use jiff::Timestamp;
+use serde::Serialize;
+
+use crate::classify::{Classifier, Touch};
+use crate::fixes::{Finder, How};
+use crate::fixtures::to_ascii_json;
+use crate::local::Gathered;
+use crate::model::{Item, ItemKind, ItemState};
+use crate::order::{self, Candidate, Lane};
+use crate::scores::{self, Own, Risk, Scorer, Size, Votes};
+use crate::workgraph::{self, Duplicate, Overlap, Stack, Work};
+
+pub use csv::csv;
+pub use html::html;
+pub use text::text;
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    /// `owner/name`.
+    pub repository: String,
+    /// The revision changes are compared with, as given, and its commit.
+    pub rev: String,
+    pub commit: String,
+    /// When the snapshot was last brought up to date.
+    pub synced_at: Option<Timestamp>,
+    /// End points of each kind at the commit.
+    pub endpoints: BTreeMap<String, usize>,
+    /// The changes reported, newest first.
+    pub changes: Vec<ChangeReport>,
+    /// Open issues a reported change fixes, by number.
+    pub issues: Vec<IssueReport>,
+    /// How many changes' facts were compared for the edges below. Edges
+    /// are found among every open change, not only the reported ones.
+    pub compared: usize,
+    pub stacks: Vec<Stack>,
+    pub series: Vec<Vec<u64>>,
+    pub overlaps: Vec<Overlap>,
+    pub duplicates: Vec<Duplicate>,
+    pub clusters: Vec<Vec<u64>>,
+    /// Each lane's reported changes, in review order.
+    pub lanes: BTreeMap<Lane, Vec<u64>>,
+    /// What couldn't be found out, one line each.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeReport {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: Option<String>,
+    pub draft: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub additions: u64,
+    pub deletions: u64,
+    /// The files the source lists, and how many the change has: fewer
+    /// listed makes reach partial.
+    pub files_listed: usize,
+    pub file_count: u64,
+    pub types: Vec<TypeReport>,
+    pub machines: Vec<String>,
+    /// By kind, the end points it adds and edits.
+    pub reach: BTreeMap<String, Touched>,
+    /// Changed files in no end point.
+    pub shared_files: Vec<String>,
+    pub size: Size,
+    /// Size and risk are of its own commits, for a stacked change.
+    pub own_commits: bool,
+    /// The source listed fewer files than it has, so size is a floor.
+    pub partial: bool,
+    pub risk: Risk,
+    pub votes: Votes,
+    pub lane: Lane,
+    /// Its place in its lane's review order, from 1.
+    pub rank: usize,
+    /// Its duplicate cluster, as an index into [`Report::clusters`].
+    pub cluster: Option<usize>,
+    /// Open changes stacked directly on it.
+    pub base_of: Vec<u64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Touched {
+    pub added: Vec<String>,
+    pub edited: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TypeReport {
+    pub name: String,
+    /// The end point kind it adds, for an `adds` type.
+    pub adds: Option<String>,
+    /// What else an `adds` type changes besides the addition, by end point
+    /// or else by top-level directory, the largest group first.
+    pub also_changes: Vec<Group>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Group {
+    pub label: String,
+    /// The label is an end point, not a directory.
+    pub endpoint: bool,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IssueReport {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub votes: u64,
+    /// The reported changes that fix it, and how each was found.
+    pub fixed_by: Vec<(u64, How)>,
+}
+
+/// What a report is built from.
+pub struct Inputs<'a> {
+    pub repo: &'a str,
+    pub rev: &'a str,
+    pub commit: &'a str,
+    pub synced_at: Option<Timestamp>,
+    pub classifier: &'a Classifier,
+    pub scorer: &'a Scorer,
+    /// Types never reviewed in a batch (`[lanes] unbatched`).
+    pub unbatched: &'a [String],
+    /// Every stored item of the repository, changes and issues.
+    pub items: &'a [Item],
+    /// The changes to report: these, in any state, or every open one.
+    pub numbers: &'a [u64],
+    /// Facts for [`related`] changes.
+    pub gathered: &'a Gathered,
+}
+
+/// Whether `item` is one of the changes to report.
+fn reported(item: &Item, numbers: &[u64]) -> bool {
+    item.kind == ItemKind::Change
+        && if numbers.is_empty() {
+            item.state == ItemState::Open
+        } else {
+            numbers.contains(&item.number)
+        }
+}
+
+/// The changes whose facts a report needs: every open one, since edges
+/// are found among them all, and the ones reported.
+pub fn related<'a>(items: &'a [Item], numbers: &[u64]) -> Vec<&'a Item> {
+    items
+        .iter()
+        .filter(|item| {
+            item.kind == ItemKind::Change
+                && (item.state == ItemState::Open || reported(item, numbers))
+        })
+        .collect()
+}
+
+impl Report {
+    pub fn build(inputs: &Inputs) -> Report {
+        let Inputs {
+            repo,
+            classifier,
+            scorer,
+            gathered,
+            ..
+        } = *inputs;
+        let mut shown: Vec<&Item> = inputs
+            .items
+            .iter()
+            .filter(|item| reported(item, inputs.numbers))
+            .collect();
+        shown.sort_by_key(|item| std::cmp::Reverse(item.number));
+        let issues: HashMap<u64, &Item> = inputs
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Issue)
+            .map(|issue| (issue.number, issue))
+            .collect();
+        let changes: HashMap<u64, &Item> = related(inputs.items, inputs.numbers)
+            .into_iter()
+            .map(|item| (item.number, item))
+            .collect();
+
+        let stacks = workgraph::stacks(&gathered.facts);
+        let series = workgraph::series(&stacks);
+        let works: Vec<Work> = gathered
+            .facts
+            .iter()
+            .filter_map(|facts| {
+                let item = changes.get(&facts.number)?;
+                Some(Work {
+                    facts,
+                    title: &item.title,
+                    closes: item.change.as_ref().map_or(&[], |change| &change.closes),
+                })
+            })
+            .collect();
+        let overlaps = workgraph::overlaps(&gathered.facts);
+        let duplicates = workgraph::duplicates(&works);
+        let clusters = workgraph::clusters(&duplicates);
+
+        let finder = Finder::new(repo);
+        let mut reports = Vec::new();
+        for item in shown {
+            let current = gathered.current(item.number);
+            let classification = classifier.classify_with(item, current);
+            let machines = gathered
+                .facts(item.number)
+                .map_or_else(Vec::new, |facts| classifier.machines(facts));
+            // Scores are judged on the revision the classification is: a
+            // moved head's stack and facts describe a newer one, so they are
+            // left out and the snapshot's files stand.
+            let stack = stacks.iter().find(|stack| stack.number == item.number);
+            let own = Own::of(item, stack.filter(|_| current.is_some()));
+            let risk = scorer.risk(classifier, &own, &classification, current);
+            let fixes = finder.fixes(item, |number| issues.contains_key(&number));
+            let votes = scores::votes(item, &fixes, |issue| {
+                (issue.repo == repo)
+                    .then(|| issues.get(&issue.number).copied())
+                    .flatten()
+            });
+            let mut reach: BTreeMap<String, Touched> = BTreeMap::new();
+            for (kind, endpoints) in &classification.reach.endpoints {
+                let touched = reach.entry(kind.clone()).or_default();
+                for (endpoint, touch) in endpoints {
+                    match touch {
+                        Touch::Adds => touched.added.push(endpoint.clone()),
+                        Touch::Edits => touched.edited.push(endpoint.clone()),
+                    }
+                }
+            }
+            let types = classification
+                .types
+                .iter()
+                .map(|t| TypeReport {
+                    name: t.name.clone(),
+                    adds: t.adds.clone(),
+                    also_changes: groups(classifier, &t.also_changes),
+                })
+                .collect();
+            let lane = order::lane(
+                risk.tier,
+                classification.types.iter().map(|t| t.name.as_str()),
+                inputs.unbatched,
+            );
+            let change = item.change.as_ref();
+            reports.push(ChangeReport {
+                number: item.number,
+                title: item.title.clone(),
+                url: item.url.clone(),
+                author: item.author.clone(),
+                draft: change.is_some_and(|c| c.draft),
+                created_at: item.created_at,
+                updated_at: item.updated_at,
+                additions: change.map_or(0, |c| c.additions),
+                deletions: change.map_or(0, |c| c.deletions),
+                files_listed: change.map_or(0, |c| c.files.len()),
+                file_count: change.map_or(0, |c| c.file_count),
+                types,
+                machines,
+                reach,
+                shared_files: classification.reach.shared.clone(),
+                size: scorer.size(&own),
+                own_commits: own.own_commits,
+                partial: own.partial,
+                risk,
+                votes,
+                lane,
+                rank: 0,
+                cluster: clusters.iter().position(|c| c.contains(&item.number)),
+                base_of: {
+                    let mut tops: Vec<u64> = stacks
+                        .iter()
+                        .filter(|stack| stack.bases.contains(&item.number))
+                        .map(|stack| stack.number)
+                        .collect();
+                    tops.sort_unstable();
+                    tops
+                },
+            });
+        }
+
+        let candidates: Vec<Candidate> = reports
+            .iter()
+            .map(|change| Candidate {
+                number: change.number,
+                lane: change.lane,
+                draft: change.draft,
+                votes: change.votes.total(),
+                hours: change.size.hours,
+                bases: stacks
+                    .iter()
+                    .find(|stack| stack.number == change.number)
+                    .map_or_else(Vec::new, |stack| stack.bases.clone()),
+                cluster: change.cluster,
+            })
+            .collect();
+        let lanes = order::review_order(&candidates);
+        for numbers in lanes.values() {
+            for (i, number) in numbers.iter().enumerate() {
+                if let Some(change) = reports.iter_mut().find(|c| c.number == *number) {
+                    change.rank = i + 1;
+                }
+            }
+        }
+
+        let mut fixed: BTreeMap<u64, Vec<(u64, How)>> = BTreeMap::new();
+        for change in &reports {
+            for inherited in &change.votes.through {
+                if inherited.issue.repo == repo && inherited.votes.is_some() {
+                    let by = fixed.entry(inherited.issue.number).or_default();
+                    by.push((change.number, inherited.how));
+                }
+            }
+        }
+        let issues = fixed
+            .into_iter()
+            .map(|(number, mut fixed_by)| {
+                let issue = issues[&number];
+                fixed_by.sort();
+                IssueReport {
+                    number,
+                    title: issue.title.clone(),
+                    url: issue.url.clone(),
+                    votes: issue.thumbs_up,
+                    fixed_by,
+                }
+            })
+            .collect();
+
+        Report {
+            repository: repo.to_string(),
+            rev: inputs.rev.to_string(),
+            commit: inputs.commit.to_string(),
+            synced_at: inputs.synced_at,
+            endpoints: classifier
+                .counts()
+                .into_iter()
+                .map(|(kind, count)| (kind.to_string(), count))
+                .collect(),
+            changes: reports,
+            issues,
+            compared: gathered.facts.len(),
+            stacks,
+            series,
+            overlaps,
+            duplicates,
+            clusters,
+            lanes,
+            warnings: warnings(gathered, inputs.rev),
+        }
+    }
+
+    pub fn change(&self, number: u64) -> Option<&ChangeReport> {
+        self.changes.iter().find(|change| change.number == number)
+    }
+
+    pub fn stack(&self, number: u64) -> Option<&Stack> {
+        self.stacks.iter().find(|stack| stack.number == number)
+    }
+
+    /// The changes `number` duplicates, each with why.
+    pub fn duplicates_of(&self, number: u64) -> impl Iterator<Item = (u64, &Duplicate)> {
+        self.duplicates
+            .iter()
+            .filter_map(move |duplicate| other(duplicate.pair, number).map(|o| (o, duplicate)))
+    }
+
+    /// The changes `number` overlaps, each with the items both change.
+    pub fn overlaps_of(&self, number: u64) -> impl Iterator<Item = (u64, &Overlap)> {
+        self.overlaps
+            .iter()
+            .filter_map(move |overlap| other(overlap.pair, number).map(|o| (o, overlap)))
+    }
+
+    /// The report as ASCII-only JSON: text from the source is escaped.
+    pub fn json(&self) -> Result<String> {
+        to_ascii_json(self)
+    }
+}
+
+/// The other member of `pair`, if `number` is one.
+fn other((a, b): (u64, u64), number: u64) -> Option<u64> {
+    match number {
+        _ if number == a => Some(b),
+        _ if number == b => Some(a),
+        _ => None,
+    }
+}
+
+/// `paths` grouped by end point, and other files by top-level directory, so
+/// that 40 files in one place read as one entry. The largest group first.
+fn groups(classifier: &Classifier, paths: &[String]) -> Vec<Group> {
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for path in paths {
+        let (label, endpoint) = match classifier.endpoint_of(path) {
+            Some((_, endpoint)) => (endpoint, true),
+            None => (path.split('/').next().unwrap_or(path), false),
+        };
+        groups
+            .entry(label.to_string())
+            .or_insert_with(|| Group {
+                label: label.to_string(),
+                endpoint,
+                paths: Vec::new(),
+            })
+            .paths
+            .push(path.clone());
+    }
+    let mut groups: Vec<Group> = groups.into_values().collect();
+    groups.sort_by_key(|group| std::cmp::Reverse(group.paths.len()));
+    groups
+}
+
+/// What `gather` could not do, one line each.
+pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(error) = &gathered.fetch_error {
+        warnings.push(format!("fetching stopped: {error}"));
+    }
+    if !gathered.unfetched.is_empty() {
+        warnings.push(format!(
+            "could not fetch the head of {}; they have no stacks or machines",
+            numbered(&gathered.unfetched)
+        ));
+    }
+    if !gathered.moved.is_empty() {
+        warnings.push(format!(
+            "{} moved since the snapshot; their stacks and machines are for the new head, \
+             and `snapshot` updates the rest",
+            numbered(&gathered.moved)
+        ));
+    }
+    if !gathered.unrelated.is_empty() {
+        warnings.push(format!(
+            "{} share no history with {rev}; they have no stacks or machines",
+            numbered(&gathered.unrelated)
+        ));
+    }
+    let unparsed = gathered.unparsed();
+    if !unparsed.is_empty() {
+        warnings.push(format!(
+            "{} have Rust files that don't parse; their items there are not compared",
+            numbered(&unparsed)
+        ));
+    }
+    warnings
+}
+
+/// `#1, #2, #3`.
+pub fn numbered(numbers: &[u64]) -> String {
+    let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    all.join(", ")
+}
