@@ -95,7 +95,7 @@ pub struct ChangeReport {
     pub base_of: Vec<u64>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Touched {
     pub added: Vec<String>,
     pub edited: Vec<String>,

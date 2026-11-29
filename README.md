@@ -33,8 +33,10 @@ into a work clone, machines and stacks (step 4; `record-facts` freezes those
 facts for tests), overlapping and duplicate PRs with their clusters
 (step 5), and for each PR its votes (its own and those of the issues it
 fixes), effective size and risk tier (step 6). `report` writes the same
-analysis as one static HTML page, with each lane in review order, plus CSV
-and JSON (step 7):
+analysis as one HTML page, with each lane in review order, plus CSV and JSON
+(step 7). The page also draws the work graph, the overlap of duplicate
+PRs, the dependency tree and each PR's reach, folded to fit one screen
+(step 8). It needs no server, so it can be opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \

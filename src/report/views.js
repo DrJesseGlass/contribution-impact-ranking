@@ -1,0 +1,815 @@
+// The report's views: the work graph, overlap, dependency tree and reach
+// map, drawn from the data in #views-data. What each view holds and folds
+// is decided in Rust (src/views.rs); this lays it out and draws it. A plain
+// script, not a module, so the page works opened from disk. Text from the
+// data only ever becomes text nodes, never markup.
+(function () {
+  'use strict';
+  const dataNode = document.getElementById('views-data');
+  const app = document.getElementById('views-app');
+  if (!dataNode || !app) return;
+  const V = JSON.parse(dataNode.textContent);
+
+  const VIEWS = [
+    ['graph', 'Work graph'],
+    ['overlap', 'Overlap'],
+    ['tree', 'Dependency tree'],
+    ['reach', 'Reach map'],
+  ];
+  const state = {
+    pr: null,
+    view: 'graph',
+    open: new Set(), // graph folds expanded
+    allGroups: false,
+    overlap: null,
+    region: null,
+    upset: new Set(), // UpSets with every intersection shown
+    tree: new Set(), // tree nodes with every child shown
+    code: new Set(), // reach map folds expanded
+  };
+
+  // Building elements.
+
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  function set(e, attrs) {
+    for (const k in attrs || {}) {
+      const v = attrs[k];
+      if (v == null || v === false) continue;
+      if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  function add(e, kids) {
+    for (const k of kids.flat(Infinity)) {
+      if (k == null || k === false) continue;
+      e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    }
+    return e;
+  }
+  function h(tag, attrs, ...kids) {
+    const e = document.createElement(tag);
+    set(e, attrs);
+    return add(e, kids);
+  }
+  function s(tag, attrs, ...kids) {
+    const e = document.createElementNS(SVGNS, tag);
+    set(e, attrs);
+    return add(e, kids);
+  }
+  // A focusable SVG element that acts like a button.
+  function clickable(e, label, act) {
+    set(e, { tabindex: 0, role: 'button', 'aria-label': label });
+    e.append(s('title', {}, label));
+    e.addEventListener('click', act);
+    e.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        act();
+      }
+    });
+    return e;
+  }
+
+  // Words.
+
+  const pr = (n) => V.prs[n];
+  const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+  const letter = (tier) => tier.charAt(0).toUpperCase();
+  const capital = (word) => word.charAt(0).toUpperCase() + word.slice(1);
+  const numbered = (ns) => ns.map((n) => '#' + n).join(', ');
+  function short(text, max) {
+    return text.length > max ? text.slice(0, max - 3) + '...' : text;
+  }
+  function lines(n) {
+    if (n >= 10000) return Math.round(n / 1000) + 'k lines';
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'k lines';
+    return plural(n, 'line');
+  }
+  function minutes(m) {
+    return m < 60 ? m + ' min' : (m / 60).toFixed(1) + ' h';
+  }
+  function and(words) {
+    if (words.length < 2) return words.join('');
+    return words.slice(0, -1).join(', ') + ' and ' + words[words.length - 1];
+  }
+  function types(d) {
+    if (!d.types.length) return 'no type';
+    return d.types[0] + (d.types.length > 1 ? ' +' + (d.types.length - 1) : '');
+  }
+  function badge(tier) {
+    return h('span', { class: 'tier ' + tier, title: tier + ' risk' }, h('b', {}, letter(tier)));
+  }
+
+  // Selection, kept in the URL.
+
+  function readHash() {
+    let hash = location.hash.slice(1);
+    try {
+      hash = decodeURIComponent(hash);
+    } catch (e) {
+      // Not percent-encoded as it should be: read it as it is.
+    }
+    const row = /^pr-(\d+)$/.exec(hash);
+    if (row) {
+      // A link to a table row: select it, and keep the row in view, since
+      // the views above it may change height.
+      if (pr(row[1])) {
+        select(Number(row[1]), false);
+        const target = document.getElementById(hash);
+        if (target) target.scrollIntoView();
+      }
+      return;
+    }
+    const params = new URLSearchParams(hash);
+    const view = params.get('view');
+    if (VIEWS.some((v) => v[0] === view)) state.view = view;
+    const n = Number(params.get('pr'));
+    if (n && pr(n)) select(n, false);
+    else render();
+  }
+  function writeHash() {
+    const parts = [];
+    if (state.pr) parts.push('pr=' + state.pr);
+    if (state.view !== 'graph') parts.push('view=' + state.view);
+    const hash = parts.length ? '#' + parts.join('&') : location.pathname + location.search;
+    history.replaceState(null, '', hash);
+  }
+  function select(n, write = true) {
+    state.pr = n;
+    state.overlap = null;
+    state.region = null;
+    revealGraph(n);
+    revealTree(n);
+    if (write) writeHash();
+    render();
+    const row = app.querySelector('.tree-box .row.selected');
+    const box = app.querySelector('.tree-box');
+    if (row && box) box.scrollTop = row.offsetTop - box.clientHeight / 2;
+  }
+  function showView(view) {
+    state.view = view;
+    writeHash();
+    render();
+  }
+
+  function render() {
+    const scroll = {};
+    for (const box of app.querySelectorAll('[data-scroll]')) scroll[box.dataset.scroll] = [box.scrollTop, box.scrollLeft];
+    app.hidden = false;
+    const panel = { graph: graphView, overlap: overlapView, tree: treeView, reach: reachView }[state.view];
+    const name = VIEWS.find((v) => v[0] === state.view)[1];
+    app.replaceChildren(
+      selection(),
+      h('div', { class: 'tabs', role: 'tablist' },
+        VIEWS.map(([id, label]) => h('button', {
+          type: 'button', role: 'tab', 'aria-selected': String(id === state.view),
+          onclick: () => showView(id),
+        }, label))),
+      h('div', { class: 'panel', role: 'tabpanel', 'aria-label': name }, panel()),
+    );
+    for (const box of app.querySelectorAll('[data-scroll]')) {
+      const at = scroll[box.dataset.scroll];
+      if (at) [box.scrollTop, box.scrollLeft] = at;
+    }
+  }
+
+  function selection() {
+    if (!state.pr) {
+      return h('p', { class: 'selection' },
+        'Select a pull request in any view, or link to one with #pr=NUMBER. ',
+        'The tables below hold the same facts.');
+    }
+    const d = pr(state.pr);
+    return h('p', { class: 'selection' },
+      badge(d.tier), ' ', h('a', { href: d.url }, '#' + state.pr), ' ', d.title,
+      h('small', {},
+        d.lane + ' lane, ' + d.rank + ' of ' + V.lanes[d.lane] + '; ' + d.tier + ' risk; ' +
+        plural(d.votes, 'vote') + '; ' + lines(d.lines) + ', about ' + minutes(d.minutes) +
+        ' to review; ',
+        h('a', { href: '#pr-' + state.pr }, 'row in the tables'), '; ',
+        h('button', {
+          type: 'button', class: 'link',
+          onclick: () => { state.pr = null; writeHash(); render(); },
+        }, 'clear')));
+  }
+
+  // 1. The work graph: groups of connected work, each laid out in layers
+  // from left to right, bases first and issues last.
+
+  const W = 176, H = 40, GX = 76, GY = 18, PAD = 12, GAP = 24;
+
+  function revealGraph(n) {
+    const id = 'pr-' + n;
+    V.graph.groups.forEach((g, i) => {
+      const node = g.nodes.find((x) => x.id === id);
+      if (!node) return;
+      if (i >= V.graph.shown) state.allGroups = true;
+      if (node.fold) state.open.add(node.fold);
+    });
+  }
+
+  function layout(group) {
+    const closed = new Set(group.folds.filter((f) => !state.open.has(f.id)).map((f) => f.id));
+    const rep = {};
+    const byId = {};
+    for (const n of group.nodes) {
+      byId[n.id] = n;
+      rep[n.id] = n.fold && closed.has(n.fold) ? n.fold : n.id;
+    }
+    const nodes = new Map();
+    for (const n of group.nodes) {
+      if (rep[n.id] === n.id) {
+        nodes.set(n.id, { id: n.id, kind: n.issue ? 'issue' : 'pr', number: n.number, cluster: n.cluster });
+      }
+    }
+    for (const f of group.folds) {
+      if (!closed.has(f.id)) continue;
+      const clusters = new Set(f.hides.map((id) => byId[id].cluster));
+      const cluster = clusters.size === 1 ? [...clusters][0] : null;
+      nodes.set(f.id, { id: f.id, kind: 'fold', fold: f, cluster: cluster });
+    }
+
+    // Edges between what is shown, through the folds.
+    const edges = [];
+    const seen = new Set();
+    const labels = {};
+    for (const e of group.edges) {
+      const a = rep[e.from], b = rep[e.to];
+      if (a === b || seen.has(a + ' ' + b)) continue;
+      seen.add(a + ' ' + b);
+      edges.push({ from: a, to: b, kind: e.kind });
+      if (e.label && nodes.get(b).kind === 'pr' && !(b in labels)) labels[b] = e.label;
+    }
+
+    // Layers: the longest path from a node with no base, broken off after
+    // as many passes as there are nodes in case bad data makes a cycle.
+    const layer = new Map([...nodes.keys()].map((id) => [id, 0]));
+    const flowing = edges.filter((e) => nodes.get(e.to).kind !== 'issue');
+    for (let pass = 0; pass < nodes.size; pass++) {
+      let moved = false;
+      for (const e of flowing) {
+        const l = layer.get(e.from) + 1;
+        if (l > layer.get(e.to) && l < nodes.size) {
+          layer.set(e.to, l);
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    const linked = (id) => edges.some((e) => e.from === id || e.to === id);
+    for (const [id, n] of nodes) {
+      if (n.kind !== 'fold' || n.cluster == null || linked(id)) continue;
+      const mates = [...nodes.values()].filter((m) => m !== n && m.cluster === n.cluster);
+      if (mates.length) layer.set(id, Math.min(...mates.map((m) => layer.get(m.id))));
+    }
+    let last = -1;
+    for (const [id, n] of nodes) if (n.kind !== 'issue') last = Math.max(last, layer.get(id));
+    for (const [id, n] of nodes) if (n.kind === 'issue') layer.set(id, last + 1);
+
+    // A long edge passes through a slot in each layer between its ends, so
+    // it is routed around the nodes there.
+    const segments = [];
+    let dummies = 0;
+    for (const e of edges) {
+      e.chain = [e.from];
+      for (let l = layer.get(e.from) + 1; l < layer.get(e.to); l++) {
+        const id = 'through-' + dummies++;
+        nodes.set(id, { id: id, kind: 'through', cluster: null, number: 0 });
+        layer.set(id, l);
+        e.chain.push(id);
+      }
+      e.chain.push(e.to);
+      for (let i = 1; i < e.chain.length; i++) segments.push([e.chain[i - 1], e.chain[i]]);
+    }
+
+    // Order within each layer: by the mean place of each node's neighbours,
+    // keeping a cluster's members together.
+    const columns = [];
+    for (const [id, l] of layer) (columns[l] = columns[l] || []).push(id);
+    for (let i = 0; i < columns.length; i++) columns[i] = columns[i] || [];
+    const key = (id) => {
+      const n = nodes.get(id);
+      return [n.cluster == null ? 1e9 : n.cluster, { pr: 0, issue: 0, fold: 1, through: 2 }[n.kind], n.number];
+    };
+    const cmp = (a, b) => {
+      const x = key(a), y = key(b);
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
+      return 0;
+    };
+    const together = (col) => {
+      const out = [];
+      const done = new Set();
+      for (const id of col) {
+        const c = nodes.get(id).cluster;
+        if (c == null) out.push(id);
+        else if (!done.has(c)) {
+          done.add(c);
+          for (const m of col) if (nodes.get(m).cluster === c) out.push(m);
+        }
+      }
+      col.splice(0, col.length, ...out);
+    };
+    const pos = new Map();
+    for (const col of columns) {
+      col.sort(cmp);
+      together(col);
+      col.forEach((id, i) => pos.set(id, i));
+    }
+    const neighbours = (id) => segments
+      .filter(([a, b]) => a === id || b === id)
+      .map(([a, b]) => (a === id ? b : a))
+      .filter((m) => layer.get(m) !== layer.get(id));
+    for (let sweep = 0; sweep < 4; sweep++) {
+      const order = sweep % 2 === 0 ? columns.slice(1) : columns.slice(0, -1).reverse();
+      for (const col of order) {
+        const bary = new Map(col.map((id) => {
+          const ns = neighbours(id);
+          return [id, ns.length ? ns.reduce((a, m) => a + pos.get(m), 0) / ns.length : pos.get(id)];
+        }));
+        col.sort((a, b) => bary.get(a) - bary.get(b) || cmp(a, b));
+        together(col);
+        col.forEach((id, i) => pos.set(id, i));
+      }
+    }
+
+    // Columns are centred on the tallest; a slot for an edge is short.
+    const size = (id) => (nodes.get(id).kind === 'through' ? 6 : H);
+    const heights = columns.map((col) => col.reduce((a, id) => a + size(id) + GY, -GY));
+    const tall = Math.max(...heights);
+    const at = new Map();
+    columns.forEach((col, l) => {
+      let y = PAD + (tall - heights[l]) / 2;
+      for (const id of col) {
+        at.set(id, { x: PAD + l * (W + GX), y: y });
+        y += size(id) + GY;
+      }
+    });
+    return {
+      nodes, edges, labels, at, layer,
+      w: 2 * PAD + columns.length * (W + GX) - GX,
+      h: 2 * PAD + tall,
+    };
+  }
+
+  function graphView() {
+    const groups = state.allGroups ? V.graph.groups : V.graph.groups.slice(0, V.graph.shown);
+    const laid = groups.map(layout);
+    const width = Math.max(640, app.clientWidth - 8);
+    let x = 0, y = 0, rowH = 0, right = 0;
+    const placed = [];
+    for (const g of laid) {
+      if (x > 0 && x + g.w > width) {
+        x = 0;
+        y += rowH + GAP;
+        rowH = 0;
+      }
+      placed.push({ g, x, y });
+      x += g.w + GAP;
+      right = Math.max(right, x - GAP);
+      rowH = Math.max(rowH, g.h);
+    }
+    const extras = [];
+    const hidden = V.graph.groups.slice(groups.length);
+    if (hidden.length) {
+      const prs = hidden.reduce((a, g) => a + g.prs, 0);
+      extras.push({
+        label: '... ' + plural(hidden.length, 'more group') + ' of connected work, ' + plural(prs, 'PR'),
+        act: () => { state.allGroups = true; render(); },
+      });
+    }
+    if (V.graph.independent) {
+      extras.push({
+        label: '... ' + plural(V.graph.independent, 'independent PR') + ', in the tables',
+        act: () => { const lane = document.getElementById('lane-fast'); if (lane) lane.scrollIntoView(); },
+      });
+    }
+    const EW = 330;
+    const extraY = placed.length ? y + rowH + GAP : 0;
+    const height = extras.length ? extraY + H : y + rowH;
+    const total = Math.max(right, extras.length * (EW + GAP) - GAP);
+
+    const svg = s('svg', {
+      class: 'graph', width: total, height: height, viewBox: '0 0 ' + total + ' ' + height,
+      role: 'group', 'aria-label': 'Work graph',
+    }, s('defs', {}, s('marker', {
+      id: 'arrow', viewBox: '0 0 10 10', refX: 10, refY: 5, markerWidth: 7, markerHeight: 7,
+      orient: 'auto-start-reverse',
+    }, s('path', { d: 'M0,0 L10,5 L0,10 z', class: 'arrowhead' }))));
+    for (const { g, x, y } of placed) svg.append(s('g', { transform: 'translate(' + x + ',' + y + ')' }, drawGroup(g)));
+    extras.forEach((e, i) => {
+      const node = s('g', { class: 'node fold', transform: 'translate(' + i * (EW + GAP) + ',' + extraY + ')' },
+        s('rect', { class: 'box', width: EW, height: H, rx: 5 }),
+        s('text', { x: EW / 2, y: H / 2 + 4, 'text-anchor': 'middle' }, e.label));
+      svg.append(clickable(node, e.label, e.act));
+    });
+
+    const anyOpen = state.open.size > 0 || state.allGroups;
+    return [
+      h('p', { class: 'note' },
+        'Solid arrows: stacked on, from base to head, labeled with the head\'s own commits. ',
+        'Dashed arrows: fixes, from a PR to an open issue, whose votes flow back to it. ',
+        'Dotted boxes: duplicate clusters. Dashed nodes are folded; click to expand. ',
+        anyOpen ? h('button', {
+          type: 'button', class: 'link',
+          onclick: () => { state.open.clear(); state.allGroups = false; render(); },
+        }, 'Fold all') : null),
+      h('div', { class: 'scrollbox', 'data-scroll': 'graph' }, svg),
+    ];
+  }
+
+  function drawGroup(L) {
+    const parts = [s('rect', { class: 'group', x: 0, y: 0, width: L.w, height: L.h, rx: 8 })];
+    // A box around a cluster's members in each layer: a cluster across
+    // layers would box other nodes in.
+    const boxes = new Map();
+    for (const [id, n] of L.nodes) {
+      if (n.cluster == null) continue;
+      const p = L.at.get(id);
+      const key = n.cluster + ' ' + L.layer.get(id);
+      const b = boxes.get(key) || { cluster: n.cluster, x0: p.x, y0: Infinity, y1: -Infinity };
+      b.y0 = Math.min(b.y0, p.y);
+      b.y1 = Math.max(b.y1, p.y + H);
+      boxes.set(key, b);
+    }
+    for (const b of boxes.values()) {
+      parts.push(s('rect', {
+        class: 'cluster', x: b.x0 - 6, y: b.y0 - 6, width: W + 12, height: b.y1 - b.y0 + 12, rx: 7,
+      }, s('title', {}, 'Cluster ' + (b.cluster + 1) + ': alike work')));
+    }
+    for (const e of L.edges) {
+      const points = e.chain.map((id) => L.at.get(id));
+      const a = points[0], b = points[points.length - 1];
+      let x = a.x + W, y = a.y + H / 2;
+      let d = 'M' + x + ',' + y;
+      const curve = (x2, y2) => {
+        const mx = (x + x2) / 2;
+        d += ' C' + mx + ',' + y + ' ' + mx + ',' + y2 + ' ' + x2 + ',' + y2;
+        x = x2;
+        y = y2;
+      };
+      if (b.x > x) {
+        for (const p of points.slice(1, -1)) {
+          curve(p.x, p.y + 3);
+          d += ' L' + (p.x + W) + ',' + y;
+          x = p.x + W;
+        }
+        curve(b.x - 1, b.y + H / 2);
+      } else {
+        // Into the same layer or back: a loop below, for a cycle.
+        d += ' C' + (x + 50) + ',' + (y + 70) + ' ' + (b.x - 50) + ',' + (b.y + H / 2 + 70) + ' ' + (b.x - 1) + ',' + (b.y + H / 2);
+      }
+      parts.push(s('path', { class: 'edge ' + e.kind, d: d, 'marker-end': 'url(#arrow)' }));
+    }
+    for (const id in L.labels) {
+      const p = L.at.get(id);
+      parts.push(s('text', { class: 'edge-label', x: p.x - 8, y: p.y - 3, 'text-anchor': 'end' }, L.labels[id]));
+    }
+    for (const [id, n] of L.nodes) if (n.kind !== 'through') parts.push(drawNode(n, L.at.get(id)));
+    return parts;
+  }
+
+  function drawNode(n, p) {
+    const selected = n.kind === 'pr' && n.number === state.pr;
+    const g = s('g', { class: 'node ' + n.kind + (selected ? ' selected' : ''), transform: 'translate(' + p.x + ',' + p.y + ')' });
+    g.append(s('rect', { class: 'box', width: W, height: H, rx: n.kind === 'issue' ? H / 2 : 5 }));
+    if (n.kind === 'pr') {
+      const d = pr(n.number);
+      add(g, [
+        s('rect', { class: 'badge ' + d.tier, x: 6, y: 5, width: 16, height: 16, rx: 3 }),
+        s('text', { class: 'badge-letter', x: 14, y: 17, 'text-anchor': 'middle' }, letter(d.tier)),
+        s('text', { class: 'strong', x: 28, y: 17 }, '#' + n.number + (d.draft ? ' draft' : '')),
+        d.votes ? s('text', { class: 'votes', x: W - 6, y: 17, 'text-anchor': 'end' }, plural(d.votes, 'vote')) : null,
+        s('text', { class: 'muted', x: 6, y: 33 }, short(lines(d.lines) + ', ' + types(d), 28)),
+      ]);
+      const label = '#' + n.number + ': ' + d.title + '. ' + d.tier + ' risk, ' + plural(d.votes, 'vote') + ', ' + lines(d.lines);
+      return clickable(g, label, () => select(n.number));
+    }
+    if (n.kind === 'issue') {
+      const d = V.issues[n.number];
+      add(g, [
+        s('text', { class: 'strong', x: 14, y: 17 }, 'Issue #' + n.number),
+        s('text', { class: 'votes', x: W - 14, y: 17, 'text-anchor': 'end' }, plural(d.votes, 'vote')),
+        s('text', { class: 'muted', x: 14, y: 33 }, short(d.title, 26)),
+      ]);
+      const label = 'Issue #' + n.number + ': ' + d.title + '. ' + plural(d.votes, 'vote');
+      return clickable(g, label, () => {
+        const row = document.getElementById('issue-' + n.number);
+        if (row) row.scrollIntoView({ block: 'center' });
+      });
+    }
+    g.append(s('text', { x: W / 2, y: H / 2 + 4, 'text-anchor': 'middle' }, short(n.fold.label, 28)));
+    return clickable(g, n.fold.label + ': expand', () => { state.open.add(n.fold.id); render(); });
+  }
+
+  // 2. Overlap: a Venn diagram for two or three PRs, an UpSet past that.
+
+  function overlapName(o) {
+    if (o.id.startsWith('cluster-')) return 'Cluster ' + o.id.slice(8) + ': ' + numbered(o.members);
+    const cluster = V.overlaps.find((c) => c.id.startsWith('cluster-') && o.members.every((m) => c.members.includes(m)));
+    return and(o.members.map((n) => '#' + n)) + (cluster ? ', in cluster ' + cluster.id.slice(8) : '');
+  }
+  function regionName(o, r) {
+    const ns = r.members.map((i) => '#' + o.members[i]);
+    if (ns.length === 1) return 'Only ' + ns[0];
+    if (ns.length === o.members.length && ns.length > 2) return 'All ' + ns.length;
+    return and(ns);
+  }
+  function chooseRegion(key) {
+    state.region = state.region === key ? null : key;
+    render();
+  }
+
+  function overlapView() {
+    if (!V.overlaps.length) return h('p', { class: 'note' }, 'No duplicate clusters.');
+    const mine = state.pr ? V.overlaps.filter((o) => o.members.includes(state.pr)) : [];
+    const o = V.overlaps.find((x) => x.id === state.overlap) || mine[0] || V.overlaps[0];
+    const option = (x) => h('option', { value: x.id, selected: x.id === o.id }, overlapName(x));
+    const others = V.overlaps.filter((x) => !mine.includes(x));
+    const picker = h('select', { onchange: (e) => { state.overlap = e.target.value; state.region = null; render(); } },
+      mine.length ? h('optgroup', { label: 'With #' + state.pr }, mine.map(option)) : null,
+      h('optgroup', { label: mine.length ? 'Others' : 'Clusters and the duplicate pairs in them' }, others.map(option)));
+    const members = o.members.map((n, i) => {
+      const d = pr(n);
+      return h('li', { class: o.circles.length ? 'set-key set-' + i : '' },
+        h('button', { type: 'button', class: 'link', onclick: () => select(n) }, '#' + n), ' ',
+        d ? d.title : '', h('small', { class: 'inline' }, ' ' + lines(o.lines[i]) + ' changed'));
+    });
+    const fixes = o.fixes.length
+      ? h('p', { class: 'note' }, (o.members.length === 2 ? 'Both fix ' : 'All fix ') + numbered(o.fixes) + '.')
+      : null;
+    return [
+      h('label', { class: 'pick' }, 'Show ', picker),
+      h('ul', { class: 'members' }, members),
+      fixes,
+      h('div', { class: 'scrollbox', 'data-scroll': 'overlap' }, o.circles.length ? venn(o) : upset(o)),
+      regionList(o),
+    ];
+  }
+
+  function venn(o) {
+    const c = o.circles;
+    const maxX = Math.max(...c.map((q) => q.x + q.r));
+    const maxY = Math.max(...c.map((q) => q.y + q.r));
+    const M = 56;
+    const k = Math.min(420 / maxX, 280 / maxY);
+    const C = c.map((q) => ({ x: M + q.x * k, y: M / 2 + q.y * k, r: q.r * k }));
+    const width = 2 * M + maxX * k, height = M + maxY * k;
+    const svg = s('svg', {
+      class: 'venn', width: width, height: height, viewBox: '0 0 ' + width + ' ' + height,
+      role: 'img', 'aria-label': 'Venn diagram of ' + numbered(o.members) + '; the list below has every region',
+    });
+    C.forEach((q, i) => svg.append(s('circle', { class: 'set set-' + i, cx: q.x, cy: q.y, r: q.r })));
+    // Each circle's name, outward from the middle of them all.
+    const cx = C.reduce((a, q) => a + q.x, 0) / C.length, cy = C.reduce((a, q) => a + q.y, 0) / C.length;
+    C.forEach((q, i) => {
+      let dx = q.x - cx, dy = q.y - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      [dx, dy] = len > 1 ? [dx / len, dy / len] : [0, -1];
+      const anchor = dx > 0.3 ? 'start' : dx < -0.3 ? 'end' : 'middle';
+      svg.append(s('text', {
+        class: 'strong', x: q.x + dx * (q.r + 6), y: Math.max(12, Math.min(height - 4, q.y + dy * (q.r + 6) + 4)), 'text-anchor': anchor,
+      }, '#' + o.members[i]));
+    });
+    // A label in each region, where it is widest.
+    const keyAt = (x, y) => C.map((q, i) => ((x - q.x) ** 2 + (y - q.y) ** 2 <= q.r ** 2 ? i : -1)).filter((i) => i >= 0).join(',');
+    const best = {};
+    for (let gx = 0; gx <= 100; gx++) {
+      for (let gy = 0; gy <= 70; gy++) {
+        const x = M + (maxX * k * gx) / 100, y = M / 2 + (maxY * k * gy) / 70;
+        const key = keyAt(x, y);
+        if (!key) continue;
+        const margin = Math.min(...C.map((q) => Math.abs(Math.hypot(x - q.x, y - q.y) - q.r)));
+        if (!best[key] || margin > best[key].m) best[key] = { x: x, y: y, m: margin };
+      }
+    }
+    for (const r of o.regions) {
+      const key = r.members.join(',');
+      const b = best[key];
+      if (!b) continue;
+      const label = regionName(o, r) + ': ' + plural(r.files.length, 'file');
+      svg.append(clickable(s('text', {
+        class: 'region' + (state.region === key ? ' chosen' : ''), x: b.x, y: b.y + 4, 'text-anchor': 'middle',
+      }, plural(r.files.length, 'file')), label, () => chooseRegion(key)));
+    }
+    return svg;
+  }
+
+  function upset(o) {
+    const regions = state.upset.has(o.id) ? o.regions : o.regions.slice(0, o.shown);
+    const n = o.members.length;
+    const LW = 150, CW = 32, RH = 24, TB = 110;
+    const most = Math.max(...regions.map((r) => r.files.length));
+    const files = o.members.map((_, i) => o.regions.filter((r) => r.members.includes(i)).reduce((a, r) => a + r.files.length, 0));
+    const width = LW + regions.length * CW + 8, height = TB + n * RH + 8;
+    const svg = s('svg', {
+      class: 'upset', width: width, height: height, viewBox: '0 0 ' + width + ' ' + height,
+      role: 'img', 'aria-label': 'UpSet plot of ' + numbered(o.members) + '; the list below has every intersection',
+    });
+    o.members.forEach((m, i) => {
+      const y = TB + i * RH;
+      if (i % 2 === 0) svg.append(s('rect', { class: 'row-bg', x: 0, y: y, width: width, height: RH }));
+      svg.append(s('text', { x: LW - 10, y: y + RH / 2 + 4, 'text-anchor': 'end' },
+        s('tspan', { class: 'strong' }, '#' + m), s('tspan', { class: 'muted' }, '  ' + plural(files[i], 'file'))));
+    });
+    regions.forEach((r, j) => {
+      const x = LW + j * CW + CW / 2;
+      const key = r.members.join(',');
+      const bh = ((TB - 30) * r.files.length) / most;
+      const column = s('g', {},
+        s('rect', { class: 'hit', x: x - CW / 2, y: 0, width: CW, height: height }),
+        s('rect', { class: 'bar' + (state.region === key ? ' chosen' : ''), x: x - 9, y: TB - 8 - bh, width: 18, height: bh }),
+        s('text', { class: 'muted', x: x, y: TB - 12 - bh, 'text-anchor': 'middle' }, r.files.length));
+      const on = r.members.map((i) => TB + i * RH + RH / 2);
+      if (on.length > 1) column.append(s('line', { class: 'dot-line', x1: x, x2: x, y1: Math.min(...on), y2: Math.max(...on) }));
+      for (let i = 0; i < n; i++) {
+        column.append(s('circle', { class: 'dot' + (r.members.includes(i) ? ' on' : ''), cx: x, cy: TB + i * RH + RH / 2, r: 6 }));
+      }
+      svg.append(clickable(column, regionName(o, r) + ': ' + plural(r.files.length, 'file'), () => chooseRegion(key)));
+    });
+    const parts = [svg];
+    if (o.folded && !state.upset.has(o.id)) {
+      parts.push(h('p', {}, h('button', {
+        type: 'button', class: 'fold', onclick: () => { state.upset.add(o.id); render(); },
+      }, o.folded)));
+    }
+    return parts;
+  }
+
+  // Every region, as a list: the diagrams' equivalent.
+  function regionList(o) {
+    const all = o.circles.length || state.upset.has(o.id) ? o.regions : o.regions.slice(0, o.shown);
+    return h('ul', { class: 'regions' }, all.map((r) => {
+      const key = r.members.join(',');
+      const chosen = state.region === key;
+      const word = r.members.length > 1 ? ' in common' : '';
+      const item = h('li', { class: chosen ? 'chosen' : '' }, h('button', {
+        type: 'button', class: 'link', 'aria-expanded': String(chosen), onclick: () => chooseRegion(key),
+      }, regionName(o, r) + ': ' + plural(r.files.length, 'file') + ', ' + lines(r.lines) + word));
+      if (chosen) {
+        item.append(h('ul', {}, r.files.map((f) => h('li', {},
+          h('code', {}, f.path), ' ',
+          h('small', { class: 'inline' }, r.members.map((m, i) => '#' + o.members[m] + ' ' + f.lines[i]).join(', ') + ' lines')))));
+        item.append(h('p', { class: 'note' }, 'Diffs: ', r.members.map((m, i) => [
+          i ? ', ' : '', h('a', { href: pr(o.members[m]).url + '/files' }, '#' + o.members[m]),
+        ])));
+      }
+      return item;
+    }));
+  }
+
+  // 3. The dependency tree: every PR once, by lane in review order.
+
+  function findPath(node, n) {
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i];
+      if (child.number === n) return [i];
+      const path = findPath(child, n);
+      if (path) return [i].concat(path);
+    }
+    return null;
+  }
+  function revealTree(n) {
+    for (const root of V.tree) {
+      const path = findPath(root, n);
+      if (!path) continue;
+      let node = root, key = 'lane-' + root.lane;
+      for (const i of path) {
+        if (i >= node.shown) state.tree.add(key);
+        node = node.children[i];
+        key = 'pr-' + node.number;
+      }
+      return;
+    }
+  }
+
+  function treeView() {
+    const box = h('div', { class: 'scrollbox tree-box', 'data-scroll': 'tree' });
+    for (const root of V.tree) {
+      box.append(h('h3', {}, capital(root.lane) + ' lane: ' + V.lanes[root.lane]));
+      box.append(h('ul', { class: 'tree', role: 'tree', 'aria-label': root.lane + ' lane' }, treeChildren(root, 'lane-' + root.lane)));
+    }
+    return [
+      h('p', { class: 'note' },
+        'Every PR once, by lane in review order. A PR sits under the base it is stacked on; one on ',
+        'several bases sits under the one reviewed last. Folds say what they hold; click to expand.'),
+      box,
+    ];
+  }
+  function treeChildren(node, key) {
+    const open = state.tree.has(key);
+    const kids = open ? node.children : node.children.slice(0, node.shown);
+    const items = kids.map(treeRow);
+    if (!open && node.folded) {
+      items.push(h('li', { role: 'none' }, h('button', {
+        type: 'button', class: 'fold', onclick: () => { state.tree.add(key); render(); },
+      }, node.folded)));
+    }
+    return items;
+  }
+  function treeRow(node) {
+    const n = node.number, d = pr(n);
+    const meta = [d.lane + ' ' + d.rank];
+    if (d.votes) meta.push(plural(d.votes, 'vote'));
+    if (node.also_on.length) meta.push('also on ' + numbered(node.also_on));
+    if (d.draft) meta.push('draft');
+    const li = h('li', { role: 'treeitem', 'aria-selected': String(n === state.pr) },
+      h('button', { type: 'button', class: 'row' + (n === state.pr ? ' selected' : ''), onclick: () => select(n) },
+        badge(d.tier), h('span', { class: 'strong' }, '#' + n), h('span', { class: 'title' }, d.title),
+        d.fixes.map((i) => h('span', { class: 'tag' }, 'fixes #' + i)),
+        h('span', { class: 'meta' }, meta.join(', '))));
+    if (node.children.length) li.append(h('ul', { role: 'group' }, treeChildren(node, 'pr-' + n)));
+    return li;
+  }
+
+  // 4. The reach map: the code as crate, directory and end point, with a
+  // PR's end points marked and the rest folded.
+
+  function leaves(node) {
+    return node.path ? [node] : node.children.flatMap(leaves);
+  }
+  function kindOf(list) {
+    const kinds = new Set(list.map((l) => l.kind));
+    return kinds.size === 1 ? [...kinds][0] : 'end points';
+  }
+  // The base tree's end points, and those the PR adds.
+  function codeTree(added) {
+    const roots = JSON.parse(JSON.stringify(V.code));
+    for (const [path, kind] of added) {
+      const i = path.indexOf('/');
+      const top = i < 0 ? path : path.slice(0, i), rest = i < 0 ? '' : path.slice(i + 1);
+      const j = rest.lastIndexOf('/');
+      const dir = j < 0 ? '' : rest.slice(0, j), name = j < 0 ? rest || top : rest.slice(j + 1);
+      let crate = roots.find((r) => !r.path && r.name === top);
+      if (!crate) roots.push(crate = { name: top, path: null, kind: null, children: [] });
+      let parent = crate;
+      if (dir) {
+        parent = crate.children.find((c) => !c.path && c.name === dir);
+        if (!parent) crate.children.push(parent = { name: dir, path: null, kind: null, children: [] });
+      }
+      if (!parent.children.some((c) => c.path === path)) parent.children.push({ name: name, path: path, kind: kind, children: [] });
+    }
+    return roots;
+  }
+
+  function reachView() {
+    const d = state.pr ? pr(state.pr) : null;
+    const added = new Map(), edited = new Map();
+    if (d) {
+      for (const kind in d.reach) {
+        for (const p of d.reach[kind].added) added.set(p, kind);
+        for (const p of d.reach[kind].edited) edited.set(p, kind);
+      }
+    }
+    const mark = (path) => (added.has(path) ? '+' : edited.has(path) ? '~' : '');
+    const parts = [];
+    if (!d) {
+      parts.push(h('p', { class: 'note' }, 'Select a pull request to mark the end points it adds (+) and edits (~).'));
+    } else {
+      let text = '#' + state.pr + ' adds ' + plural(added.size, 'end point') + ' and edits ' + edited.size;
+      if (d.shared) text += ', and changes ' + plural(d.shared, 'shared file') + ' in no end point';
+      parts.push(h('p', { class: 'note' }, text + '. Untouched parts of the code are folded.'));
+    }
+    const untouched = d ? 'untouched ' : '';
+    function draw(node, key) {
+      if (node.path) {
+        const m = mark(node.path);
+        return h('li', { class: m ? 'marked' : '' }, h('span', { class: 'mark' }, m), ' ', node.name,
+          h('small', { class: 'inline' }, ' ' + node.kind + (m === '+' ? ', added' : m === '~' ? ', edited' : '')));
+      }
+      const all = leaves(node);
+      const marked = all.filter((l) => mark(l.path));
+      const open = state.code.has(key);
+      const expand = () => { state.code.add(key); render(); };
+      if (!marked.length && !open) {
+        return h('li', {}, h('span', { class: 'dir' }, node.name), ' ',
+          h('button', { type: 'button', class: 'fold', onclick: expand }, '... ' + all.length + ' ' + untouched + kindOf(all)));
+      }
+      const kids = [];
+      const rest = [];
+      for (const child of node.children) {
+        if (child.path && !open && !mark(child.path)) rest.push(child);
+        else kids.push(draw(child, key + '/' + child.name));
+      }
+      if (rest.length) {
+        kids.push(h('li', {}, h('button', { type: 'button', class: 'fold', onclick: expand }, '... ' + rest.length + ' ' + untouched + kindOf(rest))));
+      }
+      return h('li', {}, h('span', { class: 'dir' }, node.name),
+        h('small', { class: 'inline' }, ' ' + kindOf(all) + ' ' + marked.length + '/' + all.length), h('ul', {}, kids));
+    }
+    const tree = codeTree(added);
+    parts.push(h('div', { class: 'scrollbox', 'data-scroll': 'reach' },
+      h('ul', { class: 'tree code' }, tree.map((c) => draw(c, c.name)))));
+    if (state.code.size) {
+      parts.push(h('p', {}, h('button', { type: 'button', class: 'link', onclick: () => { state.code.clear(); render(); } }, 'Fold all')));
+    }
+    return parts;
+  }
+
+  window.addEventListener('hashchange', readHash);
+  let resized = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resized);
+    resized = setTimeout(() => { if (state.view === 'graph') render(); }, 150);
+  });
+  readHash();
+})();

@@ -640,3 +640,60 @@ Eight titles have characters past ASCII (an ellipsis where GitHub cut a
 long commit subject, em dashes, word joiners around one title). The HTML
 writes them as character references and the JSON as `\u` escapes, so
 neither loses them; the CSV spells them in ASCII.
+
+## Views (M1 step 8, 2026-11-29)
+
+The report's page now draws four views from the same 467 open PRs: the
+work graph, overlap, dependency tree and reach map. Each one is folded to
+about a screen by default.
+
+**Work graph.** 195 PRs and 107 open issues have an edge: a stack, or a
+`fixes` edge to an open issue. Together with duplicate clusters they form
+111 connected groups:
+
+- 65 groups are one PR fixing one issue;
+- the largest group has 9 PRs;
+- 272 PRs have no edge at all.
+
+Folded, the graph shows the six largest groups in 40 nodes, then "... 105
+more groups of connected work" and "... 272 independent PRs". Each fold
+expands in place. In the first six:
+
+- the conv_transpose1d work (7 PRs, 4 issues), with #3895 stacked on
+  #3911 ("+7 commits");
+- the fused backward passes (6 PRs with #3406, 3 issues);
+- the #3668 stack: four edges, each "+8 commits", from #3664 to #3667,
+  with #3723 folded into its cluster with #3667 and #3668.
+
+The #3682 to #3684 stack ("+6 commits") is in the seventh group, one click
+away.
+
+**Overlap.** 92 views: one per cluster (36), and one per duplicate pair
+inside a larger cluster.
+
+- The fused-backward cluster is an UpSet of five. Its first intersection is
+  `ops.rs`, which all five change, then `layer_norm.rs` (#3526 and #4059).
+- The conv_transpose1d cluster is an UpSet of six. Its pair #4079 and #4082
+  is a two-set Venn of `backprop.rs`, `cpu_backend/mod.rs` and
+  `conv_tests.rs`, both closing #4064.
+- #3667 and #3723 are a Venn of `quantized/mod.rs`, `neon.rs` and
+  `utils.rs`.
+
+**Dependency tree.** Folded, it shows the first five roots of each lane and
+a fold: "+98 more" (fast), "+319 more, 1 high risk" (standard), "+35 more,
+35 high risk" (careful). #3668 sits under #3667, the base reviewed last,
+"also on #3664, #3665, #3666".
+
+**Reach map.** The base tree's 237 end points (backends 3, examples 111,
+models 123) fold into one line a crate until a PR is selected. Then only
+the directories it reaches open: #3458 marks `gemma4` edited and
+`qwen3-embedding` and `quantized_qwen3_embed.rs` added, with "... 110
+untouched examples" and "... 122 untouched models" folded.
+
+**Size and speed.** `index.html` grows from 827 KB to 1.46 MB:
+
+- 605 KB is the views' data, embedded so the page opens from disk;
+- 319 KB of that is the overlap views' file lists, most of them from the
+  large backend PRs (#3419, #4110) in a cluster and its pairs.
+
+Writing the report still takes about a second from cached facts.
