@@ -335,7 +335,9 @@ holds ("+319 more, 1 high risk").
 
 **4. Reach map.** The code as a tree: crate, directory, end point. A
 selected PR marks the end points it adds (+) and edits (~); from M2, also
-those it reaches through references. Untouched subtrees fold ("... 117
+those it reaches through references. End points the base tree lacks, those
+the PR adds and those it edits that the base has since removed or renamed,
+are placed in the tree for it. Untouched subtrees fold ("... 117
 untouched models"), so a PR's blast radius reads at a glance: "models 58/123"
 is 58 marked leaves in an otherwise folded tree.
 
@@ -506,7 +508,7 @@ they are not tests.
 | 5 (done) | `items`: changed and added Rust items from `syn`; per-file change fingerprints; `overlaps`, `duplicates` with evidence, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap. Measured 2026-11-27 on 467 open PRs: 2,366 Rust files parsed, none failing; 1,620 overlapping pairs and 79 duplicate pairs in 36 clusters; reading every head's facts took 17 s on 8 threads |
 | 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 324 medium (15 lowered from high) and 102 low; #3668 is 338 effective lines in its own commits |
 | 7 (done) | `order`: lanes and review order; `report`: one report for `analyze` and for static HTML, CSV and JSON | The report shows every M1 fixture. Measured 2026-11-28 on 467 open PRs: fast lane 102, standard 324, careful 41; the fused-backward cluster at 111-115 of the standard lane, #3668 at 274 right after its bases, the conv_transpose1d cluster at 135-138; `index.html` 827 KB, `report.csv` 118 KB, `report.json` 1.7 MB, written in a second from cached facts |
-| 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.46 MB, 605 KB of it the views' data, written in a second from cached facts |
+| 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.48 MB, 630 KB of it the views' data, written in a second from cached facts |
 
 ### M4: Hugging Face repositories
 

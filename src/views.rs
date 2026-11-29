@@ -52,11 +52,17 @@ impl Views {
     /// The views of `report`. `items` gives each change's files, and
     /// `classifier` the end points of the base tree.
     pub fn build(report: &Report, items: &[Item], classifier: &Classifier) -> Views {
+        let listed: BTreeSet<&str> = classifier
+            .endpoints()
+            .into_values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
         Views {
             prs: report
                 .changes
                 .iter()
-                .map(|c| (c.number, Pr::of(c, report)))
+                .map(|c| (c.number, Pr::of(c, report, &listed)))
                 .collect(),
             issues: report
                 .issues
@@ -124,10 +130,42 @@ pub struct Pr {
     pub fixes: Vec<u64>,
     /// Changed files in no end point.
     pub shared: usize,
+    /// End points it adds or edits that the base tree lacks, placed for the
+    /// reach map: those it adds, and those it edits that the base has
+    /// since removed or renamed.
+    pub unlisted: Vec<Placed>,
+}
+
+/// An end point placed in the code tree: its crate, its directory there
+/// (empty for one at the crate's top), and its leaf.
+#[derive(Debug, Serialize)]
+pub struct Placed {
+    pub top: String,
+    pub dir: String,
+    pub leaf: CodeNode,
+}
+
+impl Placed {
+    fn of(path: &str, kind: &str) -> Placed {
+        let (top, rest) = path.split_once('/').unwrap_or((path, ""));
+        let (dir, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+        let name = if name.is_empty() { top } else { name };
+        Placed {
+            top: top.to_string(),
+            dir: dir.to_string(),
+            leaf: CodeNode {
+                name: name.to_string(),
+                path: Some(path.to_string()),
+                kind: Some(kind.to_string()),
+                children: Vec::new(),
+            },
+        }
+    }
 }
 
 impl Pr {
-    fn of(change: &ChangeReport, report: &Report) -> Pr {
+    /// `listed` holds the end points of the base tree.
+    fn of(change: &ChangeReport, report: &Report, listed: &BTreeSet<&str>) -> Pr {
         Pr {
             title: change.title.clone(),
             url: change.url.clone(),
@@ -148,6 +186,17 @@ impl Pr {
                 .map(|i| i.issue.number)
                 .collect(),
             shared: change.shared_files.len(),
+            unlisted: change
+                .reach
+                .iter()
+                .flat_map(|(kind, t)| {
+                    t.added
+                        .iter()
+                        .chain(&t.edited)
+                        .filter(|path| !listed.contains(path.as_str()))
+                        .map(move |path| Placed::of(path, kind))
+                })
+                .collect(),
         }
     }
 }
@@ -1092,20 +1141,13 @@ fn code(classifier: &Classifier) -> Vec<CodeNode> {
     let mut crates: BTreeMap<String, BTreeMap<String, Vec<CodeNode>>> = BTreeMap::new();
     for (kind, endpoints) in classifier.endpoints() {
         for path in endpoints {
-            let (top, rest) = path.split_once('/').unwrap_or((path.as_str(), ""));
-            let (dir, name) = rest.rsplit_once('/').unwrap_or(("", rest));
-            let name = if name.is_empty() { top } else { name };
+            let Placed { top, dir, leaf } = Placed::of(path, kind);
             crates
-                .entry(top.to_string())
+                .entry(top)
                 .or_default()
-                .entry(dir.to_string())
+                .entry(dir)
                 .or_default()
-                .push(CodeNode {
-                    name: name.to_string(),
-                    path: Some(path.clone()),
-                    kind: Some(kind.to_string()),
-                    children: Vec::new(),
-                });
+                .push(leaf);
         }
     }
     crates
@@ -1482,6 +1524,45 @@ mod tests {
     }
 
     #[test]
+    fn end_points_the_base_tree_lacks_are_placed_for_the_reach_map() {
+        let mut changed = change(1, 0, 0, Tier::Medium);
+        changed.reach.insert(
+            "models".into(),
+            Touched {
+                added: vec!["m/src/models/new.rs".into()],
+                // `gone` was removed from the base after the PR was opened.
+                edited: vec!["m/src/models/gone".into(), "m/src/models/llama.rs".into()],
+            },
+        );
+        changed.reach.insert(
+            "tools".into(),
+            Touched {
+                added: vec!["cli".into()],
+                edited: Vec::new(),
+            },
+        );
+        let report = report(vec![changed], Vec::new(), Vec::new());
+        let listed = BTreeSet::from(["m/src/models/llama.rs"]);
+        let pr = Pr::of(&report.changes[0], &report, &listed);
+        let placed: Vec<(&str, &str, &str, &str)> = pr
+            .unlisted
+            .iter()
+            .map(|p| {
+                let kind = p.leaf.kind.as_deref().unwrap();
+                (p.top.as_str(), p.dir.as_str(), p.leaf.name.as_str(), kind)
+            })
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ("m", "src/models", "new.rs", "models"),
+                ("m", "src/models", "gone", "models"),
+                ("cli", "", "cli", "tools"),
+            ]
+        );
+    }
+
+    #[test]
     fn script_json_cannot_end_the_script() {
         let mut changes = vec![change(1, 0, 0, Tier::Low)];
         changes[0].title = "</script><b>&amp; caf\u{e9}".into();
@@ -1490,7 +1571,7 @@ mod tests {
             prs: report
                 .changes
                 .iter()
-                .map(|c| (c.number, Pr::of(c, &report)))
+                .map(|c| (c.number, Pr::of(c, &report, &BTreeSet::new())))
                 .collect(),
             issues: BTreeMap::new(),
             lanes: BTreeMap::new(),

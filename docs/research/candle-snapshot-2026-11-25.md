@@ -690,9 +690,9 @@ the directories it reaches open: #3458 marks `gemma4` edited and
 `qwen3-embedding` and `quantized_qwen3_embed.rs` added, with "... 110
 untouched examples" and "... 122 untouched models" folded.
 
-**Size and speed.** `index.html` grows from 827 KB to 1.46 MB:
+**Size and speed.** `index.html` grows from 827 KB to 1.48 MB:
 
-- 605 KB is the views' data, embedded so the page opens from disk;
+- 630 KB is the views' data, embedded so the page opens from disk;
 - 319 KB of that is the overlap views' file lists, most of them from the
   large backend PRs (#3419, #4110) in a cluster and its pairs.
 

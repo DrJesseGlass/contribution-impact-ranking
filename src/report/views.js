@@ -734,14 +734,11 @@
     const kinds = new Set(list.map((l) => l.kind));
     return kinds.size === 1 ? [...kinds][0] : 'end points';
   }
-  // The base tree's end points, and those the PR adds.
-  function codeTree(added) {
+  // The base tree's end points, and those the PR touches that it lacks,
+  // placed in Rust.
+  function codeTree(d) {
     const roots = JSON.parse(JSON.stringify(V.code));
-    for (const [path, kind] of added) {
-      const i = path.indexOf('/');
-      const top = i < 0 ? path : path.slice(0, i), rest = i < 0 ? '' : path.slice(i + 1);
-      const j = rest.lastIndexOf('/');
-      const dir = j < 0 ? '' : rest.slice(0, j), name = j < 0 ? rest || top : rest.slice(j + 1);
+    for (const { top, dir, leaf } of d ? d.unlisted : []) {
       let crate = roots.find((r) => !r.path && r.name === top);
       if (!crate) roots.push(crate = { name: top, path: null, kind: null, children: [] });
       let parent = crate;
@@ -749,7 +746,7 @@
         parent = crate.children.find((c) => !c.path && c.name === dir);
         if (!parent) crate.children.push(parent = { name: dir, path: null, kind: null, children: [] });
       }
-      if (!parent.children.some((c) => c.path === path)) parent.children.push({ name: name, path: path, kind: kind, children: [] });
+      if (!parent.children.some((c) => c.path === leaf.path)) parent.children.push(leaf);
     }
     return roots;
   }
@@ -799,7 +796,7 @@
       return h('li', {}, h('span', { class: 'dir' }, node.name),
         h('small', { class: 'inline' }, ' ' + kindOf(all) + ' ' + marked.length + '/' + all.length), h('ul', {}, kids));
     }
-    const tree = codeTree(added);
+    const tree = codeTree(d);
     parts.push(h('div', { class: 'scrollbox', 'data-scroll': 'reach' },
       h('ul', { class: 'tree code' }, tree.map((c) => draw(c, c.name)))));
     if (state.code.size) {
