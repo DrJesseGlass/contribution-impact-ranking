@@ -211,7 +211,7 @@ fn build_report(
     rev: &str,
     db: Option<PathBuf>,
     numbers: &[u64],
-) -> Result<(Report, Views)> {
+) -> Result<Built> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
     let repo = format!("{owner}/{name}");
@@ -273,8 +273,18 @@ fn build_report(
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    let views = Views::build(&report, &items, &classifier);
-    Ok((report, views))
+    Ok(Built {
+        report,
+        items,
+        classifier,
+    })
+}
+
+/// A report, and what it was built from that its views need.
+struct Built {
+    report: Report,
+    items: Vec<Item>,
+    classifier: Classifier,
 }
 
 fn analyze(
@@ -284,7 +294,7 @@ fn analyze(
     db: Option<PathBuf>,
     numbers: &[u64],
 ) -> Result<ExitCode> {
-    let (report, _) = build_report(target, repo_path, rev, db, numbers)?;
+    let report = build_report(target, repo_path, rev, db, numbers)?.report;
     print!("{}", report::text(&report));
     Ok(ExitCode::SUCCESS)
 }
@@ -296,7 +306,12 @@ fn write_report(
     db: Option<PathBuf>,
     out: Option<PathBuf>,
 ) -> Result<ExitCode> {
-    let (report, views) = build_report(target, repo_path, rev, db, &[])?;
+    let Built {
+        report,
+        items,
+        classifier,
+    } = build_report(target, repo_path, rev, db, &[])?;
+    let views = Views::build(&report, &items, &classifier);
     let out = out.unwrap_or_else(|| {
         let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));
         PathBuf::from(format!("data/{owner}-{name}-report"))

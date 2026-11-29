@@ -378,9 +378,12 @@
       });
     }
     if (V.graph.independent) {
+      // They open the tables at the first lane that holds one.
+      const linked = new Set(V.graph.groups.flatMap((g) => g.nodes.filter((n) => !n.issue).map((n) => n.number)));
+      const lane = Object.keys(V.lanes).find((l) => Object.keys(V.prs).some((n) => V.prs[n].lane === l && !linked.has(Number(n))));
       extras.push({
         label: '... ' + plural(V.graph.independent, 'independent PR') + ', in the tables',
-        act: () => { const lane = document.getElementById('lane-fast'); if (lane) lane.scrollIntoView(); },
+        act: () => { const table = document.getElementById('lane-' + lane); if (table) table.scrollIntoView(); },
       });
     }
     const EW = 330;

@@ -30,7 +30,7 @@ pub const CHAIN: usize = 3;
 pub const WIDE: usize = 5;
 /// Tree levels shown below a lane before deeper ones fold.
 pub const DEPTH: usize = 3;
-/// UpSet intersections shown before the smaller ones fold.
+/// UpSet intersections shown before the rest fold.
 pub const INTERSECTIONS: usize = 10;
 
 #[derive(Debug, Serialize)]
@@ -70,11 +70,7 @@ impl Views {
                     (i.number, issue)
                 })
                 .collect(),
-            lanes: report
-                .lanes
-                .iter()
-                .map(|(lane, n)| (*lane, n.len()))
-                .collect(),
+            lanes: lanes(report),
             graph: graph(report),
             overlaps: overlaps(report, items),
             tree: tree(report),
@@ -161,6 +157,15 @@ pub struct Issue {
     pub title: String,
     pub url: String,
     pub votes: u64,
+}
+
+/// How many PRs each lane holds, an empty lane too: the report only has
+/// the lanes some PR is in.
+fn lanes(report: &Report) -> BTreeMap<Lane, usize> {
+    Lane::ALL
+        .iter()
+        .map(|&lane| (lane, report.lanes.get(&lane).map_or(0, Vec::len)))
+        .collect()
 }
 
 // The work graph.
@@ -500,7 +505,13 @@ fn fold_group(report: &Report, group: &mut GraphGroup) {
             .filter(|id| !hidden(group, id))
             .collect()
     };
-    for node in group.nodes.clone() {
+    let ids: Vec<String> = group.nodes.iter().map(|n| n.id.clone()).collect();
+    for id in ids {
+        // A node already folded is drawn as its fold, with nothing of its
+        // own to fold.
+        let Some(node) = group.node(&id).filter(|n| n.fold.is_none()).cloned() else {
+            continue;
+        };
         let mut kids = children(group, &node);
         if kids.len() <= WIDE {
             continue;
@@ -509,7 +520,40 @@ fn fold_group(report: &Report, group: &mut GraphGroup) {
             let number = group.node(id).map_or(0, |n| n.number);
             report.change(number).map(value)
         });
-        let rest: Vec<String> = kids.split_off(WIDE);
+        let mut rest: Vec<String> = kids.split_off(WIDE);
+        // What is stacked only on the folded PRs folds with them, as a
+        // tree's fold holds the subtrees under it.
+        loop {
+            let under: BTreeSet<String> = group
+                .edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Stacked && rest.contains(&e.from))
+                .map(|e| e.to.clone())
+                .filter(|to| !rest.contains(to) && !hidden(group, to))
+                .filter(|to| {
+                    group
+                        .edges
+                        .iter()
+                        .filter(|e| e.kind == EdgeKind::Stacked && &e.to == to)
+                        .all(|e| rest.contains(&e.from) || hidden(group, &e.from))
+                })
+                .collect();
+            if under.is_empty() {
+                break;
+            }
+            rest.extend(under);
+        }
+        // So does the fold of a node folded here, made before it was.
+        let owned: Vec<String> = rest.iter().map(|id| format!("more-{id}")).collect();
+        let mut absorbed = Vec::new();
+        group.folds.retain(|fold| {
+            let mine = owned.contains(&fold.id);
+            if mine {
+                absorbed.extend(fold.hides.iter().cloned());
+            }
+            !mine
+        });
+        rest.extend(absorbed);
         let high = rest
             .iter()
             .filter_map(|id| group.node(id))
@@ -581,10 +625,10 @@ pub struct Overlap {
     pub regions: Vec<Region>,
     /// Issues of the repository every member fixes, open or not.
     pub fixes: Vec<u64>,
-    /// Regions shown before the smaller ones fold: every region of a Venn,
-    /// and the largest [`INTERSECTIONS`] of an UpSet.
+    /// Regions shown before the rest fold: every region of a Venn, and the
+    /// first [`INTERSECTIONS`] of an UpSet.
     pub shown: usize,
-    /// What the folded regions are: `... 4 smaller intersections`.
+    /// What the folded regions are: `... 4 more intersections`.
     pub folded: Option<String>,
     /// For two or three members, a circle each, its area for its lines and
     /// its overlap with each other for their shared lines. Empty for an
@@ -755,8 +799,8 @@ fn overlap(
     };
     let folded = match regions.len() - shown {
         0 => None,
-        1 => Some("... 1 smaller intersection".to_string()),
-        n => Some(format!("... {n} smaller intersections")),
+        1 => Some("... 1 more intersection".to_string()),
+        n => Some(format!("... {n} more intersections")),
     };
     Overlap {
         id,
@@ -1042,7 +1086,8 @@ pub struct CodeNode {
 }
 
 /// Crates, the directories in them that hold end points, and the end
-/// points: `candle-transformers`, `src/models`, `llama`.
+/// points, named as their paths end: `candle-transformers`, `src/models`,
+/// then `gemma4` for a directory or `llama.rs` for a file.
 fn code(classifier: &Classifier) -> Vec<CodeNode> {
     let mut crates: BTreeMap<String, BTreeMap<String, Vec<CodeNode>>> = BTreeMap::new();
     for (kind, endpoints) in classifier.endpoints() {
@@ -1238,6 +1283,101 @@ mod tests {
         );
         assert_eq!(group.folds[0].label, "+2 more, 1 high risk");
         assert_eq!(group.folds[0].hides, ids(&[11, 10]));
+    }
+
+    #[test]
+    fn a_wide_fold_holds_what_is_stacked_on_it_and_never_nests() {
+        // The base has heads 10 to 16, and 10 has heads 20 to 26, each with
+        // as many votes as its number: 10 and 11 fold, and 10's heads with
+        // them. With base 5, "pr-10" sorts first, so 10's own fold is made
+        // first and joins the base's; with base 1, 10 is folded first.
+        for base in [1, 5] {
+            let mut changes = vec![change(base, 0, 0, Tier::Medium)];
+            changes.extend(
+                (10..=16)
+                    .chain(20..=26)
+                    .map(|n| change(n, 0, n, Tier::Medium)),
+            );
+            let mut stacks: Vec<Stack> = (10..=16).map(|n| stack(n, &[base])).collect();
+            stacks.extend((20..=26).map(|n| stack(n, &[10])));
+            let drawn = graph(&report(changes, stacks, Vec::new()));
+            let group = &drawn.groups[0];
+            let mut visible = shown(group);
+            visible.sort_unstable();
+            let mut expected = ids(&[base, 12, 13, 14, 15, 16]);
+            expected.sort_unstable();
+            assert_eq!(visible, expected, "base {base}");
+            assert_eq!(group.folds.len(), 1, "base {base}");
+            assert_eq!(group.folds[0].label, "+9 more");
+            let mut hides = group.folds[0].hides.clone();
+            hides.sort_unstable();
+            let mut expected = ids(&[10, 11, 20, 21, 22, 23, 24, 25, 26]);
+            expected.sort_unstable();
+            assert_eq!(hides, expected, "base {base}");
+            assert_eq!(group.visible(), 7);
+        }
+    }
+
+    #[test]
+    fn a_folded_node_makes_no_fold_of_its_own() {
+        // As above with base 1, but 20 to 26 are also on 99, which is shown,
+        // so they stay out of 1's fold; folded 10 must not fold them again.
+        let mut changes = vec![
+            change(1, 0, 0, Tier::Medium),
+            change(99, 0, 99, Tier::Medium),
+        ];
+        changes.extend(
+            (10..=16)
+                .chain(20..=26)
+                .map(|n| change(n, 0, n, Tier::Medium)),
+        );
+        let mut stacks: Vec<Stack> = (10..=16).map(|n| stack(n, &[1])).collect();
+        stacks.extend((20..=26).map(|n| stack(n, &[10, 99])));
+        let drawn = graph(&report(changes, stacks, Vec::new()));
+        let folds: Vec<&str> = drawn.groups[0]
+            .folds
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(folds, ["more-pr-1", "more-pr-99"]);
+    }
+
+    #[test]
+    fn an_upset_shows_its_first_ten_intersections_shared_first() {
+        let changes = (1..=4).map(|n| change(n, 0, 0, Tier::Medium)).collect();
+        let report = report(changes, Vec::new(), Vec::new());
+        // A file for every set of the four, changing more lines the fewer
+        // PRs change it.
+        let names: Vec<String> = (1..16u32).map(|mask| format!("f{mask}")).collect();
+        let mut files: HashMap<u64, BTreeMap<&str, u64>> = HashMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let mask = i as u32 + 1;
+            for member in 0..4u32 {
+                if mask & (1 << member) != 0 {
+                    files
+                        .entry(u64::from(member) + 1)
+                        .or_default()
+                        .insert(name.as_str(), 100 / u64::from(mask.count_ones()));
+                }
+            }
+        }
+        let upset = overlap("cluster-1".into(), &[1, 2, 3, 4], &report, &files);
+        assert!(!upset.venn());
+        assert_eq!((upset.regions.len(), upset.shown), (15, INTERSECTIONS));
+        // The ten shown are shared; what folds is the one all four change
+        // and the four single-PR regions, though those change more lines.
+        assert!(upset.regions[..10].iter().all(|r| r.members.len() > 1));
+        assert_eq!(upset.folded.as_deref(), Some("... 5 more intersections"));
+    }
+
+    #[test]
+    fn an_empty_lane_is_counted() {
+        let report = report(vec![change(1, 0, 0, Tier::Medium)], Vec::new(), Vec::new());
+        assert!(!report.lanes.contains_key(&Lane::Careful));
+        assert_eq!(
+            lanes(&report),
+            BTreeMap::from([(Lane::Fast, 0), (Lane::Standard, 1), (Lane::Careful, 0)])
+        );
     }
 
     #[test]

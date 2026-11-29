@@ -294,8 +294,9 @@ layout still breaks cycles, in case bad data creates one. Ellipses:
 - a chain of more than three PRs, each with one base and one head, folds
   to its two ends and "... N PRs";
 - a node with more than five children shows the five most valuable (the
-  most votes, then the earliest in review order) and "+N more", counting
-  the high-risk ones it hides ("+12 more, 3 high risk");
+  most votes, then the earliest in review order) and "+N more", which also
+  holds the PRs stacked only on those it folds and counts the high-risk
+  ones it hides ("+12 more, 3 high risk");
 - a cluster shows its members that have other edges, or else its most
   valuable member, and the rest fold into "+N in the cluster"; choosing the
   PR to keep is left to a reviewer;
@@ -318,8 +319,8 @@ pairwise distances allow. Past three sets a Venn is unreadable and can't be
 area-proportional, so four or more become an UpSet plot: a matrix of the
 intersections, those of several PRs first, then by size, with a bar for
 each. Clicking a region or a column lists its files, with the lines each
-PR changes in them and links to the diffs. Intersections past the ten
-largest fold into "... N smaller intersections".
+PR changes in them and links to the diffs. Intersections past the first
+ten fold into "... N more intersections".
 
 **3. Dependency tree.** The whole backlog as one indented, collapsible
 tree, like a file explorer or `git log --graph`: every open PR appears
