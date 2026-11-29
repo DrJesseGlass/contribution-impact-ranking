@@ -31,9 +31,11 @@ impl Gathered {
         self.facts.iter().find(|f| f.number == number)
     }
 
-    /// The facts reach may use for `number`: none for a moved head, whose
-    /// renames needn't match the snapshot's files that reach is built from.
-    pub fn for_reach(&self, number: u64) -> Option<&Facts> {
+    /// The facts for `number` if they describe the head the snapshot lists:
+    /// none for a moved head. What is built from the snapshot's file list,
+    /// reach and the scores, takes only these, so renames, test modules and
+    /// a stack's own commits come from the same revision as the files.
+    pub fn current(&self, number: u64) -> Option<&Facts> {
         self.facts(number).filter(|_| !self.moved.contains(&number))
     }
 
@@ -328,9 +330,10 @@ mod tests {
         assert_eq!(moved.moved, [1]);
         assert_eq!(moved.facts[0].head, two);
         assert_eq!(moved.facts[0].commits.len(), 2);
-        // Stacks and machines use the new head; reach keeps to the snapshot.
-        assert!(moved.facts(1).is_some() && moved.for_reach(1).is_none());
-        assert!(same.for_reach(1).is_some());
+        // Stacks and machines use the new head; reach and the scores keep
+        // to the snapshot.
+        assert!(moved.facts(1).is_some() && moved.current(1).is_none());
+        assert!(same.current(1).is_some());
     }
 
     #[test]

@@ -300,22 +300,20 @@ fn analyze(
     let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
     let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
     for &item in &items {
-        let classification = classifier.classify_with(item, gathered.for_reach(item.number));
+        let current = gathered.current(item.number);
+        let classification = classifier.classify_with(item, current);
         let machines = gathered
             .facts(item.number)
             .map_or_else(Vec::new, |f| classifier.machines(f));
         for line in describe(&classifier, item, &classification, &machines) {
             println!("{line}");
         }
-        let own = Own::of(item, stacks.get(&item.number).copied());
-        // Like reach, risk reads renames and test modules from facts only
-        // when they describe the head the snapshot's file list is for.
-        let risk = scorer.risk(
-            &classifier,
-            &own,
-            &classification,
-            gathered.for_reach(item.number),
-        );
+        // Scores are judged on the revision the classification is: a moved
+        // head's stack and facts describe a newer one, so they are left out
+        // and the snapshot's files stand.
+        let stack = stacks.get(&item.number).copied();
+        let own = Own::of(item, stack.filter(|_| current.is_some()));
+        let risk = scorer.risk(&classifier, &own, &classification, current);
         println!("       {}", describe_risk(&risk));
         println!("       {}", describe_size(&scorer.size(&own), &own));
         let fixes = finder.fixes(item, |number| issues.contains_key(&number));
