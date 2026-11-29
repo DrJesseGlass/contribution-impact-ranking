@@ -1,5 +1,6 @@
-//! M1 step 7 against the recorded Candle fixtures: the report shows every
-//! M1 fixture, and its HTML, CSV, JSON and text agree on the review order.
+//! M1 steps 7 and 8 against the recorded Candle fixtures: the report shows
+//! every M1 fixture, its HTML, CSV, JSON and text agree on the review order,
+//! and its views draw the fixtures and fold the rest.
 //! See `tests/candle_stacks.rs` for re-recording the git fixture.
 
 use std::path::Path;
@@ -12,6 +13,7 @@ use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
+use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
 
 fn report() -> Report {
     report_of(&[])
@@ -19,6 +21,15 @@ fn report() -> Report {
 
 /// The report of `numbers`, or of every open pull request.
 fn report_of(numbers: &[u64]) -> Report {
+    built(numbers).0
+}
+
+/// The report of every open pull request, and its views.
+fn views() -> (Report, Views) {
+    built(&[])
+}
+
+fn built(numbers: &[u64]) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::load(&root.join("targets/huggingface-candle.toml")).unwrap();
     let listing =
@@ -35,7 +46,7 @@ fn report_of(numbers: &[u64]) -> Report {
         moved: Vec::new(),
         unrelated: Vec::new(),
     };
-    Report::build(&Inputs {
+    let report = Report::build(&Inputs {
         repo: "huggingface/candle",
         rev: "upstream/main",
         commit: &git.rev,
@@ -46,7 +57,9 @@ fn report_of(numbers: &[u64]) -> Report {
         items: &items.items,
         numbers,
         gathered: &gathered,
-    })
+    });
+    let views = Views::build(&report, &items.items, &classifier);
+    (report, views)
 }
 
 /// A change's row in the HTML.
@@ -126,7 +139,7 @@ fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
 
 #[test]
 fn the_fused_backward_passes_are_one_cluster_reviewed_together() {
-    let report = report();
+    let (report, views) = views();
     let fused = [3526, 3613, 3724, 3823, 4059];
     let cluster = report.change(4059).unwrap().cluster.unwrap();
     assert_eq!(report.clusters[cluster], fused);
@@ -141,7 +154,7 @@ fn the_fused_backward_passes_are_one_cluster_reviewed_together() {
     ranks.sort_unstable();
     assert_eq!(ranks[4] - ranks[0], 4, "{ranks:?}");
 
-    let html = report::html(&report);
+    let html = report::html(&report, &views).unwrap();
     let section = part(&html, &format!("<h3 id=\"cluster-{}\">", cluster + 1));
     for number in fused {
         assert!(section.contains(&link(number)), "#{number}");
@@ -160,8 +173,8 @@ fn the_fused_backward_passes_are_one_cluster_reviewed_together() {
 
 #[test]
 fn the_conv_transpose1d_pair_closes_one_issue() {
-    let report = report();
-    let html = report::html(&report);
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
     for (number, other) in [(4079, 4082), (4082, 4079)] {
         assert!(
             row(&html, number).contains(&format!("duplicates {}: both close #4064; ", link(other))),
@@ -175,8 +188,8 @@ fn the_conv_transpose1d_pair_closes_one_issue() {
 
 #[test]
 fn issues_list_the_pull_requests_that_fix_them() {
-    let report = report();
-    let html = report::html(&report);
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
     // The fixture has #4064's pull requests but not the issue, so they
     // inherit nothing from it, and it isn't listed.
     assert!(!report.issues.iter().any(|issue| issue.number == 4064));
@@ -193,8 +206,8 @@ fn issues_list_the_pull_requests_that_fix_them() {
 
 #[test]
 fn the_3668_stack_shows_its_bases_and_comes_after_them() {
-    let report = report();
-    let html = report::html(&report);
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
     let head = row(&html, 3668);
     assert!(head.contains(&format!(
         "stacked on {}: 8 commits of its own (3 merges), +293 -139",
@@ -220,8 +233,8 @@ fn the_3668_stack_shows_its_bases_and_comes_after_them() {
 
 #[test]
 fn the_packed_neon_gemm_overlaps_the_cpu_series_in_three_files() {
-    let report = report();
-    let html = report::html(&report);
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
     let neon = row(&html, 3723);
     let start = neon
         .find(&format!("<li>{}: ", link(3667)))
@@ -249,8 +262,8 @@ fn the_packed_neon_gemm_overlaps_the_cpu_series_in_three_files() {
 
 #[test]
 fn the_qwen3_embedding_model_add_shows_what_else_it_changes() {
-    let report = report();
-    let html = report::html(&report);
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
     assert!(
         row(&html, 3458).contains(
             "model-add also changes 6 files: candle-transformers/src/models/gemma4 (5 files), \
@@ -263,7 +276,7 @@ fn the_qwen3_embedding_model_add_shows_what_else_it_changes() {
 
 #[test]
 fn every_format_has_the_same_order_and_is_ascii() {
-    let report = report();
+    let (report, views) = views();
     let order: Vec<(String, String, String)> = Lane::ALL
         .iter()
         .flat_map(|lane| {
@@ -308,7 +321,7 @@ fn every_format_has_the_same_order_and_is_ascii() {
         serde_json::json!([187, 0.5])
     );
 
-    let html = report::html(&report);
+    let html = report::html(&report, &views).unwrap();
     let text = report::text(&report);
     for (name, output) in [("html", &html), ("csv", &csv), ("text", &text)] {
         assert!(output.is_ascii(), "{name}");
@@ -354,12 +367,213 @@ fn a_pull_request_keeps_its_place_when_only_some_are_reported() {
 
 #[test]
 fn a_short_commit_is_shown_whole() {
-    let mut report = report();
+    let (mut report, views) = views();
     assert_eq!(report.short_commit(), &report.commit[..12]);
     report.commit = "e91e465".into();
     assert_eq!(report.short_commit(), "e91e465");
     assert!(report::text(&report).starts_with(
         "huggingface/candle: 39 pull requests, compared with upstream/main (e91e465)\n"
     ));
-    assert!(report::html(&report).contains("(<code>e91e465</code>)"));
+    assert!(
+        report::html(&report, &views)
+            .unwrap()
+            .contains("(<code>e91e465</code>)")
+    );
+}
+
+// Step 8: the views.
+
+/// The overlap view of exactly `members`.
+fn overlap<'a>(views: &'a Views, members: &[u64]) -> &'a views::Overlap {
+    views
+        .overlaps
+        .iter()
+        .find(|o| o.members == members)
+        .unwrap_or_else(|| panic!("no overlap of {members:?}"))
+}
+
+fn paths(region: &views::Region) -> Vec<&str> {
+    region.files.iter().map(|f| f.path.as_str()).collect()
+}
+
+#[test]
+fn the_3668_stack_shows_four_bases_and_its_own_commits() {
+    let (_, views) = views();
+    let group = views
+        .graph
+        .groups
+        .iter()
+        .find(|g| g.nodes.iter().any(|n| n.id == "pr-3668"))
+        .unwrap();
+    let mut bases: Vec<(&str, Option<&str>)> = group
+        .edges
+        .iter()
+        .filter(|e| e.to == "pr-3668" && e.kind == EdgeKind::Stacked)
+        .map(|e| (e.from.as_str(), e.label.as_deref()))
+        .collect();
+    bases.sort_unstable();
+    assert_eq!(
+        bases,
+        ["pr-3664", "pr-3665", "pr-3666", "pr-3667"].map(|b| (b, Some("+8 commits")))
+    );
+    // The bases and the head are shown, not folded.
+    for id in ["pr-3664", "pr-3665", "pr-3666", "pr-3667", "pr-3668"] {
+        let node = group.nodes.iter().find(|n| n.id == id).unwrap();
+        assert_eq!(node.fold, None, "{id}");
+    }
+    // #3684 sits on #3682.
+    let edges: Vec<&Edge> = views.graph.groups.iter().flat_map(|g| &g.edges).collect();
+    assert!(edges.iter().any(|e| e.from == "pr-3682"
+        && e.to == "pr-3684"
+        && e.kind == EdgeKind::Stacked
+        && e.label.as_deref() == Some("+6 commits")));
+
+    // In the tree, #3668 sits under #3667, reviewed last of its bases.
+    let standard = views
+        .tree
+        .iter()
+        .find(|t| t.lane == Some(Lane::Standard))
+        .unwrap();
+    let find = |number: u64| -> Option<(u64, Vec<u64>)> {
+        fn under(node: &TreeNode, number: u64) -> Option<(u64, Vec<u64>)> {
+            for child in &node.children {
+                if child.number == Some(number) {
+                    return Some((node.number?, child.also_on.clone()));
+                }
+                if let Some(found) = under(child, number) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        under(standard, number)
+    };
+    assert_eq!(find(3668), Some((3667, vec![3664, 3665, 3666])));
+    assert_eq!(find(3684), Some((3682, vec![])));
+}
+
+#[test]
+fn the_conv_transpose1d_pair_is_a_two_set_venn_closing_one_issue() {
+    let (_, views) = views();
+    let pair = overlap(&views, &[4079, 4082]);
+    assert!(pair.venn());
+    assert_eq!(pair.circles.len(), 2);
+    assert_eq!(
+        paths(pair.region(&[4079, 4082]).unwrap()),
+        [
+            "candle-core/src/backprop.rs",
+            "candle-core/src/cpu_backend/mod.rs",
+            "candle-core/tests/conv_tests.rs"
+        ]
+    );
+    assert_eq!(pair.fixes, [4064]);
+    // The circles overlap: each pair of circles shares its shared lines.
+    let [a, b] = [pair.circles[0], pair.circles[1]];
+    let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+    assert!(d < a.r + b.r);
+}
+
+#[test]
+fn the_packed_neon_gemm_and_the_cpu_series_are_a_venn_of_three_files() {
+    let (_, views) = views();
+    let pair = overlap(&views, &[3667, 3723]);
+    assert!(pair.venn());
+    assert_eq!(
+        paths(pair.region(&[3667, 3723]).unwrap()),
+        [
+            "candle-core/src/quantized/mod.rs",
+            "candle-core/src/quantized/neon.rs",
+            "candle-core/src/utils.rs"
+        ]
+    );
+}
+
+#[test]
+fn the_fused_backward_cluster_is_an_upset_without_the_backend_prs() {
+    let (_, views) = views();
+    let fused = overlap(&views, &[3526, 3613, 3724, 3823, 4059]);
+    assert!(!fused.venn());
+    assert!(fused.circles.is_empty());
+    // Every member changes ops.rs, the first intersection; the backend
+    // PRs that also do are not members.
+    assert_eq!(fused.regions[0].members, [0, 1, 2, 3, 4]);
+    assert_eq!(paths(&fused.regions[0]), ["candle-nn/src/ops.rs"]);
+    for backend in [3379, 3424, 3801] {
+        assert!(!fused.members.contains(&backend));
+    }
+    assert_eq!(
+        (fused.shown, fused.folded.as_deref()),
+        (fused.regions.len(), None)
+    );
+}
+
+#[test]
+fn folded_the_backlog_fits_one_screen_and_every_pr_can_be_reached() {
+    let (report, views) = views();
+    let mut all: Vec<u64> = report.changes.iter().map(|c| c.number).collect();
+    all.sort_unstable();
+
+    // The graph: the groups shown, and one node each for the rest and for
+    // PRs with no edge.
+    let graph = &views.graph;
+    let shown: usize = graph.groups[..graph.shown]
+        .iter()
+        .map(|g| g.visible())
+        .sum();
+    assert!(shown <= views::GRAPH_NODES, "{shown}");
+    let mut reached: Vec<u64> = Vec::new();
+    for group in &graph.groups {
+        for node in &group.nodes {
+            if let Some(fold) = &node.fold {
+                let fold = group.folds.iter().find(|f| &f.id == fold).unwrap();
+                assert!(fold.hides.contains(&node.id));
+            }
+            if !node.issue {
+                reached.push(node.number);
+            }
+        }
+    }
+    reached.sort_unstable();
+    reached.dedup();
+    assert_eq!(reached.len() + graph.independent, all.len());
+
+    // The tree: a few rows a lane, and every PR in it once.
+    let rows: usize = views.tree.iter().map(TreeNode::visible).sum();
+    assert!(rows <= views::GRAPH_NODES, "{rows}");
+    let mut numbers: Vec<u64> = views.tree.iter().flat_map(TreeNode::numbers).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, all);
+
+    // The reach map holds every end point of the base tree once.
+    fn leaves(node: &views::CodeNode, out: &mut Vec<String>) {
+        out.extend(node.path.clone());
+        for child in &node.children {
+            leaves(child, out);
+        }
+    }
+    let mut endpoints = Vec::new();
+    for node in &views.code {
+        leaves(node, &mut endpoints);
+    }
+    let count = endpoints.len();
+    endpoints.sort();
+    endpoints.dedup();
+    assert_eq!(endpoints.len(), count);
+    assert_eq!(count, report.endpoints.values().sum::<usize>());
+}
+
+#[test]
+fn the_page_carries_the_views_and_their_script() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    let start = "<script type=\"application/json\" id=\"views-data\">";
+    let data = &html[html.find(start).unwrap() + start.len()..];
+    let data = &data[..data.find("</script>").unwrap()];
+    let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(parsed["prs"]["3668"]["lane"], "standard");
+    assert!(html.contains("<div id=\"views-app\" hidden></div>"));
+    // The script is the last thing in the page and holds no `</script`.
+    let script = &html[html.rfind("<script>").unwrap()..];
+    assert_eq!(script.matches("</script>").count(), 1);
+    assert!(script.ends_with("</script>\n</body>\n</html>\n"));
 }

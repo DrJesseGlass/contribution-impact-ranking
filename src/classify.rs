@@ -37,7 +37,7 @@ struct Kind {
     name: String,
     matcher: EndpointMatcher,
     /// End points of this kind in the base tree.
-    count: usize,
+    endpoints: Vec<String>,
 }
 
 struct Rule {
@@ -122,7 +122,7 @@ impl Classifier {
                 Ok(Kind {
                     name: name.clone(),
                     matcher: EndpointMatcher::new(kind)?,
-                    count: resolved.get(name).map_or(0, Vec::len),
+                    endpoints: resolved.get(name).cloned().unwrap_or_default(),
                 })
             })
             .collect::<Result<_>>()?;
@@ -212,7 +212,15 @@ impl Classifier {
     pub fn counts(&self) -> BTreeMap<&str, usize> {
         self.kinds
             .iter()
-            .map(|kind| (kind.name.as_str(), kind.count))
+            .map(|kind| (kind.name.as_str(), kind.endpoints.len()))
+            .collect()
+    }
+
+    /// The end points of each kind in the base tree.
+    pub fn endpoints(&self) -> BTreeMap<&str, &[String]> {
+        self.kinds
+            .iter()
+            .map(|kind| (kind.name.as_str(), kind.endpoints.as_slice()))
             .collect()
     }
 
@@ -636,6 +644,10 @@ mod tests {
         assert_eq!(names(&c), ["backend"]);
         assert_eq!(c.types[0].also_changes, ["core/src/cpu_backend/mod.rs"]);
         assert_eq!(classifier().counts()["backends"], 1);
+        assert_eq!(
+            classifier().endpoints()["models"],
+            ["models/llama.rs", "models/whisper"]
+        );
     }
 
     #[test]

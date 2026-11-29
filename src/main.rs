@@ -15,6 +15,7 @@ use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
+use contribution_impact_ranking::views::Views;
 use jiff::Timestamp;
 
 /// Ranks a GitHub repository's open pull requests and issues by impact.
@@ -210,7 +211,7 @@ fn build_report(
     rev: &str,
     db: Option<PathBuf>,
     numbers: &[u64],
-) -> Result<Report> {
+) -> Result<Built> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
     let repo = format!("{owner}/{name}");
@@ -272,7 +273,18 @@ fn build_report(
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
-    Ok(report)
+    Ok(Built {
+        report,
+        items,
+        classifier,
+    })
+}
+
+/// A report, and what it was built from that its views need.
+struct Built {
+    report: Report,
+    items: Vec<Item>,
+    classifier: Classifier,
 }
 
 fn analyze(
@@ -282,7 +294,7 @@ fn analyze(
     db: Option<PathBuf>,
     numbers: &[u64],
 ) -> Result<ExitCode> {
-    let report = build_report(target, repo_path, rev, db, numbers)?;
+    let report = build_report(target, repo_path, rev, db, numbers)?.report;
     print!("{}", report::text(&report));
     Ok(ExitCode::SUCCESS)
 }
@@ -294,14 +306,19 @@ fn write_report(
     db: Option<PathBuf>,
     out: Option<PathBuf>,
 ) -> Result<ExitCode> {
-    let report = build_report(target, repo_path, rev, db, &[])?;
+    let Built {
+        report,
+        items,
+        classifier,
+    } = build_report(target, repo_path, rev, db, &[])?;
+    let views = Views::build(&report, &items, &classifier);
     let out = out.unwrap_or_else(|| {
         let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));
         PathBuf::from(format!("data/{owner}-{name}-report"))
     });
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let files = [
-        ("index.html", report::html(&report)),
+        ("index.html", report::html(&report, &views)?),
         ("report.csv", report::csv(&report)),
         ("report.json", report.json()?),
     ];

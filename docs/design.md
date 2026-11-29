@@ -269,8 +269,9 @@ Outputs:
 
 Tables rank the backlog; pictures show how it hangs together. The report
 has four linked views. Selecting a PR in any of them selects it in all, and
-the selection is kept in the URL (`#pr=3668`), so a view can be linked from
-an issue or a chat.
+the selection is kept in the URL (`#pr=3668`, or `#pr=3668&view=tree` for
+another view), so a view can be linked from an issue or a chat. A link to a
+PR's row in the tables (`#pr-3668`) selects it too.
 
 **Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
 most have no edges at all. Every view collapses what is uninteresting into a
@@ -292,50 +293,73 @@ layout still breaks cycles, in case bad data creates one. Ellipses:
 
 - a chain of more than three PRs, each with one base and one head, folds
   to its two ends and "... N PRs";
-- a node with more than five children shows the five most valuable and
-  "+N more";
-- a cluster shows the PR to keep and "+N fold into it";
+- a node with more than five children shows the five most valuable (the
+  most votes, then the earliest in review order) and "+N more", which also
+  holds the PRs stacked only on those it folds and counts the high-risk
+  ones it hides ("+12 more, 3 high risk");
+- a cluster shows its members that have other edges, or else its most
+  valuable member, and the rest fold into "+N in the cluster"; choosing the
+  PR to keep is left to a reviewer;
+- connected groups are shown largest first, until about 40 nodes; the
+  rest fold into "... N more groups of connected work";
 - PRs without edges are one node, "... N independent PRs", that opens the
-  table.
+  tables.
 
-**2. Overlap (Venn, then UpSet).** For a cluster, or any PRs selected
-together. Each PR is a set; the elements are what step 5 compared: files at
-L0, hunks once diffs are fetched, functions from M2. Two or three PRs are an
-area-proportional Venn (Euler) diagram, sized by shared changed lines.
-Past three sets a Venn is unreadable and can't be area-proportional, so four
-or more become an UpSet plot: a matrix of the intersections, sorted by
-size, with a bar for each. Clicking a region or a row lists its elements
-with links to the diffs. Intersections past the ten largest fold into
-"... N smaller intersections".
+On Candle, folded, that is six groups and 40 nodes of the 302 PRs and
+issues with edges.
+
+**2. Overlap (Venn, then UpSet).** For a cluster, and for each duplicate
+pair in a larger cluster; later, any PRs selected together. Each PR is a
+set; the elements are files at L0, then hunks once diffs are fetched and
+functions from M2. Two or three PRs are an area-proportional Venn (Euler)
+diagram: each circle's area is the lines its PR changes, and each pair of
+circles overlaps by the lines they change in common (in each shared file,
+the fewer of the two). Two circles overlap exactly; three as nearly as the
+pairwise distances allow. Past three sets a Venn is unreadable and can't be
+area-proportional, so four or more become an UpSet plot: a matrix of the
+intersections, those of several PRs first, then by size, with a bar for
+each. Clicking a region or a column lists its files, with the lines each
+PR changes in them and links to the diffs. Intersections past the first
+ten fold into "... N more intersections".
 
 **3. Dependency tree.** The whole backlog as one indented, collapsible
 tree, like a file explorer or `git log --graph`: every open PR appears
-exactly once. Roots are PRs with no open base, grouped by lane; children are
-the PRs stacked on them; the issues a PR fixes are tags on its row. A tree
-can't draw several parents, so a PR stacked on several bases (#3668 on
-four) sits under the one that merges last, with "also on #3664, #3665,
-#3666". Subtrees deeper than three or wider than five fold, keeping the
-highest-value and highest-risk rows visible.
+exactly once. Roots are PRs with no open base, grouped by lane in review
+order; children are the PRs stacked on them; the issues a PR fixes are tags
+on its row. A tree can't draw several parents, so a PR stacked on several
+bases (#3668 on four) sits under the one reviewed last, in its own lane if
+it can, with "also on #3664, #3665, #3666". Subtrees deeper than three or
+wider than five fold. Review order already puts the most valuable first, so
+the first five stay visible, and the fold counts the high-risk rows it
+holds ("+319 more, 1 high risk").
 
 **4. Reach map.** The code as a tree: crate, directory, end point. A
 selected PR marks the end points it adds (+) and edits (~); from M2, also
-those it reaches through references. Untouched subtrees fold ("... 117
+those it reaches through references. End points the base tree lacks, those
+the PR adds and those it edits that the base has since removed or renamed,
+are placed in the tree for it. Untouched subtrees fold ("... 117
 untouched models"), so a PR's blast radius reads at a glance: "models 58/123"
 is 58 marked leaves in an otherwise folded tree.
 
 **How it is built.** `report` writes `report.json` (items with types, reach,
 size, votes, tier, lane and place; edges with their evidence; clusters;
-stacks), `report.csv`, and a static `index.html`. Step 7's tables are
-rendered in Rust, so they need no script and are the views' table
-equivalent; the views read the same data. A page opened from disk can't
-fetch a file beside it, so the views take the data from the page or a
-script file rather than fetching `report.json`. All four views use only that file,
-so they work unchanged for every target and source, including mailing-list
-series (M8). There is no server and no build step: plain ES modules and
-SVG, with any library vendored at a pinned version so the report works from
-Pages or offline. The candidate for layered layout is elkjs; Venn, UpSet and
-the trees are small enough to draw by hand. Each view has a table
-equivalent for screen readers, and it respects the system's dark mode.
+stacks), `report.csv`, and `index.html`. Step 7's tables are rendered in
+Rust, so they need no script and are the views' table equivalent. What
+each view holds and folds is decided in Rust too (`views`), from the
+report, and tested against the fixtures. The page carries that as JSON,
+and a script in the page draws it as SVG and lists. A page opened from disk
+can't fetch a file beside it or load an ES module, so the data and the
+script are both in the page, and the views open from disk, from Pages or
+offline. The views use only the report, so they work unchanged for every
+target and source, including mailing-list series (M8). There is no server,
+no build step and no library: the layered layout is drawn by hand (layers
+by longest path, long edges routed through a slot in each layer they cross,
+order within a layer by the mean place of each node's neighbours), as are
+Venn, UpSet and the trees. elkjs, the candidate for layout, was not needed
+at Candle's size, where a folded group has at most a dozen nodes. Text
+from the source only ever becomes text in the page, never markup. Each view
+has a table or list equivalent for screen readers, and it respects the
+system's dark mode.
 
 In stage 2 the same data feeds PR comments: GitHub renders Mermaid diagrams
 in comments, so a comment can show the PR's own stack and overlaps as a small
@@ -397,6 +421,7 @@ settle.
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
 | `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report`. Later Projects v2 sync |
+| `views` | What the page's views show and fold: work graph groups, Venn and UpSet regions, the dependency tree and the code tree for the reach map |
 
 CLI subcommands: `check-config`, `record-fixtures`, `record-facts`,
 `snapshot`, `analyze`, `report`, `sync-project`.
@@ -483,7 +508,7 @@ they are not tests.
 | 5 (done) | `items`: changed and added Rust items from `syn`; per-file change fingerprints; `overlaps`, `duplicates` with evidence, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap. Measured 2026-11-27 on 467 open PRs: 2,366 Rust files parsed, none failing; 1,620 overlapping pairs and 79 duplicate pairs in 36 clusters; reading every head's facts took 17 s on 8 threads |
 | 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 324 medium (15 lowered from high) and 102 low; #3668 is 338 effective lines in its own commits |
 | 7 (done) | `order`: lanes and review order; `report`: one report for `analyze` and for static HTML, CSV and JSON | The report shows every M1 fixture. Measured 2026-11-28 on 467 open PRs: fast lane 102, standard 324, careful 41; the fused-backward cluster at 111-115 of the standard lane, #3668 at 274 right after its bases, the conv_transpose1d cluster at 135-138; `index.html` 827 KB, `report.csv` 118 KB, `report.json` 1.7 MB, written in a second from cached facts |
-| 8 | [Graphical interface](#graphical-interface): work graph, overlap, dependency tree and reach map over `report.json`, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding |
+| 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.48 MB, 630 KB of it the views' data, written in a second from cached facts |
 
 ### M4: Hugging Face repositories
 

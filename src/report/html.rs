@@ -1,9 +1,11 @@
-//! The report as one static HTML page: a table per lane in review order,
-//! then clusters, stacks and the issues votes flow from. It needs no
-//! script, server or network, so it opens from disk as well as from Pages,
-//! and every part of a score is in the table, for screen readers too. Text
-//! from the source is escaped, and characters past ASCII become character
-//! references, so the page is ASCII.
+//! The report as one HTML page: the views (step 8), then a table per lane
+//! in review order, clusters, stacks and the issues votes flow from. The
+//! tables are rendered here and need no script; they are the views' table
+//! equivalent, and every part of a score is in them, for screen readers
+//! too. The views are drawn by a script in the page from data in the page,
+//! so it needs no server or network and opens from disk as well as from
+//! Pages. Text from the source is escaped, and characters past ASCII
+//! become character references, so the page is ASCII.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,7 +17,13 @@ use super::text::{
 use super::{ChangeReport, Report};
 use crate::order::Lane;
 use crate::scores::Tier;
+use crate::views::Views;
 use crate::workgraph::{Overlap, Stack};
+
+use anyhow::Result;
+
+/// Draws the views from `#views-data` into `#views-app`.
+const SCRIPT: &str = include_str!("views.js");
 
 /// What each lane is for.
 fn purpose(lane: Lane) -> &'static str {
@@ -26,7 +34,7 @@ fn purpose(lane: Lane) -> &'static str {
     }
 }
 
-pub fn html(report: &Report) -> String {
+pub fn html(report: &Report, views: &Views) -> Result<String> {
     let mut out = String::new();
     let repo = esc(&report.repository);
     let _ = write!(
@@ -55,14 +63,25 @@ pub fn html(report: &Report) -> String {
     let _ = writeln!(out, "<p>{facts}.</p>");
     summary(&mut out, report);
     let _ = writeln!(out, "</header>\n<main>");
+    let _ = writeln!(
+        out,
+        "<section id=\"views\">\n<h2>Views</h2>\n<noscript><p>The views need script; the \
+         tables below hold the same facts.</p></noscript>\n<div id=\"views-app\" hidden></div>\n\
+         </section>"
+    );
     for lane in Lane::ALL {
         lane_table(&mut out, report, lane);
     }
     clusters(&mut out, report);
     stacks(&mut out, report);
     issues(&mut out, report);
-    let _ = writeln!(out, "</main>\n</body>\n</html>");
-    out
+    let _ = writeln!(
+        out,
+        "</main>\n<script type=\"application/json\" id=\"views-data\">{}</script>\n\
+         <script>\n{SCRIPT}</script>\n</body>\n</html>",
+        views.script_json()?
+    );
+    Ok(out)
 }
 
 fn summary(out: &mut String, report: &Report) {
@@ -529,11 +548,13 @@ const STYLE: &str = ":root {
   color-scheme: light dark;
   --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0; --head: #f6f8fa;
   --link: #0969da; --low: #1a7f37; --medium: #9a6700; --high: #cf222e;
+  --set0: #0969da; --set1: #bf3989; --set2: #1a7f37;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #3d444d; --head: #151b23;
     --link: #4493f8; --low: #3fb950; --medium: #d29922; --high: #f85149;
+    --set0: #4493f8; --set1: #db61a2; --set2: #3fb950;
   }
 }
 * { box-sizing: border-box; }
@@ -573,6 +594,72 @@ tr:target { outline: 2px solid var(--link); }
 .tag { display: inline-block; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; }
 details summary { cursor: pointer; }
 details ul, .evidence { margin: 4px 0; padding-left: 18px; }
+/* The views. */
+.selection { margin: 8px 0; min-height: 2.9em; }
+small.inline { display: inline; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); }
+.tabs button { font: inherit; padding: 6px 12px; cursor: pointer; color: var(--fg);
+  background: var(--head); border: 1px solid var(--line); border-bottom: none; border-radius: 6px 6px 0 0; }
+.tabs button[aria-selected=\"true\"] { background: var(--bg); font-weight: 600; position: relative; top: 1px; }
+.panel { padding: 4px 0 8px; }
+.note { color: var(--muted); max-width: 100ch; }
+.scrollbox { overflow: auto; max-height: 78vh; position: relative; }
+button.fold, button.link { font: inherit; color: var(--link); background: none; border: none;
+  padding: 0; cursor: pointer; text-align: left; }
+button.fold { font-style: italic; }
+svg text { fill: var(--fg); font-size: 12px; }
+svg .muted { fill: var(--muted); font-size: 11px; }
+svg .strong, .strong { font-weight: 600; }
+svg .group { fill: none; stroke: var(--line); }
+.node { cursor: pointer; }
+.node .box { fill: var(--bg); stroke: var(--muted); }
+.node.issue .box, .node.fold .box { fill: var(--head); }
+.node.fold .box { stroke-dasharray: 4 3; }
+.node.fold text { fill: var(--link); font-style: italic; }
+.node.selected .box { stroke: var(--link); stroke-width: 3; }
+.node:focus { outline: none; }
+.node:focus .box { stroke: var(--link); stroke-width: 2; }
+.badge.low { fill: var(--low); } .badge.medium { fill: var(--medium); } .badge.high { fill: var(--high); }
+svg .badge-letter { fill: var(--bg); font-size: 11px; font-weight: 700; }
+svg .votes { fill: var(--link); font-size: 11px; font-weight: 600; }
+.edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.edge.fixes { stroke-dasharray: 5 4; }
+.arrowhead { fill: var(--muted); }
+svg .edge-label { fill: var(--muted); font-size: 11px; paint-order: stroke; stroke: var(--bg);
+  stroke-width: 4px; stroke-linejoin: round; }
+.cluster { fill: none; stroke: var(--medium); stroke-width: 1.5; stroke-dasharray: 2 3; }
+.pick select { font: inherit; max-width: 100%; }
+.members { padding-left: 0; list-style: none; }
+.set-key::before { content: \"\"; display: inline-block; width: 10px; height: 10px; margin-right: 6px;
+  border-radius: 50%; background: var(--line); }
+.set-key.set-0::before { background: var(--set0); } .set-key.set-1::before { background: var(--set1); }
+.set-key.set-2::before { background: var(--set2); }
+.set { fill-opacity: 0.18; stroke-width: 2; }
+.set-0 { fill: var(--set0); stroke: var(--set0); } .set-1 { fill: var(--set1); stroke: var(--set1); }
+.set-2 { fill: var(--set2); stroke: var(--set2); }
+svg .region { font-weight: 600; cursor: pointer; }
+svg .region.chosen { fill: var(--link); text-decoration: underline; }
+.upset .row-bg { fill: var(--head); }
+.upset .hit { fill: transparent; cursor: pointer; }
+.upset .bar { fill: var(--muted); } .upset .bar.chosen { fill: var(--link); }
+.upset .dot { fill: var(--line); } .upset .dot.on { fill: var(--fg); }
+.upset .dot-line { stroke: var(--fg); stroke-width: 2; }
+.regions { padding-left: 18px; }
+.regions li.chosen > button { font-weight: 600; }
+ul.tree, ul.tree ul { list-style: none; margin: 0; padding: 0; }
+ul.tree ul { margin-left: 9px; padding-left: 12px; border-left: 1px solid var(--line); }
+.tree .row { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 2px 4px; font: inherit;
+  color: var(--fg); background: none; border: none; border-radius: 4px; text-align: left; cursor: pointer; }
+.tree .row:hover { background: var(--head); }
+.tree .row.selected { outline: 2px solid var(--link); }
+.tree .row .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree .row .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.tree .fold { padding: 2px 4px; }
+.tree-box h3 { margin-top: 12px; }
+.code li { padding: 1px 0; }
+.code .dir { font-weight: 600; }
+.code .mark { display: inline-block; width: 1em; font-weight: 700; color: var(--link); }
+.code li.marked { color: var(--link); }
 ";
 
 #[cfg(test)]
