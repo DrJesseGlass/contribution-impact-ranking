@@ -63,6 +63,8 @@ pub struct Type {
     /// files in an end point the change adds nor `allow_edits`. Empty when
     /// the change is the addition and nothing else.
     pub also_changes: Vec<String>,
+    /// The end point kind the matched rule adds, if it is an `adds` rule.
+    pub adds: Option<String>,
 }
 
 /// The end points a change's files fall in (L0: by path alone).
@@ -201,6 +203,11 @@ impl Classifier {
             .collect()
     }
 
+    /// Whether the base tree has `path`, a file or a directory.
+    pub fn exists(&self, path: &str) -> bool {
+        self.tree.contains(path)
+    }
+
     /// How many end points of each kind the base tree has.
     pub fn counts(&self) -> BTreeMap<&str, usize> {
         self.kinds
@@ -240,12 +247,14 @@ impl Classifier {
             .types
             .iter()
             .filter_map(|(name, rules)| {
-                let also_changes = rules
-                    .iter()
-                    .find_map(|rule| self.check(rule, item, files, complete, &reach))?;
+                let (also_changes, adds) = rules.iter().find_map(|rule| {
+                    let also_changes = self.check(rule, item, files, complete, &reach)?;
+                    Some((also_changes, rule.adds.clone()))
+                })?;
                 Some(Type {
                     name: name.clone(),
                     also_changes,
+                    adds,
                 })
             })
             .collect();

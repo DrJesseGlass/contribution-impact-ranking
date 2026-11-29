@@ -21,6 +21,8 @@ pub struct Stack {
     /// Lines added and deleted by its own non-merge commits.
     pub additions: u64,
     pub deletions: u64,
+    /// Lines its own commits add and delete, by path, summed over them.
+    pub files: BTreeMap<String, u64>,
 }
 
 /// Finds every change stacked on another.
@@ -78,6 +80,10 @@ fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
                 .iter()
                 .filter(|commit| !all_bases.iter().any(|&a| sets[a].has(commit)))
                 .collect();
+            let mut files: BTreeMap<String, u64> = BTreeMap::new();
+            for (path, lines) in own.iter().flat_map(|commit| &commit.files) {
+                *files.entry(path.clone()).or_default() += lines;
+            }
             Stack {
                 number: facts[b].number,
                 bases: direct,
@@ -85,6 +91,7 @@ fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
                 new_merges: own.iter().filter(|commit| commit.merge).count(),
                 additions: own.iter().map(|commit| commit.additions).sum(),
                 deletions: own.iter().map(|commit| commit.deletions).sum(),
+                files,
             }
         })
         .collect()
@@ -492,6 +499,11 @@ mod tests {
             patch_id: patch_id.map(String::from),
             additions: 10,
             deletions: 1,
+            // Merges have no files of their own.
+            files: match patch_id {
+                Some(_) => BTreeMap::from([(format!("{sha}.rs"), 11), ("lib.rs".into(), 1)]),
+                None => BTreeMap::new(),
+            },
         }
     }
 
@@ -531,6 +543,8 @@ mod tests {
                 new_merges: 1,
                 additions: 20,
                 deletions: 2,
+                // b2 is a1's rebase, so only b3 is its own.
+                files: BTreeMap::from([("b3.rs".into(), 11), ("lib.rs".into(), 1)]),
             }]
         );
         assert_eq!(series(&stacks), [vec![1, 2]]);

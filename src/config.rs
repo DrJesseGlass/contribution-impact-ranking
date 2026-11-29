@@ -33,6 +33,121 @@ pub struct Config {
     /// Machines code can be specific to: an architecture, or an accelerator.
     #[serde(default)]
     pub machines: BTreeMap<String, Machine>,
+    /// How much each class of file weighs in effective size.
+    #[serde(default)]
+    pub size: Size,
+    #[serde(default)]
+    pub risk: Risk,
+}
+
+/// Effective size: lines changed, each weighted by the class of its file.
+/// A file in no class is source and weighs 1; a file in several takes the
+/// lowest weight.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Size {
+    /// Effective lines a reviewer reads in an hour, for the estimated
+    /// review time.
+    #[serde(default = "Size::default_rate")]
+    pub lines_per_hour: f64,
+    /// Tests and benchmarks. A change with any has tests, for risk.
+    pub tests: Option<SizeClass>,
+    pub examples: Option<SizeClass>,
+    pub docs: Option<SizeClass>,
+    /// Generated or vendored code, read by tools or kept upstream.
+    pub generated: Option<SizeClass>,
+}
+
+impl Size {
+    fn default_rate() -> f64 {
+        400.0
+    }
+
+    /// The classes that are set, by name.
+    pub fn classes(&self) -> impl Iterator<Item = (&'static str, &SizeClass)> {
+        [
+            ("tests", &self.tests),
+            ("examples", &self.examples),
+            ("docs", &self.docs),
+            ("generated", &self.generated),
+        ]
+        .into_iter()
+        .filter_map(|(name, class)| Some((name, class.as_ref()?)))
+    }
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self {
+            lines_per_hour: Self::default_rate(),
+            tests: None,
+            examples: None,
+            docs: None,
+            generated: None,
+        }
+    }
+}
+
+/// Files matching `paths`, or inside a directory they match.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeClass {
+    /// From 0 to 1.
+    pub weight: f64,
+    pub paths: Vec<String>,
+}
+
+/// The risk tier's rules. A change is high risk when it changes a
+/// `careful` file or edits widely, lowered to medium when it has tests and
+/// little shared source; low when it only adds end points, has only
+/// `low_types` and little shared source, or edits at most one end point
+/// and no shared source; otherwise medium.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Risk {
+    /// Files whose changes need the most care, such as autograd core and
+    /// device dispatch. Only files the base tree has count: a new one is
+    /// not yet depended on.
+    #[serde(default)]
+    pub careful: Vec<String>,
+    /// The share of a kind's end points a change edits, and at least three
+    /// of them, for it to edit widely.
+    #[serde(default = "Risk::default_wide")]
+    pub wide: f64,
+    /// Effective lines of shared source at most, for high risk with tests
+    /// to be lowered.
+    #[serde(default = "Risk::default_small")]
+    pub small: u64,
+    /// Types that make a change low risk when it has no others and at most
+    /// `small` effective lines of shared source.
+    #[serde(default)]
+    pub low_types: Vec<String>,
+    /// End point kinds other code runs on, such as device backends: their
+    /// lines count as shared source, and editing one is not contained.
+    #[serde(default)]
+    pub depended_on: Vec<String>,
+}
+
+impl Risk {
+    fn default_wide() -> f64 {
+        0.1
+    }
+
+    fn default_small() -> u64 {
+        50
+    }
+}
+
+impl Default for Risk {
+    fn default() -> Self {
+        Self {
+            careful: Vec::new(),
+            wide: Self::default_wide(),
+            small: Self::default_small(),
+            low_types: Vec::new(),
+            depended_on: Vec::new(),
+        }
+    }
 }
 
 /// A change is specific to a machine when a line it adds or removes in a
@@ -214,6 +329,48 @@ impl Config {
             }
             if machine.cfg.is_empty() && machine.paths.is_empty() {
                 problems.push(problem(at, "sets neither `cfg` nor `paths`"));
+            }
+        }
+
+        let rate = self.size.lines_per_hour;
+        if !(rate.is_finite() && rate > 0.0) {
+            problems.push(problem("size.lines_per_hour", "must be above 0"));
+        }
+        for (name, class) in self.size.classes() {
+            let at = format!("size.{name}");
+            compile_all(&at, "paths", &class.paths, anywhere, NOTHING, &mut problems);
+            if class.paths.is_empty() {
+                problems.push(problem(format!("{at}.paths"), "is empty"));
+            }
+            if !(0.0..=1.0).contains(&class.weight) {
+                problems.push(problem(format!("{at}.weight"), "must be from 0 to 1"));
+            }
+        }
+        compile_all(
+            "risk",
+            "careful",
+            &self.risk.careful,
+            anywhere,
+            NOTHING,
+            &mut problems,
+        );
+        if !(self.risk.wide > 0.0 && self.risk.wide <= 1.0) {
+            problems.push(problem("risk.wide", "must be above 0 and at most 1"));
+        }
+        for (i, name) in self.risk.low_types.iter().enumerate() {
+            if !self.types.contains_key(name) {
+                problems.push(problem(
+                    format!("risk.low_types[{i}]"),
+                    format!("`{name}` is not a type"),
+                ));
+            }
+        }
+        for (i, kind) in self.risk.depended_on.iter().enumerate() {
+            if !self.endpoints.contains_key(kind) {
+                problems.push(problem(
+                    format!("risk.depended_on[{i}]"),
+                    format!("`{kind}` is not an end point kind"),
+                ));
             }
         }
 
@@ -530,6 +687,54 @@ mod tests {
             ]
         );
         assert_eq!(problems[0].message, "`model/*` matches nothing");
+    }
+
+    #[test]
+    fn size_and_risk_are_checked() {
+        let problems = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/*\"]
+            [[types.docs]]
+            match = \"all\"
+            paths = [\"**/*.md\"]
+            [size]
+            lines_per_hour = 0
+            [size.tests]
+            weight = 1.5
+            paths = [\"**/tests\"]
+            [size.docs]
+            weight = 0.25
+            paths = []
+            [risk]
+            careful = [\"core/src/backprop.rs\", \"core/src/device.rs\"]
+            wide = 0
+            low_types = [\"docs\", \"infra\"]
+            depended_on = [\"backends\"]"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            locations(&problems),
+            [
+                "size.lines_per_hour",
+                "size.tests.paths[0]",
+                "size.tests.weight",
+                "size.docs.paths",
+                "risk.careful[1]",
+                "risk.wide",
+                "risk.low_types[1]",
+                "risk.depended_on[0]",
+            ]
+        );
+        // Left out, they weigh nothing less than source and mark nothing.
+        let config = Config::parse(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/*\"]"
+        ))
+        .unwrap();
+        assert_eq!(config.size.classes().count(), 0);
+        assert_eq!((config.risk.wide, config.risk.small), (0.1, 50));
     }
 
     #[test]
