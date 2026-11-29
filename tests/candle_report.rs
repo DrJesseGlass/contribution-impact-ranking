@@ -106,6 +106,16 @@ fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
         placed += numbers.len();
     }
     assert_eq!(placed, 39);
+    // Every base in a change's lane comes before it.
+    for stack in &report.stacks {
+        let head = report.change(stack.number).unwrap();
+        for base in &stack.bases {
+            let base = report.change(*base).unwrap();
+            if base.lane == head.lane {
+                assert!(base.rank < head.rank, "#{} #{}", base.number, head.number);
+            }
+        }
+    }
     // High risk is careful, and low risk fast unless it is a performance
     // change.
     let lane = |number| report.change(number).unwrap().lane;

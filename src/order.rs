@@ -109,7 +109,42 @@ pub fn review_order(candidates: &[Candidate]) -> BTreeMap<Lane, Vec<u64>> {
     for candidate in &sorted {
         order.place(candidate.number);
     }
-    order.lanes
+    let mut lanes = std::mem::take(&mut order.lanes);
+    for numbers in lanes.values_mut() {
+        *numbers = bases_first(numbers, &order.by_number);
+    }
+    lanes
+}
+
+/// `numbers` with each change after its bases among them, and otherwise in
+/// the same order. Placing a cluster after its first member can reach a
+/// change whose base is still being placed, when the cluster spans two
+/// levels of a stack (#4 duplicates #1 and #3, which is stacked on #2,
+/// which is stacked on #1), and that change would come out before its
+/// base. A change waits until its bases are out, and follows as soon as
+/// they are.
+fn bases_first(numbers: &[u64], by_number: &HashMap<u64, &Candidate>) -> Vec<u64> {
+    let listed: HashSet<u64> = numbers.iter().copied().collect();
+    let ready = |number: u64, out: &HashSet<u64>| {
+        by_number[&number]
+            .bases
+            .iter()
+            .all(|base| !listed.contains(base) || out.contains(base))
+    };
+    let mut order = Vec::with_capacity(numbers.len());
+    let mut out = HashSet::new();
+    let mut waiting: Vec<u64> = Vec::new();
+    for &number in numbers {
+        waiting.push(number);
+        while let Some(i) = waiting.iter().position(|&n| ready(n, &out)) {
+            let next = waiting.remove(i);
+            out.insert(next);
+            order.push(next);
+        }
+    }
+    // Only a cycle of bases, which stacks don't form, is left waiting.
+    order.extend(waiting);
+    order
 }
 
 struct Order<'a> {
@@ -258,5 +293,22 @@ mod tests {
         // its bases: #50 comes before #44.
         assert_eq!(order[&Lane::Standard], [42, 41, 50, 44, 40, 51]);
         assert_eq!(order[&Lane::Fast], [43]);
+    }
+
+    #[test]
+    fn a_cluster_across_a_stack_keeps_bases_first() {
+        // #3 is stacked on #2, which is stacked on #1, and #4 duplicates #1
+        // and #3. #2 is worth most, so it pulls #1 forward, and #1's
+        // cluster follows it; #3 has to wait for #2.
+        let member = |number| Candidate {
+            cluster: Some(1),
+            ..candidate(number, 0, 1.0)
+        };
+        let mut middle = candidate(2, 5, 1.0);
+        middle.bases = vec![1];
+        let mut top = member(3);
+        top.bases = vec![2];
+        let order = standard(&[member(1), middle, top, member(4), candidate(5, 0, 0.5)]);
+        assert_eq!(order, [1, 4, 2, 3, 5]);
     }
 }
