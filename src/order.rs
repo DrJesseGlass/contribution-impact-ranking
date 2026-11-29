@@ -1,0 +1,314 @@
+//! Review order: the lane each change goes to, and the order to review a
+//! lane's changes in.
+//!
+//! The lane follows the risk tier, as bors rollups and nixpkgs `staging`
+//! split work: high risk goes to the careful lane, low risk to the fast
+//! lane, which is reviewed in batches, and the rest to the standard lane.
+//! A change with a type the config marks unbatched (a performance change,
+//! which needs measurements of its own) never goes to the fast lane.
+//!
+//! Within a lane, changes go by value per hour of review: in M1 the votes a
+//! change has and inherits, over its estimated review time. Equal value
+//! goes to the quicker review, then to the older change, and drafts go
+//! last. Two rules then move changes, so the order can be followed: the
+//! bases a change is stacked on come before it, so a valued head pulls its
+//! bases forward; and the other members of a duplicate cluster follow the
+//! first of them, so copies of the same work are reviewed together. Both
+//! keep to the lane.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::scores::Tier;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lane {
+    Fast,
+    Standard,
+    Careful,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 3] = [Lane::Fast, Lane::Standard, Lane::Careful];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Lane::Fast => "fast",
+            Lane::Standard => "standard",
+            Lane::Careful => "careful",
+        }
+    }
+}
+
+/// The lane for a change of this tier and these types.
+pub fn lane<'a>(
+    tier: Tier,
+    types: impl IntoIterator<Item = &'a str>,
+    unbatched: &[String],
+) -> Lane {
+    let batched = || !types.into_iter().any(|t| unbatched.iter().any(|u| u == t));
+    match tier {
+        Tier::High => Lane::Careful,
+        Tier::Low if batched() => Lane::Fast,
+        _ => Lane::Standard,
+    }
+}
+
+/// The least a review takes, in hours, so that a change with no effective
+/// lines (only generated files, say) isn't worth infinitely much per hour.
+pub const MIN_HOURS: f64 = 1.0 / 60.0;
+
+/// What the order reads of a change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub number: u64,
+    pub lane: Lane,
+    pub draft: bool,
+    /// Its votes, own and inherited.
+    pub votes: u64,
+    /// Its estimated review time.
+    pub hours: f64,
+    /// The changes it is stacked on.
+    pub bases: Vec<u64>,
+    /// Its duplicate cluster, by any id the clusters share.
+    pub cluster: Option<usize>,
+}
+
+impl Candidate {
+    /// Votes per hour of review.
+    pub fn per_hour(&self) -> f64 {
+        self.votes as f64 / self.hours.max(MIN_HOURS)
+    }
+}
+
+/// Each lane's changes, in review order. Bases and cluster members that
+/// aren't candidates are left out.
+pub fn review_order(candidates: &[Candidate]) -> BTreeMap<Lane, Vec<u64>> {
+    let mut sorted: Vec<&Candidate> = candidates.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.draft
+            .cmp(&b.draft)
+            .then(b.per_hour().total_cmp(&a.per_hour()))
+            .then(a.hours.total_cmp(&b.hours))
+            .then(a.number.cmp(&b.number))
+    });
+    let mut members: HashMap<usize, Vec<u64>> = HashMap::new();
+    for candidate in &sorted {
+        if let Some(cluster) = candidate.cluster {
+            members.entry(cluster).or_default().push(candidate.number);
+        }
+    }
+    let mut order = Order {
+        by_number: sorted.iter().map(|c| (c.number, *c)).collect(),
+        members,
+        placed: HashSet::new(),
+        lanes: BTreeMap::new(),
+    };
+    for candidate in &sorted {
+        order.place(candidate.number);
+    }
+    let mut lanes = std::mem::take(&mut order.lanes);
+    for numbers in lanes.values_mut() {
+        *numbers = bases_first(numbers, &order.by_number);
+    }
+    lanes
+}
+
+/// `numbers` with each change after its bases among them, and otherwise in
+/// the same order. Placing a cluster after its first member can reach a
+/// change whose base is still being placed, when the cluster spans two
+/// levels of a stack (#4 duplicates #1 and #3, which is stacked on #2,
+/// which is stacked on #1), and that change would come out before its
+/// base. A change waits until its bases are out, and follows as soon as
+/// they are.
+fn bases_first(numbers: &[u64], by_number: &HashMap<u64, &Candidate>) -> Vec<u64> {
+    let listed: HashSet<u64> = numbers.iter().copied().collect();
+    let ready = |number: u64, out: &HashSet<u64>| {
+        by_number[&number]
+            .bases
+            .iter()
+            .all(|base| !listed.contains(base) || out.contains(base))
+    };
+    let mut order = Vec::with_capacity(numbers.len());
+    let mut out = HashSet::new();
+    let mut waiting: Vec<u64> = Vec::new();
+    for &number in numbers {
+        waiting.push(number);
+        while let Some(i) = waiting.iter().position(|&n| ready(n, &out)) {
+            let next = waiting.remove(i);
+            out.insert(next);
+            order.push(next);
+        }
+    }
+    // Only a cycle of bases, which stacks don't form, is left waiting.
+    order.extend(waiting);
+    order
+}
+
+struct Order<'a> {
+    by_number: HashMap<u64, &'a Candidate>,
+    /// Each cluster's members, in sorted order.
+    members: HashMap<usize, Vec<u64>>,
+    placed: HashSet<u64>,
+    lanes: BTreeMap<Lane, Vec<u64>>,
+}
+
+impl Order<'_> {
+    /// Places `number` after its bases in the lane, and then the rest of
+    /// its cluster in the lane.
+    fn place(&mut self, number: u64) {
+        if !self.placed.insert(number) {
+            return;
+        }
+        let candidate = self.by_number[&number];
+        let in_lane = |order: &Self, other: &u64| {
+            order
+                .by_number
+                .get(other)
+                .is_some_and(|c| c.lane == candidate.lane)
+        };
+        for base in &candidate.bases {
+            if in_lane(self, base) {
+                self.place(*base);
+            }
+        }
+        self.lanes.entry(candidate.lane).or_default().push(number);
+        let mates = candidate
+            .cluster
+            .and_then(|cluster| self.members.get(&cluster))
+            .cloned()
+            .unwrap_or_default();
+        for mate in mates {
+            if in_lane(self, &mate) {
+                self.place(mate);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(number: u64, votes: u64, hours: f64) -> Candidate {
+        Candidate {
+            number,
+            lane: Lane::Standard,
+            draft: false,
+            votes,
+            hours,
+            bases: Vec::new(),
+            cluster: None,
+        }
+    }
+
+    fn standard(candidates: &[Candidate]) -> Vec<u64> {
+        review_order(candidates)
+            .remove(&Lane::Standard)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_tier_sets_the_lane_and_unbatched_types_leave_the_fast_one() {
+        let unbatched = vec!["cpu-perf".to_string()];
+        assert_eq!(lane(Tier::High, ["docs"], &unbatched), Lane::Careful);
+        assert_eq!(lane(Tier::Medium, ["docs"], &unbatched), Lane::Standard);
+        assert_eq!(lane(Tier::Low, ["docs"], &unbatched), Lane::Fast);
+        assert_eq!(lane(Tier::Low, [], &unbatched), Lane::Fast);
+        assert_eq!(
+            lane(Tier::Low, ["op-kernel", "cpu-perf"], &unbatched),
+            Lane::Standard
+        );
+    }
+
+    #[test]
+    fn value_per_hour_then_the_quicker_and_older_change_and_drafts_last() {
+        let mut draft = candidate(1, 50, 0.1);
+        draft.draft = true;
+        let order = standard(&[
+            candidate(10, 1, 1.0),
+            // Ten votes in ten hours are worth one an hour too, but take
+            // longer.
+            candidate(11, 10, 10.0),
+            candidate(12, 3, 0.5),
+            draft,
+            candidate(13, 0, 0.2),
+            candidate(14, 0, 0.1),
+            // No effective lines: a minute, not nothing, so three votes in
+            // two minutes are worth more.
+            candidate(15, 1, 0.0),
+            candidate(16, 3, 2.0 / 60.0),
+            candidate(9, 0, 0.1),
+        ]);
+        assert_eq!(order, [16, 15, 12, 10, 11, 9, 14, 13, 1]);
+    }
+
+    #[test]
+    fn bases_come_first_and_pull_forward_within_the_lane() {
+        let mut head = candidate(30, 9, 1.0);
+        head.bases = vec![20, 21, 25, 99];
+        let careful = |number, votes| Candidate {
+            lane: Lane::Careful,
+            ..candidate(number, votes, 1.0)
+        };
+        let mut base = candidate(21, 0, 2.0);
+        base.bases = vec![20];
+        let order = review_order(&[
+            candidate(10, 1, 1.0),
+            candidate(20, 0, 5.0),
+            base,
+            head,
+            careful(25, 0),
+            careful(26, 1),
+        ]);
+        // #30 is worth most, so its bases come first, #20 before #21, which
+        // is stacked on it. #25 is in another lane, which #30 doesn't
+        // reorder, and #99 isn't reported.
+        assert_eq!(order[&Lane::Standard], [20, 21, 30, 10]);
+        assert_eq!(order[&Lane::Careful], [26, 25]);
+    }
+
+    #[test]
+    fn a_cluster_follows_its_first_member() {
+        let member = |number, votes, hours| Candidate {
+            cluster: Some(7),
+            ..candidate(number, votes, hours)
+        };
+        let mut other_lane = member(43, 0, 0.1);
+        other_lane.lane = Lane::Fast;
+        let mut stacked = member(44, 0, 3.0);
+        stacked.bases = vec![50];
+        let order = review_order(&[
+            candidate(40, 2, 1.0),
+            member(41, 0, 2.0),
+            member(42, 5, 1.0),
+            other_lane,
+            stacked,
+            candidate(50, 0, 0.5),
+            candidate(51, 0, 0.1),
+        ]);
+        // #42 leads, then the rest of its cluster in the lane, each after
+        // its bases: #50 comes before #44.
+        assert_eq!(order[&Lane::Standard], [42, 41, 50, 44, 40, 51]);
+        assert_eq!(order[&Lane::Fast], [43]);
+    }
+
+    #[test]
+    fn a_cluster_across_a_stack_keeps_bases_first() {
+        // #3 is stacked on #2, which is stacked on #1, and #4 duplicates #1
+        // and #3. #2 is worth most, so it pulls #1 forward, and #1's
+        // cluster follows it; #3 has to wait for #2.
+        let member = |number| Candidate {
+            cluster: Some(1),
+            ..candidate(number, 0, 1.0)
+        };
+        let mut middle = candidate(2, 5, 1.0);
+        middle.bases = vec![1];
+        let mut top = member(3);
+        top.bases = vec![2];
+        let order = standard(&[member(1), middle, top, member(4), candidate(5, 0, 0.5)]);
+        assert_eq!(order, [1, 4, 2, 3, 5]);
+    }
+}

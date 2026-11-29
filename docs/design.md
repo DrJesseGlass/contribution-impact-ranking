@@ -160,6 +160,18 @@ measured.
      measurements.
 4. **Within a lane,** sort by value per minute of review time.
 
+M1 (step 7) does all of this except choosing within a pair: a cluster's
+members are listed together in each lane, after the first of them, with the
+evidence a reviewer needs to choose. Value per minute is votes, own and
+inherited, per hour of estimated review, counting at least a minute; equal
+value goes to the quicker review, then the older PR, and drafts go last. A
+PR comes after its bases in the same lane, so a valued head pulls its bases
+forward. Types in `[lanes] unbatched` (Candle's `cpu-perf`) never go to the
+fast lane. On Candle 402 of the 467 open PRs have no votes, so most of each
+lane is ordered by review time, quick reviews first; and a PR with one vote
+and a minute of review (#3851, a Metal buffer cap) comes before one with 16
+votes and four hours (#2745, DeepSeek V3), as value per minute says.
+
 ## Type taxonomy (Candle config)
 
 Assigned by rules in the target config. A PR can have several types; the LLM
@@ -312,8 +324,12 @@ untouched models"), so a PR's blast radius reads at a glance: "models 58/123"
 is 58 marked leaves in an otherwise folded tree.
 
 **How it is built.** `report` writes `report.json` (items with types, reach,
-size, votes, tier and lane; edges with their evidence; clusters; stacks)
-and a static `index.html` that reads it. All four views use only that file,
+size, votes, tier, lane and place; edges with their evidence; clusters;
+stacks), `report.csv`, and a static `index.html`. Step 7's tables are
+rendered in Rust, so they need no script and are the views' table
+equivalent; the views read the same data. A page opened from disk can't
+fetch a file beside it, so the views take the data from the page or a
+script file rather than fetching `report.json`. All four views use only that file,
 so they work unchanged for every target and source, including mailing-list
 series (M8). There is no server and no build step: plain ES modules and
 SVG, with any library vendored at a pinned version so the report works from
@@ -379,8 +395,8 @@ settle.
 | `workgraph` | Edges: stacks (with each stack's own commits and lines per file) and series; overlaps, duplicates with their evidence, and clusters |
 | `fixes` | `fixes` edges: closing references from the source, and what titles, bodies and commit headlines say |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
-| `order` | Lanes and review order |
-| `report` | Static HTML, CSV/JSON; Projects v2 sync |
+| `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
+| `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report`. Later Projects v2 sync |
 
 CLI subcommands: `check-config`, `record-fixtures`, `record-facts`,
 `snapshot`, `analyze`, `report`, `sync-project`.
@@ -413,8 +429,8 @@ its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
 `paths` and `exclude`, `[[types.<name>]]` rules with `match`, `paths`,
 `files`, `adds`, `allow_edits` and `title`, `[machines.<name>]` with `cfg`
 and `paths`, `[size]` with `lines_per_hour` and a `weight` and `paths` per
-class, and `[risk]` with `careful`, `wide`, `small`, `low_types` and
-`depended_on`. `check-config` validates it
+class, `[risk]` with `careful`, `wide`, `small`, `low_types` and
+`depended_on`, and `[lanes]` with `unbatched`. `check-config` validates it
 against a revision of a local clone:
 
 ```sh
@@ -466,7 +482,7 @@ they are not tests.
 | 4 (done) | `repo`: fetch PR heads, commit ancestry, `patch-id`; `stacked-on` and `series` edges; incremental size. Diff signals: machines from `cfg` predicates and paths, rename sources in reach. A function-name rule for backward passes was measured and dropped (see `autograd-training`) | #3668 is stacked on #3664-#3667 with 8 new commits; #3723 and #3722 are `cpu-perf` aarch64. Measured 2026-11-27 on 467 open PRs: 13 stacks in 13 series; #3668 has 8 commits of its own (3 merges), +293 -139, and #3684 6 on #3682. Fetching every head took about 50 s and 27 MB, reading their facts 25 s on 8 threads; a run with nothing new takes under a second |
 | 5 (done) | `items`: changed and added Rust items from `syn`; per-file change fingerprints; `overlaps`, `duplicates` with evidence, clusters | The fused-backward cluster, without the six backend and pinned-memory PRs that also edit `ops.rs`; the conv_transpose1d pair; the #3723/#3667 overlap. Measured 2026-11-27 on 467 open PRs: 2,366 Rust files parsed, none failing; 1,620 overlapping pairs and 79 duplicate pairs in 36 clusters; reading every head's facts took 17 s on 8 threads |
 | 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 324 medium (15 lowered from high) and 102 low; #3668 is 338 effective lines in its own commits |
-| 7 | `analyze` + `report`: static HTML, CSV, JSON | The report shows every M1 fixture |
+| 7 (done) | `order`: lanes and review order; `report`: one report for `analyze` and for static HTML, CSV and JSON | The report shows every M1 fixture. Measured 2026-11-28 on 467 open PRs: fast lane 102, standard 324, careful 41; the fused-backward cluster at 111-115 of the standard lane, #3668 at 274 right after its bases, the conv_transpose1d cluster at 135-138; `index.html` 827 KB, `report.csv` 118 KB, `report.json` 1.7 MB, written in a second from cached facts |
 | 8 | [Graphical interface](#graphical-interface): work graph, overlap, dependency tree and reach map over `report.json`, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding |
 
 ### M4: Hugging Face repositories

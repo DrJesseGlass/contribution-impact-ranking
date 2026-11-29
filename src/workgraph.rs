@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use serde::Serialize;
+
 use crate::model::ItemRef;
 use crate::repo::{CommitFacts, Facts};
 
 /// A change built on other open changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stack {
     pub number: u64,
     /// The changes it is directly stacked on, in number order. A base of a
@@ -108,7 +110,7 @@ pub fn series(stacks: &[Stack]) -> Vec<Vec<u64>> {
 }
 
 /// An item in a file, named as [`crate::items`] names it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct FileItem {
     pub path: String,
     pub item: String,
@@ -118,7 +120,7 @@ pub struct FileItem {
 /// the other conflict. Of sampled Candle pairs that each merge cleanly onto
 /// `main`, 17 of 65 that share an item conflict with each other, against 3
 /// of 63 that share only a Rust file, so a shared file alone doesn't count.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overlap {
     /// The two changes, lower number first.
     pub pair: (u64, u64),
@@ -158,7 +160,8 @@ pub struct Work<'a> {
 }
 
 /// Why two changes look like the same work.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Evidence {
     /// Both hold this many of the same commits, by SHA or patch id, and
     /// neither is stacked on the other: the same work submitted twice, or
@@ -180,7 +183,7 @@ pub enum Evidence {
 }
 
 /// Two changes that look like the same work, and why.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Duplicate {
     /// The two changes, lower number first.
     pub pair: (u64, u64),

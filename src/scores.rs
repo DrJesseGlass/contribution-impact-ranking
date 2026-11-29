@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use globset::GlobMatcher;
+use serde::Serialize;
 
 use crate::classify::{Classification, Classifier};
 use crate::config::{self, Config};
@@ -17,13 +18,13 @@ use crate::repo::Facts;
 use crate::workgraph::Stack;
 
 /// Thumbs-up on a change and on the issues it fixes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Votes {
     pub own: u64,
     pub through: Vec<Inherited>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Inherited {
     pub issue: ItemRef,
     pub how: How,
@@ -100,10 +101,11 @@ impl Own {
 }
 
 /// Lines changed, each weighted by its file's class.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Size {
     pub effective: f64,
-    /// Lines by class, source included, with each class's weight.
+    /// Lines by class, source included, with each class's weight: in
+    /// JSON, `[lines, weight]`.
     pub classes: BTreeMap<&'static str, (u64, f64)>,
     pub hours: f64,
 }
@@ -123,7 +125,8 @@ pub struct Scorer {
     depended_on: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tier {
     Low,
     Medium,
@@ -140,7 +143,7 @@ impl Tier {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Risk {
     pub tier: Tier,
     /// What set the tier: for high, everything that makes it high.
@@ -154,7 +157,8 @@ pub struct Risk {
     pub tests: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reason {
     /// High: changes files the config marks careful.
     Careful(Vec<String>),

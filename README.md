@@ -32,7 +32,14 @@ plans for other Hugging Face repositories and the Linux kernel) is in
 into a work clone, machines and stacks (step 4; `record-facts` freezes those
 facts for tests), overlapping and duplicate PRs with their clusters
 (step 5), and for each PR its votes (its own and those of the issues it
-fixes), effective size and risk tier (step 6).
+fixes), effective size and risk tier (step 6). `report` writes the same
+analysis as one static HTML page, with each lane in review order, plus CSV
+and JSON (step 7):
+
+```sh
+cargo run --release -- report --target targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main
+```
 
 ## Documents
 

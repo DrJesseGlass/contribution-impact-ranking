@@ -1,0 +1,454 @@
+//! The report as `analyze` prints it: a few lines per change, newest
+//! first, then tallies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use super::{ChangeReport, Report, numbered};
+use crate::fixes::How;
+use crate::order::Lane;
+use crate::scores::{self, Reason, Risk, Size, Tier, Votes};
+use crate::workgraph::{Evidence, Stack};
+
+pub fn text(report: &Report) -> String {
+    let mut out = String::new();
+    let line = |out: &mut String, text: &str| {
+        out.push_str(text);
+        out.push('\n');
+    };
+    line(
+        &mut out,
+        &format!(
+            "{}: {} pull requests, compared with {} ({})",
+            report.repository,
+            report.changes.len(),
+            report.rev,
+            report.short_commit()
+        ),
+    );
+    let counts: Vec<String> = report
+        .endpoints
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    line(&mut out, &format!("end points: {}", counts.join(", ")));
+    line(&mut out, "reach: +N end points added, ~N edited\n");
+
+    let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut machine_tally: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
+    let mut lanes: BTreeMap<Lane, usize> = BTreeMap::new();
+    let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
+    for change in &report.changes {
+        for text in describe(change) {
+            line(&mut out, &text);
+        }
+        line(&mut out, &format!("       {}", describe_risk(&change.risk)));
+        line(&mut out, &format!("       {}", describe_size(change)));
+        line(
+            &mut out,
+            &format!(
+                "       {}",
+                describe_votes(&change.votes, &report.repository)
+            ),
+        );
+        let in_lane = report.lanes.get(&change.lane).map_or(0, Vec::len);
+        *lanes.entry(change.lane).or_default() += 1;
+        line(
+            &mut out,
+            &format!(
+                "       lane {}, {} of {in_lane}",
+                change.lane.name(),
+                change.rank
+            ),
+        );
+        *tiers.entry(change.risk.tier).or_default() += 1;
+        let open = change.votes.through.iter().filter(|i| i.votes.is_some());
+        fix_edges += open.clone().count();
+        found_in_text += open.filter(|i| i.how != How::Closes).count();
+        inheriting += usize::from(change.votes.inherited() > 0);
+        if let Some(stack) = report.stack(change.number) {
+            line(&mut out, &format!("       {}", describe_stack(stack)));
+        }
+        if !change.base_of.is_empty() {
+            line(
+                &mut out,
+                &format!("       base of {}", numbered(&change.base_of)),
+            );
+        }
+        let mut others: BTreeSet<u64> = report.overlaps_of(change.number).map(|(o, _)| o).collect();
+        for (other, duplicate) in report.duplicates_of(change.number) {
+            others.remove(&other);
+            line(
+                &mut out,
+                &format!(
+                    "       duplicates #{other}: {}",
+                    describe_duplicate(&duplicate.evidence, &report.repository)
+                ),
+            );
+        }
+        if !others.is_empty() {
+            let others: Vec<u64> = others.into_iter().collect();
+            let shown = &others[..others.len().min(12)];
+            let more = match others.len() - shown.len() {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            line(
+                &mut out,
+                &format!("       overlaps {}{more}", numbered(shown)),
+            );
+        }
+        for machine in &change.machines {
+            *machine_tally.entry(machine).or_default() += 1;
+        }
+        if change.types.is_empty() {
+            *tally.entry("(none)").or_default() += 1;
+        }
+        for t in &change.types {
+            *tally.entry(&t.name).or_default() += 1;
+        }
+    }
+    let tally: Vec<String> = tally
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    line(&mut out, &format!("\ntypes: {}", tally.join(", ")));
+    let machine_tally: Vec<String> = machine_tally
+        .iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect();
+    if !machine_tally.is_empty() {
+        line(&mut out, &format!("machines: {}", machine_tally.join(", ")));
+    }
+    let tiers: Vec<String> = tiers
+        .iter()
+        .rev()
+        .map(|(tier, count)| format!("{} {count}", tier.name()))
+        .collect();
+    line(&mut out, &format!("risk: {}", tiers.join(", ")));
+    let lanes: Vec<String> = Lane::ALL
+        .iter()
+        .map(|lane| format!("{} {}", lane.name(), lanes.get(lane).unwrap_or(&0)))
+        .collect();
+    line(&mut out, &format!("lanes: {}", lanes.join(", ")));
+    line(
+        &mut out,
+        &format!(
+            "fixes: {fix_edges} edges to open issues, {found_in_text} of them found in titles, \
+             bodies and commits; {inheriting} pull requests inherit votes"
+        ),
+    );
+    let reported = |numbers: &&Vec<u64>| numbers.iter().any(|n| report.change(*n).is_some());
+    // Series found among all open pull requests, holding one reported here.
+    let series: Vec<String> = report
+        .series
+        .iter()
+        .filter(reported)
+        .map(|s| numbered(s))
+        .collect();
+    if !series.is_empty() {
+        line(&mut out, &format!("series: {}", series.join("; ")));
+    }
+    line(
+        &mut out,
+        &format!(
+            "among the {} pull requests compared: {} overlapping pairs, \
+             {} duplicate pairs in {} clusters",
+            report.compared,
+            report.overlaps.len(),
+            report.duplicates.len(),
+            report.clusters.len()
+        ),
+    );
+    let clusters: Vec<String> = report
+        .clusters
+        .iter()
+        .filter(reported)
+        .map(|c| numbered(c))
+        .collect();
+    if !clusters.is_empty() {
+        line(&mut out, &format!("clusters: {}", clusters.join("; ")));
+    }
+    out
+}
+
+/// One line per change, plus one per type that also changes more.
+fn describe(change: &ChangeReport) -> Vec<String> {
+    let types: Vec<&str> = change.types.iter().map(|t| t.name.as_str()).collect();
+    let mut types = if types.is_empty() {
+        "-".to_string()
+    } else {
+        types.join(", ")
+    };
+    if !change.machines.is_empty() {
+        types = format!("{types} [{}]", change.machines.join(", "));
+    }
+    let mut lines = vec![format!(
+        "#{:<5} {types:<32} {}",
+        change.number,
+        describe_reach(change)
+    )];
+    for t in change.types.iter().filter(|t| !t.also_changes.is_empty()) {
+        let files: usize = t.also_changes.iter().map(|g| g.paths.len()).sum();
+        lines.push(format!(
+            "       {} also changes {files} file{}: {}",
+            t.name,
+            plural(files),
+            describe_also(change, &t.name)
+        ));
+    }
+    lines
+}
+
+/// `models +1 ~2, 3 shared files`.
+pub(super) fn describe_reach(change: &ChangeReport) -> String {
+    let mut reach: Vec<String> = change
+        .reach
+        .iter()
+        .map(|(kind, touched)| {
+            let mut parts = vec![kind.to_string()];
+            if !touched.added.is_empty() {
+                parts.push(format!("+{}", touched.added.len()));
+            }
+            if !touched.edited.is_empty() {
+                parts.push(format!("~{}", touched.edited.len()));
+            }
+            parts.join(" ")
+        })
+        .collect();
+    if !change.shared_files.is_empty() {
+        let n = change.shared_files.len();
+        reach.push(format!("{n} shared file{}", plural(n)));
+    }
+    if (change.files_listed as u64) < change.file_count {
+        // Types that need every file can't match, and reach is partial.
+        reach.push(format!(
+            "file list incomplete: {} of {}",
+            change.files_listed, change.file_count
+        ));
+    }
+    reach.join(", ")
+}
+
+/// What a type also changes, at most six groups.
+pub(super) fn describe_also(change: &ChangeReport, name: &str) -> String {
+    let Some(t) = change.types.iter().find(|t| t.name == name) else {
+        return String::new();
+    };
+    let mut shown: Vec<String> = t
+        .also_changes
+        .iter()
+        .take(6)
+        .map(|group| match group.paths.as_slice() {
+            [only] if !group.endpoint => only.to_string(),
+            [_] => group.label.clone(),
+            paths => format!("{} ({} files)", group.label, paths.len()),
+        })
+        .collect();
+    if t.also_changes.len() > 6 {
+        shown.push(format!("and {} more", t.also_changes.len() - 6));
+    }
+    shown.join(", ")
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// Why two pull requests look like the same work, briefly.
+pub(super) fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
+    // The first two names, and how many more.
+    let some = |names: Vec<String>| match names.len() {
+        0..=2 => names.join(", "),
+        n => format!("{}, {} and {} more", names[0], names[1], n - 2),
+    };
+    let mut shared = None;
+    let mut issues = Vec::new();
+    let mut added = Vec::new();
+    let mut files = Vec::new();
+    let mut parts = Vec::new();
+    for found in evidence {
+        match found {
+            Evidence::SharedCommits(n) => shared = Some(*n),
+            Evidence::Closes(issue) if issue.repo == repo => {
+                issues.push(format!("#{}", issue.number))
+            }
+            Evidence::Closes(issue) => issues.push(format!("{}#{}", issue.repo, issue.number)),
+            Evidence::Adds(item) => added.push(item.item.clone()),
+            Evidence::SameChange(path) => files.push(path.clone()),
+            Evidence::Title { similarity, items } => parts.push(format!(
+                "alike titles ({similarity:.2}), both changing {}",
+                some(items.iter().map(|i| i.item.clone()).collect())
+            )),
+        }
+    }
+    if !files.is_empty() {
+        parts.insert(0, format!("the same change to {}", some(files)));
+    }
+    if !added.is_empty() {
+        parts.insert(0, format!("both add {}", some(added)));
+    }
+    if !issues.is_empty() {
+        parts.insert(0, format!("both close {}", issues.join(", ")));
+    }
+    if let Some(n) = shared {
+        let commits = if n == 1 { "commit" } else { "commits" };
+        parts.insert(0, format!("they share {n} {commits}"));
+    }
+    parts.join("; ")
+}
+
+/// The reasons a tier was set, each briefly.
+pub(super) fn describe_reasons(risk: &Risk) -> Vec<String> {
+    let some = |paths: &[String]| match paths {
+        [one] => format!("careful file {one}"),
+        [a, b] => format!("careful files {a}, {b}"),
+        [a, b, rest @ ..] => format!("careful files {a}, {b} and {} more", rest.len()),
+        [] => String::new(),
+    };
+    risk.reasons
+        .iter()
+        .map(|reason| match reason {
+            Reason::Careful(paths) => format!("changes {}", some(paths)),
+            Reason::Wide { kind, edited, of } => format!("edits {edited} of {of} {kind}"),
+            Reason::OnlyAdds(kind) => format!("only adds {kind}"),
+            Reason::OnlyTypes(names) => format!("only {}", names.join(" and ")),
+            Reason::Contained => "edits at most one end point".into(),
+        })
+        .collect()
+}
+
+/// `65 lines of shared source, no tests`.
+pub(super) fn describe_shared(risk: &Risk) -> String {
+    let lines = risk.shared_source.round();
+    format!(
+        "{lines} line{} of shared source, {}",
+        if lines == 1.0 { "" } else { "s" },
+        if risk.tests { "tests" } else { "no tests" }
+    )
+}
+
+/// The risk tier and what set it.
+fn describe_risk(risk: &Risk) -> String {
+    let reasons = describe_reasons(risk);
+    let tier = if risk.lowered {
+        format!("{}, lowered from high", risk.tier.name())
+    } else {
+        risk.tier.name().to_string()
+    };
+    match reasons.is_empty() {
+        true => format!("risk {tier}: {}", describe_shared(risk)),
+        false => format!(
+            "risk {tier}: {}; {}",
+            reasons.join("; "),
+            describe_shared(risk)
+        ),
+    }
+}
+
+/// `51 min`, `2.4 h`.
+pub(super) fn review_time(size: &Size) -> String {
+    let minutes = size.hours * 60.0;
+    if minutes < 59.5 {
+        format!("{} min", minutes.round().max(1.0))
+    } else if size.hours < 9.95 {
+        format!("{:.1} h", size.hours)
+    } else {
+        format!("{:.0} h", size.hours)
+    }
+}
+
+/// `source 245, examples 187 at 0.5`.
+pub(super) fn describe_classes(size: &Size) -> String {
+    let mut classes: Vec<String> = Vec::new();
+    if let Some((lines, _)) = size.classes.get(scores::SOURCE) {
+        classes.push(format!("{} {lines}", scores::SOURCE));
+    }
+    for (class, (lines, weight)) in &size.classes {
+        if *class != scores::SOURCE {
+            classes.push(format!("{class} {lines} at {weight}"));
+        }
+    }
+    classes.join(", ")
+}
+
+/// Effective size, the review time it suggests, and lines by class.
+fn describe_size(change: &ChangeReport) -> String {
+    let size = &change.size;
+    let at_least = if change.partial { "at least " } else { "" };
+    let commits = if change.own_commits {
+        " in its own commits"
+    } else {
+        ""
+    };
+    let lines = format!(
+        "size {at_least}{:.0} effective lines{commits}, about {}",
+        size.effective,
+        review_time(size)
+    );
+    match size.classes.is_empty() {
+        true => lines,
+        false => format!("{lines}: {}", describe_classes(size)),
+    }
+}
+
+/// `#344 +37 (body)`, one per issue fixed.
+pub(super) fn describe_fixes(votes: &Votes, repo: &str) -> Vec<String> {
+    votes
+        .through
+        .iter()
+        .map(|inherited| {
+            let issue = &inherited.issue;
+            let mut text = if issue.repo == repo {
+                format!("#{}", issue.number)
+            } else {
+                format!("{}#{}", issue.repo, issue.number)
+            };
+            match inherited.votes {
+                Some(votes) => {
+                    let _ = write!(text, " +{votes}");
+                }
+                None => text.push_str(" not open"),
+            }
+            text.push_str(how(inherited.how));
+            text
+        })
+        .collect()
+}
+
+/// How a fixes edge was found, as a suffix: nothing for a closing link.
+pub(super) fn how(how: How) -> &'static str {
+    match how {
+        How::Closes => "",
+        How::Title => " (title)",
+        How::Body => " (body)",
+        How::Commit => " (commit)",
+    }
+}
+
+/// Votes of its own and through the issues it fixes.
+fn describe_votes(votes: &Votes, repo: &str) -> String {
+    let fixes = describe_fixes(votes, repo);
+    let mut text = format!("votes {}: own {}", votes.total(), votes.own);
+    if !fixes.is_empty() {
+        let _ = write!(text, ", fixes {}", fixes.join(", "));
+    }
+    text
+}
+
+/// What a stacked pull request is built on, and what it adds to that.
+pub(super) fn describe_stack(stack: &Stack) -> String {
+    let merges = match stack.new_merges {
+        0 => String::new(),
+        n => format!(" ({n} merge{})", plural(n)),
+    };
+    format!(
+        "stacked on {}: {} commit{} of its own{merges}, +{} -{}",
+        numbered(&stack.bases),
+        stack.new_commits,
+        plural(stack.new_commits),
+        stack.additions,
+        stack.deletions
+    )
+}
