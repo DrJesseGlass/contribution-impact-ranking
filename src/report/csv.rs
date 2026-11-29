@@ -97,13 +97,18 @@ pub fn csv(report: &Report) -> String {
 }
 
 /// One CSV record: a field with a comma, quote or line break is quoted,
-/// its quotes doubled. Lines end in CRLF, as RFC 4180 has it.
+/// its quotes doubled. Lines end in CRLF, as RFC 4180 has it. A field a
+/// spreadsheet would read as a formula (a title starting with `=`, say)
+/// starts with `'`, which spreadsheets take as "this is text".
 fn record(out: &mut String, fields: impl IntoIterator<Item = String>) {
     for (i, field) in fields.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let field = ascii(&field);
+        let mut field = ascii(&field);
+        if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            field.insert(0, '\'');
+        }
         if field.contains([',', '"', '\n', '\r']) {
             out.push('"');
             out.push_str(&field.replace('"', "\"\""));
@@ -121,7 +126,7 @@ pub(super) fn ascii(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            ' '..='~' | '\n' | '\t' => out.push(c),
+            ' '..='~' | '\n' | '\r' | '\t' => out.push(c),
             '\u{2018}' | '\u{2019}' | '\u{2032}' => out.push('\''),
             '\u{201c}' | '\u{201d}' | '\u{2033}' => out.push('"'),
             '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
@@ -148,6 +153,35 @@ mod tests {
             ["plain", "a, b", "say \"hi\"", "two\nlines", ""].map(String::from),
         );
         assert_eq!(out, "plain,\"a, b\",\"say \"\"hi\"\"\",\"two\nlines\",\r\n");
+    }
+
+    #[test]
+    fn a_field_a_spreadsheet_would_run_is_text() {
+        let mut out = String::new();
+        record(
+            &mut out,
+            [
+                "=HYPERLINK(\"x\",\"y\")",
+                "+1",
+                "-fix",
+                "@sum",
+                "\tx",
+                "a=b",
+                "#3 +1",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(
+            out,
+            "\"'=HYPERLINK(\"\"x\"\",\"\"y\"\")\",'+1,'-fix,'@sum,'\tx,a=b,#3 +1\r\n"
+        );
+    }
+
+    #[test]
+    fn a_line_break_stays_one_and_is_quoted() {
+        let mut out = String::new();
+        record(&mut out, ["first\r\nsecond".to_string()]);
+        assert_eq!(out, "\"first\r\nsecond\"\r\n");
     }
 
     #[test]

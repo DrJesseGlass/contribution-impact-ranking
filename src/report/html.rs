@@ -43,7 +43,7 @@ pub fn html(report: &Report) -> String {
         "{} pull requests, compared with <code>{}</code> (<code>{}</code>)",
         report.changes.len(),
         esc(&report.rev),
-        esc(&report.commit[..12.min(report.commit.len())])
+        esc(report.short_commit())
     );
     if let Some(synced) = report.synced_at {
         let _ = write!(
@@ -344,8 +344,8 @@ fn clusters(out: &mut String, report: &Report) {
         out,
         "<section id=\"clusters\">\n<h2>Clusters: {}</h2>\n<p>Pull requests that look like \
          the same work: they share commits, close the same issue, add the same item, make the \
-         same change to a file, or have alike titles over a rarely changed item. Each lane \
-         lists a cluster's members together.</p>",
+         same change to a file, or have alike titles over a rarely changed item. Within a \
+         lane, a cluster's members are listed together.</p>",
         report.clusters.len()
     );
     for (i, cluster) in report.clusters.iter().enumerate() {
@@ -507,7 +507,7 @@ const LEGEND: &str = "<details class=\"legend\"><summary>How to read this report
 <dt>Lanes and order</dt><dd>High risk goes to the careful lane and low risk to the fast lane;
 the rest is the standard lane. Within a lane, pull requests go by votes per hour of review,
 then the quicker review, then the older; drafts go last. A pull request comes after the ones
-it is stacked on, and a duplicate cluster is listed together.</dd>
+it is stacked on, and a duplicate cluster's members in the lane are listed together.</dd>
 <dt>Reach</dt><dd>The end points (models, backends, examples) a pull request's files fall in:
 +N added, ~N edited; shared files are in no end point.</dd>
 <dt>Size</dt><dd>Effective lines: lines changed, weighted by the class of their file (tests,
@@ -552,7 +552,8 @@ small.note { margin-top: 2px; }
 .legend { margin: 8px 0; }
 .legend dt { font-weight: 600; margin-top: 6px; }
 .legend dd { margin: 0 0 0 16px; max-width: 80ch; }
-.scroll { overflow-x: auto; }
+/* The table scrolls in its own box, so its header sticks within it. */
+.scroll { overflow: auto; max-height: 85vh; border-bottom: 1px solid var(--line); }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { position: sticky; top: 0; background: var(--head); font-weight: 600; }

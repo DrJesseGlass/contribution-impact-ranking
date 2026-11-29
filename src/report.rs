@@ -50,7 +50,9 @@ pub struct Report {
     pub overlaps: Vec<Overlap>,
     pub duplicates: Vec<Duplicate>,
     pub clusters: Vec<Vec<u64>>,
-    /// Each lane's reported changes, in review order.
+    /// Each lane's changes in review order: every open change, and the
+    /// ones reported, so that a change's place is the same whichever are
+    /// reported. A lane may hold changes that aren't reported.
     pub lanes: BTreeMap<Lane, Vec<u64>>,
     /// What couldn't be found out, one line each.
     pub warnings: Vec<String>,
@@ -85,7 +87,7 @@ pub struct ChangeReport {
     pub risk: Risk,
     pub votes: Votes,
     pub lane: Lane,
-    /// Its place in its lane's review order, from 1.
+    /// Its place in its lane's review order ([`Report::lanes`]), from 1.
     pub rank: usize,
     /// Its duplicate cluster, as an index into [`Report::clusters`].
     pub cluster: Option<usize>,
@@ -176,12 +178,10 @@ impl Report {
             gathered,
             ..
         } = *inputs;
-        let mut shown: Vec<&Item> = inputs
-            .items
-            .iter()
-            .filter(|item| reported(item, inputs.numbers))
-            .collect();
-        shown.sort_by_key(|item| std::cmp::Reverse(item.number));
+        // Every related change is scored and placed in its lane, so a
+        // reported change's place doesn't depend on which others are.
+        let mut related_changes = related(inputs.items, inputs.numbers);
+        related_changes.sort_by_key(|item| std::cmp::Reverse(item.number));
         let issues: HashMap<u64, &Item> = inputs
             .items
             .iter()
@@ -213,7 +213,7 @@ impl Report {
 
         let finder = Finder::new(repo);
         let mut reports = Vec::new();
-        for item in shown {
+        for &item in &related_changes {
             let current = gathered.current(item.number);
             let classification = classifier.classify_with(item, current);
             let machines = gathered
@@ -316,6 +316,13 @@ impl Report {
             }
         }
 
+        let shown: Vec<u64> = related_changes
+            .iter()
+            .filter(|item| reported(item, inputs.numbers))
+            .map(|item| item.number)
+            .collect();
+        reports.retain(|change| shown.contains(&change.number));
+
         let mut fixed: BTreeMap<u64, Vec<(u64, How)>> = BTreeMap::new();
         for change in &reports {
             for inherited in &change.votes.through {
@@ -363,6 +370,11 @@ impl Report {
         }
     }
 
+    /// The commit's first 12 characters, or all of a shorter one.
+    pub fn short_commit(&self) -> &str {
+        &self.commit[..12.min(self.commit.len())]
+    }
+
     pub fn change(&self, number: u64) -> Option<&ChangeReport> {
         self.changes.iter().find(|change| change.number == number)
     }
@@ -403,6 +415,8 @@ fn other((a, b): (u64, u64), number: u64) -> Option<u64> {
 /// `paths` grouped by end point, and other files by top-level directory, so
 /// that 40 files in one place read as one entry. The largest group first.
 fn groups(classifier: &Classifier, paths: &[String]) -> Vec<Group> {
+    // An end point's label never names a directory group: a path whose
+    // top-level directory is an end point is in that end point.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for path in paths {
         let (label, endpoint) = match classifier.endpoint_of(path) {

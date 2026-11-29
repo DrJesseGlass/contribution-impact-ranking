@@ -270,17 +270,25 @@ impl Store {
     }
 
     /// When `repo` was last synced: the older of its kinds' last syncs, so
-    /// the snapshot is at least that fresh. `None` if it was never synced.
+    /// the snapshot is at least that fresh. `None` unless every kind was
+    /// synced: changes without their issues miss inherited votes.
     pub fn synced_at(&self, repo: &str) -> Result<Option<Timestamp>> {
-        // Compared as times: the text has as many fractional digits as it
-        // needs, so it doesn't sort.
-        let mut statement = self
-            .conn
-            .prepare("SELECT synced_at FROM sync WHERE repo = ?1")?;
-        let rows = statement.query_map(params![repo], |row| row.get::<_, String>(0))?;
         let mut oldest: Option<Timestamp> = None;
-        for row in rows {
-            let synced = parse_time(&row?)?;
+        for kind in [ItemKind::Change, ItemKind::Issue] {
+            let synced: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT synced_at FROM sync WHERE repo = ?1 AND kind = ?2",
+                    params![repo, text(&kind)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(synced) = synced else {
+                return Ok(None);
+            };
+            // Compared as times: the text has as many fractional digits as
+            // it needs, so it doesn't sort.
+            let synced = parse_time(&synced)?;
             oldest = Some(oldest.map_or(synced, |o| o.min(synced)));
         }
         Ok(oldest)
@@ -641,8 +649,8 @@ mod tests {
             .unwrap();
         assert_eq!(store.watermark(repo, ItemKind::Change).unwrap(), Some(mark));
         assert_eq!(store.watermark(repo, ItemKind::Issue).unwrap(), None);
-        let synced = store.synced_at(repo).unwrap().unwrap();
-        assert!(before <= synced && synced <= Timestamp::now());
+        // Changes without issues are half a snapshot.
+        assert_eq!(store.synced_at(repo).unwrap(), None);
 
         store
             .save_sync(repo, ItemKind::Issue, &issues, &[], None)
@@ -679,6 +687,8 @@ mod tests {
         store
             .save_sync(repo, ItemKind::Issue, &[], &[], Some(mark))
             .unwrap();
+        let synced = store.synced_at(repo).unwrap().unwrap();
+        assert!(before <= synced && synced <= Timestamp::now());
         for (kind, at) in [
             (ItemKind::Change, "2026-11-27T01:07:37.6757Z"),
             (ItemKind::Issue, "2026-11-27T01:07:37.675704Z"),

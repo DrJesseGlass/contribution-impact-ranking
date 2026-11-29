@@ -14,6 +14,11 @@ use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
 
 fn report() -> Report {
+    report_of(&[])
+}
+
+/// The report of `numbers`, or of every open pull request.
+fn report_of(numbers: &[u64]) -> Report {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::load(&root.join("targets/huggingface-candle.toml")).unwrap();
     let listing =
@@ -39,7 +44,7 @@ fn report() -> Report {
         scorer: &scorer,
         unbatched: &config.lanes.unbatched,
         items: &items.items,
-        numbers: &[],
+        numbers,
         gathered: &gathered,
     })
 }
@@ -310,4 +315,41 @@ fn every_format_has_the_same_order_and_is_ascii() {
         "       lane standard, {rank} of {}\n",
         report.lanes[&Lane::Standard].len()
     )));
+}
+
+#[test]
+fn a_pull_request_keeps_its_place_when_only_some_are_reported() {
+    let all = report();
+    let some = report_of(&[3668, 3666]);
+    assert_eq!(
+        some.changes.iter().map(|c| c.number).collect::<Vec<_>>(),
+        [3668, 3666]
+    );
+    for number in [3668, 3666] {
+        let (full, part) = (all.change(number).unwrap(), some.change(number).unwrap());
+        assert_eq!((part.lane, part.rank), (full.lane, full.rank), "#{number}");
+    }
+    // Its bases are placed before it though they aren't reported, and the
+    // tallies count what is.
+    assert_eq!(some.lanes, all.lanes);
+    let text = report::text(&some);
+    let standard = all.lanes[&Lane::Standard].len();
+    let rank = all.change(3668).unwrap().rank;
+    assert!(text.contains(&format!("       lane standard, {rank} of {standard}\n")));
+    assert!(
+        text.contains("lanes: fast 1, standard 1, careful 0\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_short_commit_is_shown_whole() {
+    let mut report = report();
+    assert_eq!(report.short_commit(), &report.commit[..12]);
+    report.commit = "e91e465".into();
+    assert_eq!(report.short_commit(), "e91e465");
+    assert!(report::text(&report).starts_with(
+        "huggingface/candle: 39 pull requests, compared with upstream/main (e91e465)\n"
+    ));
+    assert!(report::html(&report).contains("(<code>e91e465</code>)"));
 }

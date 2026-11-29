@@ -321,7 +321,7 @@ fn write_report(
         out.join("index.html").display(),
         report.changes.len(),
         lanes.join(", "),
-        &report.commit[..12]
+        report.short_commit()
     );
     let sizes: Vec<String> = files
         .iter()

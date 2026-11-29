@@ -23,7 +23,7 @@ pub fn text(report: &Report) -> String {
             report.repository,
             report.changes.len(),
             report.rev,
-            &report.commit[..12.min(report.commit.len())]
+            report.short_commit()
         ),
     );
     let counts: Vec<String> = report
@@ -37,6 +37,7 @@ pub fn text(report: &Report) -> String {
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut machine_tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
+    let mut lanes: BTreeMap<Lane, usize> = BTreeMap::new();
     let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
     for change in &report.changes {
         for text in describe(change) {
@@ -52,6 +53,7 @@ pub fn text(report: &Report) -> String {
             ),
         );
         let in_lane = report.lanes.get(&change.lane).map_or(0, Vec::len);
+        *lanes.entry(change.lane).or_default() += 1;
         line(
             &mut out,
             &format!(
@@ -127,10 +129,7 @@ pub fn text(report: &Report) -> String {
     line(&mut out, &format!("risk: {}", tiers.join(", ")));
     let lanes: Vec<String> = Lane::ALL
         .iter()
-        .map(|lane| {
-            let count = report.lanes.get(lane).map_or(0, Vec::len);
-            format!("{} {count}", lane.name())
-        })
+        .map(|lane| format!("{} {}", lane.name(), lanes.get(lane).unwrap_or(&0)))
         .collect();
     line(&mut out, &format!("lanes: {}", lanes.join(", ")));
     line(
