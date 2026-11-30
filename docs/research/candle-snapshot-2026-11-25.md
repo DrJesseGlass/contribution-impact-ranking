@@ -801,3 +801,62 @@ since caught up with or passed 12 of them; of the others, main requires
 thiserror `2` where the PR asks for `2.0.12`, and no longer lists `metal`
 at all. #3738 takes symphonia from 0.6.0 down to 0.5.4, a downgrade, which the
 tab names as one.
+
+## Principle checks (M1 step 11, 2026-11-30)
+
+Four checks, each a principle a contribution guide asks for, with the
+evidence to put to the author: what a stage 2 comment will say. The
+fixtures gained closed issue #3582 and the three open PRs that still say
+they close it (#3610, #3624, #3646); re-recording changed nothing already
+recorded. Measured on 488 open PRs, the snapshot brought up to date (22
+PRs opened since 2026-11-26):
+
+| Check | PRs |
+|---|---|
+| Fixes a closed issue | 8 |
+| Duplicates an open PR opened before it | 59 |
+| Adds an end point and edits others | 23 |
+| Too large for one review (over 400 effective lines) | 112 |
+| Any of them | 158, with 202 checks in all |
+
+**Fixes a closed issue.** The snapshot held only open issues, so a PR's
+closing reference to a closed one went nowhere. `snapshot` now fetches the
+issues open PRs close that it lacks: 6 on Candle, with the rest of the
+sync for 4 points. Eight PRs close one of them. #3610, #3624 and #3646
+close #3582 (Qwen3's causal mask at batch size > 1), closed as completed on
+2026-07-30, after all three were opened. #3503 closes #920, closed two
+years before it was opened, and #3419 closes #2950, closed ten months
+before. Numbers only named in text are not fetched, since they may be PRs:
+7 such numbers are missing from the snapshot, and only one is a closed
+issue (#3028, named in #3030's body); five are PRs, and one no longer
+exists.
+
+**Duplicates.** Only the later of a pair is flagged: the earlier had
+nothing to duplicate when it was opened. In the fused-backward cluster,
+#4059 duplicates #3526, #3613, #3724 and #3823, and #3526 nothing. Of the 81
+pairs, 35 rest on an item both add, 11 on alike titles over a rare item, 10
+on the same change to a file, 8 on a closing reference, 3 on shared commits,
+and 14 on more than one. Some are partial: #3682, #3684 and #3741 (wasm) make
+the change to `candle-core/src/cpu/mod.rs` that #3379 (wgpu) makes, so one
+would conflict with the other, though the rest of each is different work;
+the evidence says which file.
+
+**Adds an end point and edits others.** 23 additions edit end points they
+don't add. #3458 is the stray kind: Qwen3-Embedding with five Gemma 4 files
+and its example. #3325 moves four Gemma models into a new module, which
+edits each; #3379 (wgpu) and #4110 (Vulkan) edit other backends, models and
+examples, and #4110 adds a model too. Most of the others edit the model
+they build on, which the addition may need: #2813 (Gemma 3 vision) edits
+`gemma3.rs`, and #2996 (Idefics3) `llama.rs`. File paths can't tell the
+two apart; M2's references can.
+
+**Too large for one review.** 400 effective lines, an hour at the review
+rate: SmartBear's study of Cisco's reviews found reviewers find fewer
+defects past 200 to 400 lines at a time. The median open PR is 78 effective
+lines; 112 are over 400, 67 over 800 and 27 over 2,000. 39 of the 112 add a
+model, 27 are in the fast lane. A stack head counts its own commits:
+#3668 (338) is not too large, and its base #3667 (1,491) is.
+
+On the fixtures, each check fires on exactly the PRs read as breaking it
+(`tests/candle_checks.rs`). The checks tab is 58 KB of `index.html`'s
+1.99 MB, written in 28 s with 25 new heads fetched.

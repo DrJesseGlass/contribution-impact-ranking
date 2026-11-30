@@ -4,7 +4,8 @@
 //! JSON keeps it exactly.
 
 use super::text::{
-    describe_bumps, describe_fixes, describe_reach, describe_reasons, describe_topics,
+    describe_bumps, describe_check, describe_fixes, describe_reach, describe_reasons,
+    describe_topics,
 };
 use super::{Report, numbered};
 use crate::order::Lane;
@@ -40,6 +41,8 @@ const COLUMNS: &[&str] = &[
     "cluster",
     "duplicates",
     "overlaps",
+    "checks",
+    "check_evidence",
     "additions",
     "deletions",
 ];
@@ -58,6 +61,12 @@ pub fn csv(report: &Report) -> String {
                 .stack(*number)
                 .map_or_else(String::new, |stack| numbered(&stack.bases));
             let flag = |on: bool| if on { "yes" } else { "no" }.to_string();
+            let checks: Vec<&str> = change.checks.iter().map(|c| c.name()).collect();
+            let evidence: Vec<String> = change
+                .checks
+                .iter()
+                .map(|c| describe_check(report, *number, c))
+                .collect();
             record(
                 &mut out,
                 [
@@ -93,6 +102,8 @@ pub fn csv(report: &Report) -> String {
                         .map_or_else(String::new, |c| (c + 1).to_string()),
                     numbered(&duplicates),
                     report.overlaps_of(*number).count().to_string(),
+                    checks.join(", "),
+                    evidence.join("; "),
                     change.additions.to_string(),
                     change.deletions.to_string(),
                 ],

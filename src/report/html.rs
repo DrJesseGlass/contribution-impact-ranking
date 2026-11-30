@@ -1,7 +1,8 @@
-//! The report as one HTML page of tabs (M1 steps 9 and 10): an overview
-//! with the counts per topic, the review order, the work graph, duplicates,
-//! stacks, the reach map, issues with fixes waiting on merge as problems,
-//! and the dependency bumps, those that conflict first. A topic filter
+//! The report as one HTML page of tabs (M1 steps 9 to 11): an overview
+//! with the counts per topic, the review order, the principle checks each
+//! pull request breaks, the work graph, duplicates, stacks, the reach map,
+//! issues with fixes waiting on merge as problems, and the dependency
+//! bumps, those that conflict first. A topic filter
 //! applies to every tab. The tables are rendered here and need no script;
 //! they are the views' table equivalent, and every part of a score is in
 //! them, for screen readers too. Without script the tabs are one page,
@@ -14,10 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::text::{
-    describe_also, describe_classes, describe_duplicate, describe_fixes, describe_reach,
-    describe_reasons, describe_shared, describe_stack, describe_topics, review_time,
+    describe_also, describe_classes, describe_closed, describe_duplicate, describe_edits,
+    describe_fixes, describe_reach, describe_reasons, describe_shared, describe_stack,
+    describe_too_large, describe_topics, review_time, why_duplicate,
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
+use crate::checks::{self, Check};
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::scores::Tier;
@@ -44,6 +47,7 @@ fn purpose(lane: Lane) -> &'static str {
 const TABS: &[(&str, &str)] = &[
     ("overview", "Overview"),
     ("review", "Review order"),
+    ("checks", "Checks"),
     ("graph", "Work graph"),
     ("duplicates", "Duplicates"),
     ("stacks", "Stacks"),
@@ -83,6 +87,10 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
     );
     let counts: BTreeMap<&str, usize> = [
         ("review", report.changes.len()),
+        (
+            "checks",
+            report.changes.iter().map(|c| c.checks.len()).sum(),
+        ),
         ("duplicates", report.clusters.len()),
         ("stacks", report.series.len()),
         ("issues", report.issues.len()),
@@ -116,6 +124,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         lane_table(&mut out, report, lane);
     }
     let _ = writeln!(out, "</section>");
+    principles(&mut out, report);
     view(
         &mut out,
         "graph",
@@ -289,11 +298,28 @@ fn summary(out: &mut String, report: &Report) {
         .iter()
         .map(|(kind, count)| format!("{} {count}", esc(kind)))
         .collect();
+    let broken: Vec<String> = checks::NAMES
+        .iter()
+        .map(|name| {
+            let n = report
+                .changes
+                .iter()
+                .filter(|c| c.checks.iter().any(|check| check.name() == *name))
+                .count();
+            format!("<a href=\"#check-{name}\">{}</a> {n}", checks::title(name))
+        })
+        .collect();
+    let breaking = report
+        .changes
+        .iter()
+        .filter(|c| !c.checks.is_empty())
+        .count();
     let _ = writeln!(
         out,
         "<ul class=\"summary\">\n\
          <li>Lanes: {}</li>\n\
          <li>Risk: {}</li>\n\
+         <li><a href=\"#checks\">{breaking} pull requests break a principle check</a>: {}</li>\n\
          <li><a href=\"#issues\">{} open issues</a> ({} problems) have a fix waiting on merge, \
          in {} pull requests; {inheriting} pull requests count an issue's votes</li>\n\
          <li><a href=\"#dependencies\">{} dependencies bumped</a>, {} of them by several pull \
@@ -303,6 +329,7 @@ fn summary(out: &mut String, report: &Report) {
          <li>End points: {}</li>\n</ul>",
         lanes.join(", "),
         tiers.join(", "),
+        broken.join(", "),
         report.issues.len(),
         report.problems.len(),
         fixing.len(),
@@ -387,6 +414,19 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
             "<small class=\"topics\">{}</small>",
             esc(&describe_topics(&change.topics))
         );
+    }
+    if !change.checks.is_empty() {
+        let _ = write!(out, "<ul class=\"checks\">");
+        for check in &change.checks {
+            let _ = write!(
+                out,
+                "<li><a href=\"#check-{}\">{}</a>: {}</li>",
+                check.name(),
+                checks::title(check.name()),
+                check_evidence(report, change.number, check)
+            );
+        }
+        let _ = write!(out, "</ul>");
     }
     let _ = write!(out, "</td>");
 
@@ -601,6 +641,119 @@ fn stacks(out: &mut String, report: &Report) {
             let _ = writeln!(out, "<li>{}</li>", member_with(report, *number, &more));
         }
         let _ = writeln!(out, "</ul>\n</div>");
+    }
+}
+
+/// What each check asks, and why.
+fn principle(name: &str) -> &'static str {
+    match name {
+        "fixes-closed" => {
+            "An issue it says it fixes is closed: it may no longer be needed, or should name the \
+             issue it does fix."
+        }
+        "duplicates" => {
+            "It looks like the same work as an open pull request opened before it, by the \
+             evidence given. The earlier one isn't listed: when it was opened, there was \
+             nothing to duplicate. Usually one is kept, or one is built on the other."
+        }
+        "edits-others" => {
+            "It adds an end point, such as a model or a backend, and also edits end points it \
+             doesn't add. An addition is reviewed as a whole of its own, and the other edits \
+             are a pull request of their own."
+        }
+        "too-large" => {
+            "It has more effective lines than one review covers: reviewers find fewer defects \
+             past about 400 lines, or an hour, at a time. A stacked pull request counts its own \
+             commits."
+        }
+        _ => "",
+    }
+}
+
+/// The principle checks: each with the pull requests that break it, in
+/// review order.
+fn principles(out: &mut String, report: &Report) {
+    let _ = writeln!(
+        out,
+        "<section id=\"checks\" class=\"tab\">\n<h2>Principle checks</h2>\n<p class=\"intro\">\
+         Pull requests that do what a contribution usually shouldn't, each with its evidence: \
+         something to ask the author about, or a reason to close it. A pull request can break \
+         several.</p>"
+    );
+    let mut changes: Vec<&ChangeReport> = report
+        .changes
+        .iter()
+        .filter(|c| !c.checks.is_empty())
+        .collect();
+    changes.sort_by_key(|c| (c.lane, c.rank));
+    for name in checks::NAMES {
+        let breaking: Vec<(&ChangeReport, &Check)> = changes
+            .iter()
+            .filter_map(|c| Some((*c, c.checks.iter().find(|check| check.name() == name)?)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "<section id=\"check-{name}\" class=\"part\">\n<h3>{}: <span class=\"shown\">{}</span>\
+             </h3>\n<p>{}</p>",
+            capitalized(checks::title(name)),
+            breaking.len(),
+            principle(name)
+        );
+        if !breaking.is_empty() {
+            let _ = writeln!(out, "<ul class=\"checked\">");
+            for (change, check) in breaking {
+                let _ = writeln!(
+                    out,
+                    "<li{}>{}<br>{}</li>",
+                    change_topics(report, &[change.number]),
+                    member(report, change.number),
+                    check_evidence(report, change.number, check)
+                );
+            }
+            let _ = writeln!(out, "</ul>");
+        }
+        let _ = writeln!(out, "</section>");
+    }
+    let _ = writeln!(out, "</section>");
+}
+
+/// A check's evidence, with its pull requests and issues linked.
+fn check_evidence(report: &Report, number: u64, check: &Check) -> String {
+    match check {
+        Check::FixesClosed { issues } => {
+            let all: Vec<String> = issues
+                .iter()
+                .map(|issue| {
+                    format!(
+                        "<a href=\"{}\">#{}</a> {}, {}",
+                        esc(&issue.url),
+                        issue.number,
+                        esc(&issue.title),
+                        esc(&describe_closed(report, number, issue))
+                    )
+                })
+                .collect();
+            all.join("; ")
+        }
+        Check::Duplicates { earlier } => {
+            let all: Vec<String> = earlier
+                .iter()
+                .map(|&other| {
+                    format!(
+                        "{} ({})",
+                        link(other),
+                        esc(&why_duplicate(report, number, other))
+                    )
+                })
+                .collect();
+            all.join("; ")
+        }
+        Check::EditsOthers { adds, edits } => esc(&describe_edits(adds, edits)),
+        Check::TooLarge {
+            effective,
+            hours,
+            one_review,
+        } => esc(&describe_too_large(*effective, *hours, *one_review)),
     }
 }
 
@@ -1071,6 +1224,9 @@ A stacked pull request counts only its own commits.</dd>
 end points of a kind; lowered to medium with tests and little shared source. Low when it only
 adds end points, has only low-risk types, or edits at most one end point and no shared source.
 Shared source is code other code depends on.</dd>
+<dt>Checks</dt><dd>Principles a pull request breaks, each with its evidence: it fixes an issue
+that is closed, duplicates an open pull request opened before it, adds an end point and edits
+others, or is too large for one review.</dd>
 <dt>Votes</dt><dd>Thumbs-up on the pull request, plus those of the open issues it fixes:
 linked by GitHub, or named in its title, body or commits (marked).</dd>
 <dt>Work graph</dt><dd>Stacks hold other pull requests' commits. Duplicates look like the same
@@ -1152,6 +1308,9 @@ a { color: var(--link); }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 small { display: block; color: var(--muted); }
 small.note { margin-top: 2px; }
+ul.checks { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+ul.checks li::marker { color: var(--medium); }
+ul.checked li { margin-bottom: 4px; }
 .summary, .warnings { padding-left: 20px; }
 .warnings { color: var(--high); }
 .legend { margin: 8px 0; }

@@ -1,6 +1,6 @@
 {
   "repository": "huggingface/candle",
-  "recorded_at": "2026-11-30T01:25:59.926275Z",
+  "recorded_at": "2026-11-30T17:19:54.589793Z",
   "items": [
     {
       "repo": "huggingface/candle",
@@ -6049,6 +6049,76 @@
     },
     {
       "repo": "huggingface/candle",
+      "number": 3582,
+      "kind": "issue",
+      "url": "https://github.com/huggingface/candle/issues/3582",
+      "title": "Qwen3: causal_mask shaped (b, 1, tgt, tgt) from a b-independent buffer \u2192 wrong output for batch size > 1",
+      "body": "## Summary\n\n`Qwen3` (`candle-transformers/src/models/qwen3.rs`) produces **incorrect output for batch size > 1**. In `Model::causal_mask`, the mask buffer is built with `tgt * (tgt + offset)` elements (independent of `b`) but is then shaped `(b, 1, tgt, tgt + offset)`:\n\n```rust\nlet mask: Vec<_> = (0..tgt)\n    .flat_map(|i| (0..(tgt + offset)).map(move |j| /* ... */))\n    .collect();                                   // len = tgt * (tgt + offset), independent of b\nTensor::from_slice(&mask, (b, 1, tgt, tgt + offset), &self.device)?.to_dtype(self.dtype)\n```\n\nFor `b > 1` the mask only contains valid data for batch row 0; the remaining rows get wrong mask values. Since the attention applies it via `scores.broadcast_add(m)`, only batch index 0 is masked correctly and rows `>= 1` attend over an incorrect (effectively non-causal) pattern.\n\n## Observed behavior\n\nRunning `Model::forward` on a `[2, L]` input made of **two identical sequences** yields **different** outputs for row 0 vs row 1: row 0 matches the corresponding `[1, L]` single-sequence forward, while row 1 is corrupted. This reproduces with equal-length rows (so it is not a padding issue) and disappears at batch size 1. Observed with `Qwen3-Reranker-0.6B` on Metal; the relevant code is identical on `main` and in the 0.10.x releases.\n\n## Cause\n\nThe mask data does not depend on `b`, so shaping it `(b, 1, tgt, tgt + offset)` is incorrect for `b > 1`.\n\n## Suggested fix\n\nShape the mask `(1, 1, tgt, tgt + offset)` and let the existing `scores.broadcast_add(m)` broadcast it across the batch:\n\n```rust\nTensor::from_slice(&mask, (1, 1, tgt, tgt + offset), &self.device)?.to_dtype(self.dtype)\n```\n\nWith this one-line change, batched forwards match per-sequence forwards to ~5 decimal places in my testing. (Building the mask `b` times would also work, but the broadcast form avoids the extra allocation.)\n\n## Environment\n- candle-transformers 0.10.2 (verified the same code is present on `main`)\n- macOS, Metal backend\n",
+      "author": "jeffmichaeljohnson-tech",
+      "state": "closed",
+      "state_reason": "completed",
+      "created_at": "2026-06-05T03:28:00Z",
+      "updated_at": "2026-07-30T06:00:10Z",
+      "closed_at": "2026-07-30T06:00:10Z",
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 0,
+      "change": null
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3610,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3610",
+      "title": "Fix Qwen3 causal mask for batch size > 1",
+      "body": "`Model::causal_mask` filled `tgt * (tgt + offset)` elements but declared the shape `(b, 1, tgt, tgt + offset)`, so only batch row 0 carried a valid mask and rows >= 1 attended over a corrupt, effectively non-causal pattern \u2014 two identical sequences in one batch produce different outputs (row 0 correct, row 1 garbage).\n\nBuild the mask as `(1, 1, tgt, tgt + offset)` and `expand` it across the batch (a zero-copy view). Adds a unit test asserting every batch row gets the correct causal pattern; it fails on the previous behavior.\n\nRelated to #3609 (Qwen2 mask fix); this one is the batch-dimension variant in Qwen3.\n\nFixes #3582\n\n\ud83e\udd16 Generated with [Claude Code](https://claude.com/claude-code)",
+      "author": "NahButch",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-06-12T17:44:22Z",
+      "updated_at": "2026-06-12T17:44:22Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 0,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "65ecb58c11d2244a7e60c71bdcdb19b15b0a4343",
+        "head_ref": "qwen3-batch-mask",
+        "head_sha": "ee8905ffda6a6806f55d7b6e9461bc231725f849",
+        "head_repo": "NahButch/candle",
+        "additions": 42,
+        "deletions": 1,
+        "file_count": 1,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-transformers/src/models/qwen3.rs",
+            "status": "modified",
+            "additions": 42,
+            "deletions": 1
+          }
+        ],
+        "commits": [
+          {
+            "sha": "ee8905ffda6a6806f55d7b6e9461bc231725f849",
+            "headline": "Fix Qwen3 causal mask for batch size > 1",
+            "author": "NahButch",
+            "authored_at": "2026-06-12T17:14:16Z"
+          }
+        ],
+        "closes": [
+          {
+            "repo": "huggingface/candle",
+            "number": 3582
+          }
+        ]
+      }
+    },
+    {
+      "repo": "huggingface/candle",
       "number": 3612,
       "kind": "change",
       "url": "https://github.com/huggingface/candle/pull/3612",
@@ -6159,6 +6229,116 @@
           {
             "repo": "huggingface/candle",
             "number": 3011
+          }
+        ]
+      }
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3624,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3624",
+      "title": "Fix Qwen3 causal mask for batch size > 1 (#3582)",
+      "body": "Fixes #3582.\n\n`Model::causal_mask` in `qwen3.rs` (and the identical code in `qwen3_moe.rs`) builds a mask buffer of `tgt * (tgt + offset)` elements \u2014 independent of the batch size \u2014 but shapes it `(b, 1, tgt, tgt + offset)`. `Tensor::from_slice` does not validate the element count against the requested shape (`ShapeWithOneHole::into_shape` ignores the slice length for a fully specified shape), so for `b > 1` the mask tensor is backed by an undersized buffer. Batch rows `>= 1` then read out-of-range data, silently corrupting attention \u2014 `forward` on two identical sequences yields different outputs for row 0 vs row 1. Batch size 1 is unaffected.\n\nThe causal mask is batch-independent, so build it at its natural `(tgt, tgt + offset)` shape and `expand` it across the batch, matching how `qwen2.rs` already does it. The mask is only consumed by the standard-attention `broadcast_add` path (the flash paths mask internally via the `causal` flag), so broadcasting is sufficient.\n\nAdded a regression test in each model asserting the mask is identical across batch rows. Without the fix the test fails (out-of-range slice access on CPU); with it the rows match.\n",
+      "author": "satyakwok",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-06-15T15:26:23Z",
+      "updated_at": "2026-06-15T15:26:23Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 0,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "65ecb58c11d2244a7e60c71bdcdb19b15b0a4343",
+        "head_ref": "fix/qwen3-causal-mask-batch",
+        "head_sha": "a50ad43562f2d1320d3c19723de11419ce6a0cc6",
+        "head_repo": "satyakwok/candle",
+        "additions": 115,
+        "deletions": 2,
+        "file_count": 2,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-transformers/src/models/qwen3.rs",
+            "status": "modified",
+            "additions": 55,
+            "deletions": 1
+          },
+          {
+            "path": "candle-transformers/src/models/qwen3_moe.rs",
+            "status": "modified",
+            "additions": 60,
+            "deletions": 1
+          }
+        ],
+        "commits": [
+          {
+            "sha": "a50ad43562f2d1320d3c19723de11419ce6a0cc6",
+            "headline": "Fix Qwen3 causal mask for batch size > 1",
+            "author": "satyakwok",
+            "authored_at": "2026-06-15T15:26:06Z"
+          }
+        ],
+        "closes": [
+          {
+            "repo": "huggingface/candle",
+            "number": 3582
+          }
+        ]
+      }
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3646,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3646",
+      "title": "Fix Qwen3 causal mask for batch_size > 1",
+      "body": "## Summary\n\nFixes #3582 \n\nThe  function in Qwen3 was incorrectly shaping the attention mask, causing wrong outputs when .\n\n## Problem\n\nThe mask buffer was generated with  elements (independent of batch size), but was shaped as . This caused:\n- Batch index 0: correct masking \u2705\n- Batch indices > 0: incorrect mask values, breaking causal attention \u274c\n\nWhen processing multiple identical sequences in a batch, outputs differed between batch indices, which should not happen.\n\n## Solution\n\nChanged the mask shape from  to .\n\nThe existing  in  (line 343) automatically broadcasts the mask across all batch elements, ensuring correct causal masking for every sequence.\n\n## Benefits\n\n- \u2705 Fixes incorrect attention for batched inference\n- \u2705 More memory efficient (one mask for all batches)\n- \u2705 Leverages tensor broadcasting mechanism\n- \u2705 One-line change, minimal risk\n\n## Testing\n\nThe issue reporter verified that with this change, batched forwards match per-sequence forwards to ~5 decimal places.\n\nCo-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>",
+      "author": "Olcmyk",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-06-24T07:10:21Z",
+      "updated_at": "2026-06-24T07:10:21Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 0,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "f53ed3bfbd2e3291c70e4db81eaf0faeccbb8e83",
+        "head_ref": "fix-qwen3-batch-causal-mask",
+        "head_sha": "bb4886be1d5b0f3a62a6b3b7b5f501796cce8728",
+        "head_repo": "Olcmyk/candle",
+        "additions": 1,
+        "deletions": 1,
+        "file_count": 1,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-transformers/src/models/qwen3.rs",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          }
+        ],
+        "commits": [
+          {
+            "sha": "bb4886be1d5b0f3a62a6b3b7b5f501796cce8728",
+            "headline": "Fix Qwen3 causal mask for batch_size > 1",
+            "author": "Olcmyk",
+            "authored_at": "2026-06-24T07:09:55Z"
+          }
+        ],
+        "closes": [
+          {
+            "repo": "huggingface/candle",
+            "number": 3582
           }
         ]
       }

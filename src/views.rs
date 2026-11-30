@@ -1331,6 +1331,7 @@ mod tests {
             base_of: Vec::new(),
             bumps: Vec::new(),
             beyond_manifests: 0,
+            checks: Vec::new(),
         }
     }
 

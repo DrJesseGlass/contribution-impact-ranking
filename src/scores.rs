@@ -115,6 +115,7 @@ pub const SOURCE: &str = "source";
 pub struct Scorer {
     classes: Vec<(&'static str, f64, Vec<GlobMatcher>)>,
     lines_per_hour: f64,
+    one_review: f64,
     careful: Vec<GlobMatcher>,
     /// The tests class's paths: a change to any file there has tests,
     /// whatever class weighs it.
@@ -186,6 +187,7 @@ impl Scorer {
         Ok(Self {
             classes,
             lines_per_hour: config.size.lines_per_hour,
+            one_review: config.size.one_review,
             careful: config::globs(&config.risk.careful)?,
             tests: match &config.size.tests {
                 Some(class) => config::globs(&class.paths)?,
@@ -196,6 +198,11 @@ impl Scorer {
             low_types: config.risk.low_types.iter().cloned().collect(),
             depended_on: config.risk.depended_on.iter().cloned().collect(),
         })
+    }
+
+    /// Effective lines one review covers (`[size] one_review`).
+    pub fn one_review(&self) -> f64 {
+        self.one_review
     }
 
     /// The class of `path` and its weight: of the classes it is in, the one

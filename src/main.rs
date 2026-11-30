@@ -92,7 +92,9 @@ enum Command {
     /// updated since the last run, including ones closed or merged since.
     /// --full fetches every open item again, re-checks tracked items that
     /// are no longer open, and drops those GitHub no longer has. Run it now
-    /// and then. Reads the token like record-fixtures.
+    /// and then. Either way, closed issues that open pull requests close are
+    /// fetched too, for the report's checks. Reads the token like
+    /// record-fixtures.
     Snapshot {
         /// The target's TOML file; its [repository] says where to fetch from.
         #[arg(long)]
@@ -447,6 +449,12 @@ fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> 
             kind.skipped,
             kind.open
         );
+        if kind.closed_fixed > 0 {
+            println!(
+                "  and {} closed {noun} that open pull requests close",
+                kind.closed_fixed
+            );
+        }
         if let Some(total) = kind.open_per_source
             && total != kind.open
         {

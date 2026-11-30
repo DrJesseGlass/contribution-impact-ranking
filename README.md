@@ -24,7 +24,7 @@ Everything is built in Rust.
 
 ## Status
 
-Milestone 1 in progress. The development path (milestones, M1 steps, and the
+Milestone 1 is done. The development path (milestones, M1 steps, and the
 plans for other Hugging Face repositories and the Linux kernel) is in
 [docs/design.md](docs/design.md#milestones). Implemented so far: `check-config`
 (M1 step 1), `record-fixtures` (step 2a), `snapshot` (step 2b), and
@@ -41,8 +41,11 @@ topic, with a tab for each view, and a topic filter applies to every tab
 (step 9); topics are rules in the target's TOML. Issues with fixes
 waiting on merge are grouped into problems, each with its fixes smallest
 first, and a dependencies tab shows the PRs that bump the same dependency
-together, with what main requires now (step 10). It needs no server, so it
-can be opened from disk:
+together, with what main requires now (step 10). A checks tab lists the
+PRs that break a principle, each with its evidence: they fix a closed issue,
+duplicate an open PR opened before them, add an end point and edit others,
+or are too large for one review (step 11). It needs no server, so it can be
+opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \

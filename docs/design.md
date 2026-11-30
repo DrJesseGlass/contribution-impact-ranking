@@ -45,7 +45,10 @@ tracked items that had already closed. Run it now and then: whether a new
 reaction changes an item's `updatedAt` is also unverified, and votes feed the
 value score. GitHub's listing cursors hold the last item's sort key, not a
 position (verified by decoding one), so items closing or updating mid-run
-can't make a listing skip or repeat others.
+can't make a listing skip or repeat others. Every run also fetches, by
+number, the issues open PRs close that closed before the snapshot tracked
+them, since a PR that fixes a closed issue breaks a check; once stored, they
+are tracked like the rest.
 
 ## Two graphs
 
@@ -337,6 +340,7 @@ row of tabs at the top, one subject each, rather than one long scroll:
 |---|---|
 | Overview | The PRs and issues of each topic, largest first, each linking to its review order; lanes, risk, stacks and duplicates at a glance; how to read the report. Fits one screen |
 | Review order | A table per lane, one lane at a time |
+| Checks | Each principle check with the PRs that break it, in review order, and the evidence: fixes a closed issue, duplicates an open PR opened before it, adds an end point and edits others, too large for one review |
 | Work graph | View 1 below |
 | Duplicates | The overlap of a cluster or pair (view 2), and every cluster with its evidence |
 | Stacks | The dependency tree (view 3), and the series |
@@ -388,6 +392,15 @@ two files besides the manifests, the code the new version needs. Main's
 requirement now says whether a bump is still needed ("main has 0.19.10,
 past this already"), in the bump's direction: a downgrade is past only
 when main is older still.
+
+**Checks say what to ask the author.** Each is a principle a contribution
+guide asks for, with its evidence, and each row lists the ones its PR
+breaks. A PR that says it fixes a closed issue may no longer be needed:
+#3610, #3624 and #3646 all close #3582, closed as completed after they were
+opened, and #3503 closes #920, closed two years before it was opened. Only
+the later of a duplicate pair is flagged, as the earlier had nothing to
+duplicate when it was opened. An addition that edits other end points shows
+them: #3458 adds Qwen3-Embedding and edits Gemma 4's model and example.
 
 **Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
 most have no edges at all. Every view collapses what is uninteresting into a
@@ -490,7 +503,7 @@ graph without hosting an image.
 |---|---|---|---|
 | 0 | Local CLI | SQLite snapshot, static HTML report, CSV/JSON | A token with public read access |
 | 1 | Scheduled GitHub Actions workflow in this repo | Report on GitHub Pages; a Projects v2 board on your account with custom fields (Type, Risk tier, Value, Cluster, Stack, Machines, Lane) | A personal access token or GitHub App token stored as a secret; the default `GITHUB_TOKEN` can't write to projects |
-| 2 | GitHub App installed by the target's maintainers (opt-in) | One updated comment per PR (reach, overlaps, stack position, coverage gaps); labels; a check run | A webhook endpoint |
+| 2 | GitHub App installed by the target's maintainers (opt-in) | One updated comment per PR (reach, overlaps, stack position, coverage gaps, the principle checks it breaks); labels; a check run | A webhook endpoint |
 
 Projects v2 accepts PRs and issues from other organizations through the
 `addProjectV2ItemById` mutation, so stage 1 works without any access to the
@@ -529,7 +542,7 @@ settle.
 | `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M8) sits beside it |
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
-| `snapshot` | Incremental sync from the source into `store` |
+| `snapshot` | Incremental sync from the source into `store`, and the closed issues open changes close |
 | `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts per file, files with rename sources and a fingerprint of their change, the items each Rust file's diff changes and adds, cfg predicates, and the bumps of each Cargo manifest with what the revision compared with requires now. Later blame |
 | `manifest` | Cargo manifests: the version each dependency is required at, in every dependency table, and the bumps between two manifests |
 | `items` | Rust items and their line spans, from `syn`: what each changed line belongs to |
@@ -542,6 +555,7 @@ settle.
 | `problems` | Issues that are one problem: they share a fix and a rare word in their titles |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
 | `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
+| `checks` | Principle checks per open change, each with its evidence: fixes a closed issue, duplicates an open change opened before it, adds an end point and edits others, too large for one review |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report`. Later Projects v2 sync |
 | `views` | What the page's views show and fold: work graph groups, Venn and UpSet regions, the dependency tree and the code tree for the reach map; the graph and tree again for each topic |
 
@@ -576,10 +590,10 @@ its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
 `paths` and `exclude`, `[[types.<name>]]` rules with `match`, `paths`,
 `files`, `adds`, `allow_edits` and `title`, `[[topics.<name>]]` rules with
 `kind`, `types`, `title`, `title_not`, `labels`, `authors` and `mentions`,
-`[machines.<name>]` with `cfg`
-and `paths`, `[size]` with `lines_per_hour` and a `weight` and `paths` per
-class, `[risk]` with `careful`, `wide`, `small`, `low_types` and
-`depended_on`, and `[lanes]` with `unbatched`. `check-config` validates it
+`[machines.<name>]` with `cfg` and `paths`, `[size]` with
+`lines_per_hour`, `one_review` and a `weight` and `paths` per class,
+`[risk]` with `careful`, `wide`, `small`, `low_types` and `depended_on`, and
+`[lanes]` with `unbatched`. `check-config` validates it
 against a revision of a local clone:
 
 ```sh
@@ -635,7 +649,7 @@ they are not tests.
 | 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.48 MB, 630 KB of it the views' data, written in a second from cached facts |
 | 9 (done) | [Topics](#topics) and tabs: `topics` from config rules on PRs and issues; counts per topic first; one topic filter over every tab; the page as tabs at the top | From the fixture data: #3458 is "add-model"; the fused backward passes, the conv_transpose1d pair and issue #2168 are "core-training"; #4137 is "dependencies"; a PR has the topics of the issues it fixes. Filtered to core-training, every tab shows only that work, the fused cluster and the conv pair included. The overview fits one screen. Measured 2026-11-29 on 467 open PRs: 17 topics, 19 PRs and 3 issues without one; filtered to core-training, 51 PRs and 11 issues, the graph 9 groups and 33 independent PRs; `index.html` is 1.73 MB, 169 KB of it the topics' graphs and trees |
 | 10 (done) | Issues with fixes waiting on merge, and dependency bumps. Each issue on the left and the PRs that fix it on the right, with their size, in two shaded columns; issues that are one problem grouped, and how many each PR solves; votes worded plainly. A dependabot tab: each dependency bump with the other PRs that bump the same dependency | #3515 shows its three fixes with their sizes; #4036 (dependabot, minijinja 2 to 3) and #4137 (minijinja 3 with the code changes it needs) are one group, #4137 doing more. Measured 2026-11-29 on 467 open PRs: 107 issues are 103 problems, which 115 PRs fix, 2 of them solving two problems; 13 issues have more than one fix; 15 PRs bump 23 dependencies, 6 of them bumped by several PRs; `index.html` is 1.78 MB, 58 KB of it the issues tab and 14 KB the dependencies tab |
-| 11 | Principle checks per PR, shown in the report: too large for one review, duplicates an open PR, fixes an issue already closed, adds an end point and edits others. These become the stage 2 comment | Each check fires on a fixture that breaks it (#3458 for stray edits) and on none that doesn't |
+| 11 (done) | Principle checks per PR, shown in the report: too large for one review, duplicates an open PR, fixes an issue already closed, adds an end point and edits others. These become the stage 2 comment | Each check fires on a fixture that breaks it (#3458 for stray edits) and on none that doesn't. Measured 2026-11-30 on 488 open PRs: 158 break a check, 202 checks in all; 8 fix a closed issue, 6 issues that `snapshot` now fetches (#3503 closes #920, closed two years before it was opened); 59 duplicate an open PR opened before them; 23 add an end point and edit others; 112 are over 400 effective lines. The checks tab is 58 KB of `index.html`'s 1.99 MB |
 
 ### M4: Hugging Face repositories
 
@@ -720,6 +734,14 @@ Candle's shape:
   human confirmation stored in the target config. Clusters are families
   (Candle's largest holds 9 PRs that add KV-cache methods to models), so
   one PR to keep per cluster doesn't fit.
+- **Stray edits, or the model an addition builds on.** Of the 23 Candle
+  additions that edit other end points, some are stray (#3458's Gemma 4
+  files), but most edit the model they build on (#2813, Gemma 3 vision,
+  edits `gemma3.rs`). M2's references can tell them apart: an edit to an
+  end point the addition's code uses is part of it.
+- **Text references to numbers the snapshot lacks.** `snapshot` fetches
+  the issues GitHub says open PRs close, but not numbers only named in
+  text, which may be PRs: on Candle 7, one a closed issue (#3028).
 - **Demand decay.** Half-life for thumbs-up on old issues. Needs when each
   thumbs-up was given, which the snapshot doesn't fetch yet.
 - **Graph layout in the browser or in Rust.** elkjs in the browser allows
