@@ -14,6 +14,7 @@ use anyhow::Result;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use crate::checks::{Check, Checker, Subject};
 use crate::classify::{Classifier, Touch};
 use crate::fixes::{Finder, How};
 use crate::fixtures::to_ascii_json;
@@ -71,6 +72,8 @@ pub struct Report {
     pub lanes: BTreeMap<Lane, Vec<u64>>,
     /// What couldn't be found out, one line each.
     pub warnings: Vec<String>,
+    /// Effective lines one review covers, for the size check.
+    pub one_review: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +117,9 @@ pub struct ChangeReport {
     /// For a change with bumps, the files it changes that are not Cargo
     /// manifests: what it does besides the bump.
     pub beyond_manifests: usize,
+    /// The principle checks it breaks, in the order of
+    /// [`crate::checks::NAMES`].
+    pub checks: Vec<Check>,
 }
 
 /// A dependency a change bumps, with the manifests it bumps it in.
@@ -373,6 +379,14 @@ impl Report {
         let clusters = workgraph::clusters(&duplicates);
 
         let finder = Finder::new(repo);
+        let checker = Checker {
+            repo,
+            classifier,
+            one_review: scorer.one_review(),
+            duplicates: &duplicates,
+            changes: &changes,
+            issues: &issues,
+        };
         let mut issue_topics: HashMap<u64, Vec<String>> = HashMap::new();
         let mut topics_of_issue = |number: u64| -> Vec<String> {
             issue_topics
@@ -455,6 +469,14 @@ impl Report {
             );
             let change = item.change.as_ref();
             let (bumps, beyond_manifests) = bumps_of(current);
+            let size = scorer.size(&own);
+            let claims = finder.claims(item, |number| issues.contains_key(&number));
+            let checks = checker.check(&Subject {
+                item,
+                classification: &classification,
+                claims: &claims,
+                size: &size,
+            });
             reports.push(ChangeReport {
                 number: item.number,
                 title: item.title.clone(),
@@ -472,7 +494,7 @@ impl Report {
                 topics: change_topics,
                 reach,
                 shared_files: classification.reach.shared.clone(),
-                size: scorer.size(&own),
+                size,
                 own_commits: own.own_commits,
                 partial: own.partial,
                 risk,
@@ -491,6 +513,7 @@ impl Report {
                 },
                 bumps,
                 beyond_manifests,
+                checks,
             });
         }
 
@@ -596,6 +619,7 @@ impl Report {
             clusters,
             lanes,
             warnings: warnings(gathered, inputs.rev),
+            one_review: scorer.one_review(),
         };
         report.count_topics(topics);
         report

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::{BumpReport, ChangeReport, Report, TopicTag, numbered};
+use crate::checks::{self, Check, ClosedIssue, Edited};
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::scores::{self, Reason, Risk, Size, Tier, Votes};
@@ -38,6 +39,7 @@ pub fn text(report: &Report) -> String {
     let mut machine_tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
     let mut lanes: BTreeMap<Lane, usize> = BTreeMap::new();
+    let mut broken: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut fix_edges, mut found_in_text, mut inheriting) = (0, 0, 0);
     for change in &report.changes {
         for text in describe(change) {
@@ -74,6 +76,16 @@ pub fn text(report: &Report) -> String {
                 change.rank
             ),
         );
+        for check in &change.checks {
+            line(
+                &mut out,
+                &format!(
+                    "       check: {}",
+                    describe_check(report, change.number, check)
+                ),
+            );
+            *broken.entry(check.name()).or_default() += 1;
+        }
         *tiers.entry(change.risk.tier).or_default() += 1;
         let open = change.votes.through.iter().filter(|i| i.votes.is_some());
         fix_edges += open.clone().count();
@@ -159,6 +171,10 @@ pub fn text(report: &Report) -> String {
     line(&mut out, &format!("lanes: {}", lanes.join(", ")));
     line(
         &mut out,
+        &format!("checks: {}", describe_broken(report, &broken)),
+    );
+    line(
+        &mut out,
         &format!(
             "fixes: {fix_edges} edges to open issues, {found_in_text} of them found in titles, \
              bodies and commits; {inheriting} pull requests inherit votes"
@@ -236,6 +252,29 @@ pub fn text(report: &Report) -> String {
         line(&mut out, &format!("clusters: {}", clusters.join("; ")));
     }
     out
+}
+
+/// How many changes break each check, and how many break any:
+/// `fixes a closed issue 3, ...; 30 pull requests break one or more`.
+pub(super) fn describe_broken(report: &Report, broken: &BTreeMap<&str, usize>) -> String {
+    let counts: Vec<String> = checks::NAMES
+        .iter()
+        .map(|name| {
+            let n = broken.get(name).copied().unwrap_or(0);
+            format!("{} {n}", checks::title(name))
+        })
+        .collect();
+    let any = report
+        .changes
+        .iter()
+        .filter(|c| !c.checks.is_empty())
+        .count();
+    format!(
+        "{}; {any} pull request{} {} one or more",
+        counts.join(", "),
+        plural(any),
+        if any == 1 { "breaks" } else { "break" }
+    )
 }
 
 /// One line per change, plus one per type that also changes more.
@@ -446,14 +485,116 @@ fn describe_risk(risk: &Risk) -> String {
 
 /// `51 min`, `2.4 h`.
 pub(super) fn review_time(size: &Size) -> String {
-    let minutes = size.hours * 60.0;
+    describe_hours(size.hours)
+}
+
+/// `51 min`, `2.4 h`, `113 h`.
+fn describe_hours(hours: f64) -> String {
+    let minutes = hours * 60.0;
     if minutes < 59.5 {
         format!("{} min", minutes.round().max(1.0))
-    } else if size.hours < 9.95 {
-        format!("{:.1} h", size.hours)
+    } else if hours < 9.95 {
+        format!("{hours:.1} h")
     } else {
-        format!("{:.0} h", size.hours)
+        format!("{hours:.0} h")
     }
+}
+
+/// A check a change breaks and its evidence: `too large for one review:
+/// 1491 effective lines, about 3.7 h; one review covers 400`.
+pub(super) fn describe_check(report: &Report, number: u64, check: &Check) -> String {
+    let evidence = match check {
+        Check::FixesClosed { issues } => {
+            let all: Vec<String> = issues
+                .iter()
+                .map(|issue| {
+                    format!(
+                        "#{}, {}",
+                        issue.number,
+                        describe_closed(report, number, issue)
+                    )
+                })
+                .collect();
+            all.join("; ")
+        }
+        Check::Duplicates { earlier } => {
+            let all: Vec<String> = earlier
+                .iter()
+                .map(|&other| format!("#{other} ({})", why_duplicate(report, number, other)))
+                .collect();
+            all.join("; ")
+        }
+        Check::EditsOthers { adds, edits } => describe_edits(adds, edits),
+        Check::TooLarge {
+            effective,
+            hours,
+            one_review,
+        } => describe_too_large(*effective, *hours, *one_review),
+    };
+    format!("{}: {evidence}", checks::title(check.name()))
+}
+
+/// When and why an issue closed, whether before change `number` was
+/// opened, and how the change named it: `closed 2026-07-30 as completed,
+/// after this was opened (body)`.
+pub(super) fn describe_closed(report: &Report, number: u64, issue: &ClosedIssue) -> String {
+    let mut text = "closed".to_string();
+    if let Some(at) = issue.closed_at {
+        let _ = write!(text, " {}", at.strftime("%Y-%m-%d"));
+    }
+    if let Some(reason) = &issue.reason {
+        let _ = write!(text, " as {}", reason.replace('_', " "));
+    }
+    let opened = report.change(number).map(|change| change.created_at);
+    if let (Some(closed), Some(opened)) = (issue.closed_at, opened) {
+        text.push_str(if closed < opened {
+            ", before this was opened"
+        } else {
+            ", after this was opened"
+        });
+    }
+    text.push_str(how(issue.how));
+    text
+}
+
+/// Why `number` and `other` look like the same work.
+pub(super) fn why_duplicate(report: &Report, number: u64, other: u64) -> String {
+    report
+        .duplicates_of(number)
+        .find(|(o, _)| *o == other)
+        .map(|(_, duplicate)| describe_duplicate(&duplicate.evidence, &report.repository))
+        .unwrap_or_default()
+}
+
+/// What an addition adds and the other end points it edits, a few of
+/// each: `adds models/a.rs; edits models/b (5 files), models/c.rs
+/// (moved out)`.
+pub(super) fn describe_edits(adds: &[String], edits: &[Edited]) -> String {
+    let some = |mut all: Vec<String>, at_most: usize| {
+        if all.len() > at_most {
+            let more = all.len() - at_most;
+            all.truncate(at_most);
+            all.push(format!("and {more} more"));
+        }
+        all.join(", ")
+    };
+    let edited = edits
+        .iter()
+        .map(|edit| match edit.files.len() {
+            0 => format!("{} (moved out)", edit.endpoint),
+            1 => format!("{} (1 file)", edit.endpoint),
+            n => format!("{} ({n} files)", edit.endpoint),
+        })
+        .collect();
+    format!("adds {}; edits {}", some(adds.to_vec(), 3), some(edited, 6))
+}
+
+/// `1491 effective lines, about 3.7 h; one review covers 400`.
+pub(super) fn describe_too_large(effective: f64, hours: f64, one_review: f64) -> String {
+    format!(
+        "{effective:.0} effective lines, about {}; one review covers {one_review:.0}",
+        describe_hours(hours)
+    )
 }
 
 /// `source 245, examples 187 at 0.5`.

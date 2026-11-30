@@ -11,6 +11,12 @@
 //! items that are no longer listed as open, to learn how they closed, and
 //! drops the ones GitHub no longer has (deleted, transferred, or converted
 //! to a discussion).
+//!
+//! Either way, issues that open changes close but that closed before the
+//! snapshot tracked them are fetched too: the check for a change that
+//! fixes a closed issue needs to know they are closed. Once stored, they
+//! are tracked like the rest. One GitHub no longer has is asked for again
+//! on the next run, as nothing records it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +44,9 @@ pub struct Synced {
     /// Items listed that are not open and were never tracked, so neither
     /// fetched nor stored.
     pub skipped: usize,
+    /// Closed issues fetched because an open change closes them. They are
+    /// not counted as added.
+    pub closed_fixed: usize,
     /// Open items in the snapshot afterwards.
     pub open: u64,
     /// After a full sync: how many open items the source says there are.
@@ -80,6 +89,7 @@ fn sync_kind<T: Transport>(
         closed: 0,
         removed: 0,
         skipped: listing.skipped,
+        closed_fixed: 0,
         open: 0,
         open_per_source: listing.total,
     };
@@ -114,6 +124,31 @@ fn sync_kind<T: Transport>(
             keep.extend(refreshed.items);
             synced.removed = refreshed.missing.len();
             removed = refreshed.missing;
+        }
+    }
+
+    if kind == ItemKind::Issue {
+        let untracked: Vec<u64> = store
+            .untracked_closes(repo)?
+            .into_iter()
+            .filter(|number| !listed.contains(number))
+            .collect();
+        if !untracked.is_empty() {
+            let refreshed = github.refresh(&untracked)?;
+            synced.fetched += refreshed.items.len();
+            let issues = refreshed
+                .items
+                .into_iter()
+                .filter(|item| item.kind == ItemKind::Issue);
+            for item in issues {
+                // Open by now, it is new like any other.
+                if item.state == ItemState::Open {
+                    tally(&mut synced, &known, &item);
+                } else {
+                    synced.closed_fixed += 1;
+                }
+                keep.push(item);
+            }
         }
     }
 
@@ -168,7 +203,8 @@ mod tests {
             .map(|item| item.state)
     }
 
-    /// Two open PRs (#1, #2) and one open issue (#10).
+    /// Two open PRs (#1, #2) and one open issue (#10). The PRs close #2168,
+    /// which is closed, so it is fetched by number.
     fn first_run(store: &mut Store) -> Vec<Synced> {
         let canned = Canned::new([
             listing(
@@ -189,14 +225,16 @@ mod tests {
                 None,
                 1,
             ),
+            json!({ "repository": { "n2168": issue(2168, only(vec![])) } }),
         ]);
         let github = GitHub::new(&canned, "o", "n");
         let synced = sync(&github, store, REPO, false).unwrap();
         let asked = canned.asked.borrow();
-        assert_eq!(asked.len(), 3);
+        assert_eq!(asked.len(), 4);
         assert_eq!(asked[0].1["states"], json!(["OPEN"]));
         assert_eq!(asked[1].1["after"], "p1");
         assert!(asked[2].0.contains("issues(first: 50"));
+        assert!(asked[3].0.contains("n2168: issueOrPullRequest"));
         synced
     }
 
@@ -216,11 +254,16 @@ mod tests {
                 closed: 0,
                 removed: 0,
                 skipped: 0,
+                closed_fixed: 0,
                 open: 2,
                 open_per_source: Some(2),
             }
         );
-        assert_eq!((synced[1].added, synced[1].open), (1, 1));
+        assert_eq!(
+            (synced[1].added, synced[1].closed_fixed, synced[1].open),
+            (1, 1, 1)
+        );
+        assert_eq!(state(&store, 2168), Some(ItemState::Closed));
         assert_eq!(
             store.watermark(REPO, ItemKind::Change).unwrap(),
             Some(at("2026-11-20T00:00:00Z"))
@@ -256,7 +299,8 @@ mod tests {
                 Some("more"),
                 500,
             ),
-            // An update exactly at the watermark still counts.
+            // An update exactly at the watermark still counts. #2168 is
+            // tracked now, so it isn't fetched again.
             listing(
                 "issues",
                 vec![
@@ -281,6 +325,7 @@ mod tests {
                 closed: 1,
                 removed: 0,
                 skipped: 1,
+                closed_fixed: 0,
                 open: 1,
                 open_per_source: None,
             }

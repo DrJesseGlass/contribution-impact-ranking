@@ -129,7 +129,7 @@ fn fields(line: &str) -> Vec<String> {
 #[test]
 fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
     let report = report();
-    assert_eq!(report.changes.len(), 43);
+    assert_eq!(report.changes.len(), 46);
     let mut placed = 0;
     for (lane, numbers) in &report.lanes {
         for (i, number) in numbers.iter().enumerate() {
@@ -138,7 +138,7 @@ fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
         }
         placed += numbers.len();
     }
-    assert_eq!(placed, 43);
+    assert_eq!(placed, 46);
     // Every base in a change's lane comes before it.
     for stack in &report.stacks {
         let head = report.change(stack.number).unwrap();
@@ -397,7 +397,7 @@ fn a_short_commit_is_shown_whole() {
     report.commit = "e91e465".into();
     assert_eq!(report.short_commit(), "e91e465");
     assert!(report::text(&report).starts_with(
-        "huggingface/candle: 43 pull requests, compared with upstream/main (e91e465)\n"
+        "huggingface/candle: 46 pull requests, compared with upstream/main (e91e465)\n"
     ));
     assert!(
         report::html(&report, &views)
@@ -793,6 +793,7 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
         [
             "overview",
             "review",
+            "checks",
             "graph",
             "duplicates",
             "stacks",

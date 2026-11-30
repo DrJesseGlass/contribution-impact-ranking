@@ -310,6 +310,27 @@ impl Store {
         Ok(states)
     }
 
+    /// The issues of `repo` that its open changes close and the snapshot
+    /// lacks, in number order: issues that were closed before it tracked
+    /// them.
+    pub fn untracked_closes(&self, repo: &str) -> Result<Vec<u64>> {
+        let mut numbers = Vec::new();
+        self.each(
+            repo,
+            "SELECT DISTINCT c.target_number FROM closes c
+             JOIN items p ON p.repo = c.repo AND p.number = c.number
+             WHERE c.repo = ?1 AND c.target_repo = ?1 AND p.state = 'open'
+               AND NOT EXISTS (SELECT 1 FROM items i
+                               WHERE i.repo = c.target_repo AND i.number = c.target_number)
+             ORDER BY c.target_number",
+            |row| {
+                numbers.push(row.get(0)?);
+                Ok(())
+            },
+        )?;
+        Ok(numbers)
+    }
+
     pub fn count(&self, repo: &str, kind: ItemKind, state: ItemState) -> Result<u64> {
         Ok(self.conn.query_row(
             "SELECT count(*) FROM items WHERE repo = ?1 AND kind = ?2 AND state = ?3",
@@ -628,8 +649,37 @@ mod tests {
             store
                 .count(repo, ItemKind::Change, ItemState::Open)
                 .unwrap(),
-            42
+            45
         );
+    }
+
+    #[test]
+    fn issues_open_changes_close_are_untracked_until_stored() {
+        let mut items = candle();
+        let mut store = Store::in_memory().unwrap();
+        let repo = "huggingface/candle";
+        store.upsert(&items).unwrap();
+        // #3582 is closed and stored; the others the fixture doesn't hold.
+        assert_eq!(
+            store.untracked_closes(repo).unwrap(),
+            [3011, 3568, 3569, 4064]
+        );
+        // A change that merged no longer counts, nor does a stored issue.
+        for item in items
+            .iter_mut()
+            .filter(|i| [4079, 4082].contains(&i.number))
+        {
+            item.state = ItemState::Merged;
+        }
+        let issue = items.iter().find(|i| i.number == 3515).unwrap();
+        let stored = Item {
+            number: 3568,
+            ..issue.clone()
+        };
+        items.push(stored);
+        store.upsert(&items).unwrap();
+        assert_eq!(store.untracked_closes(repo).unwrap(), [3011, 3569]);
+        assert!(store.untracked_closes("other/repo").unwrap().is_empty());
     }
 
     #[test]
@@ -656,15 +706,15 @@ mod tests {
             .save_sync(repo, ItemKind::Issue, &issues, &[], None)
             .unwrap();
         let states = store.states(repo, ItemKind::Issue).unwrap();
-        assert_eq!(states.len(), 9);
+        assert_eq!(states.len(), 10);
         assert_eq!(states[&346], ItemState::Open);
-        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 43);
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 46);
 
         // Removing deletes the item and its rows, and only for its kind.
         store
             .save_sync(repo, ItemKind::Change, &[], &[3668, 346], None)
             .unwrap();
-        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 42);
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 45);
         assert!(
             store
                 .states(repo, ItemKind::Issue)
@@ -718,7 +768,7 @@ mod tests {
                 .items("huggingface/candle")
                 .unwrap()
                 .len(),
-            52
+            56
         );
 
         Connection::open(&path)
@@ -742,7 +792,7 @@ mod tests {
         drop(conn);
 
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.items("huggingface/candle").unwrap().len(), 52);
+        assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
         let version: i64 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))

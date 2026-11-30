@@ -428,6 +428,10 @@ cfg = ['feature = "wgpu*"']
 # Effective lines a reviewer reads in an hour, for the estimated review
 # time. Also a first guess.
 lines_per_hour = 400
+# Effective lines one review covers (M1 step 11): a change with more is too
+# large for one review. Reviewers find fewer defects past 200 to 400 lines
+# at a time (SmartBear's study of code review at Cisco).
+one_review = 400
 
 # Any change to a file here counts as having tests, for risk.
 [size.tests]

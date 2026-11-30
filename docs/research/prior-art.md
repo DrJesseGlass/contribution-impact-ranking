@@ -238,6 +238,14 @@ commits changed. It has many later refinements.
 - **Borrow:** measured regression rate per area and type, used to calibrate
   risk weights instead of guessing them.
 
+**Review size** (SmartBear's study of code review at Cisco, Cohen, *Best
+Kept Secrets of Peer Code Review*, 2006) *(general knowledge)*. Across 2,500
+reviews, reviewers found fewer defects past 200 to 400 lines at a time,
+faster than about 500 lines an hour, or after 60 to 90 minutes.
+
+- **Borrow:** a size past which a change is too large for one review (400
+  effective lines, an hour at the review rate), and the review rate itself.
+
 **Follow-up, not yet reviewed:** the literature on detecting duplicate pull
 requests on GitHub (e.g. the MSR 2018 dataset of duplicate pull requests).
 

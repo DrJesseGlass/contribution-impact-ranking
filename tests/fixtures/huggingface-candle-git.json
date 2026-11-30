@@ -17057,6 +17057,37 @@
       ]
     },
     {
+      "number": 3610,
+      "head": "ee8905ffda6a6806f55d7b6e9461bc231725f849",
+      "base": "65ecb58c11d2244a7e60c71bdcdb19b15b0a4343",
+      "commits": [
+        {
+          "sha": "ee8905ffda6a6806f55d7b6e9461bc231725f849",
+          "merge": false,
+          "patch_id": "86ce87a6dd57cdfcbb2d1c585f0b7757c7067eb7",
+          "additions": 42,
+          "deletions": 1,
+          "files": {
+            "candle-transformers/src/models/qwen3.rs": 43
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-transformers/src/models/qwen3.rs",
+          "old_path": null,
+          "items": [
+            "Model::causal_mask",
+            "tests::causal_mask_is_correct_for_every_batch_row"
+          ],
+          "added_items": [
+            "tests::causal_mask_is_correct_for_every_batch_row"
+          ],
+          "change": "85316f170b69467a"
+        }
+      ]
+    },
+    {
       "number": 3612,
       "head": "9e6951cb79ebbbb6e5602fb570c67bf1a3be374f",
       "base": "65ecb58c11d2244a7e60c71bdcdb19b15b0a4343",
@@ -17147,6 +17178,80 @@
             "layer_norm_grad"
           ],
           "change": "c6527f5117d78f9e"
+        }
+      ]
+    },
+    {
+      "number": 3624,
+      "head": "a50ad43562f2d1320d3c19723de11419ce6a0cc6",
+      "base": "65ecb58c11d2244a7e60c71bdcdb19b15b0a4343",
+      "commits": [
+        {
+          "sha": "a50ad43562f2d1320d3c19723de11419ce6a0cc6",
+          "merge": false,
+          "patch_id": "feea348abd28361b42c0f305ee287b9bfbf35c0f",
+          "additions": 115,
+          "deletions": 2,
+          "files": {
+            "candle-transformers/src/models/qwen3.rs": 56,
+            "candle-transformers/src/models/qwen3_moe.rs": 61
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-transformers/src/models/qwen3.rs",
+          "old_path": null,
+          "items": [
+            "Model::causal_mask",
+            "tests::causal_mask_is_batch_independent",
+            "tests::tiny_config"
+          ],
+          "added_items": [
+            "tests::causal_mask_is_batch_independent",
+            "tests::tiny_config"
+          ],
+          "change": "5d090cab61363343"
+        },
+        {
+          "path": "candle-transformers/src/models/qwen3_moe.rs",
+          "old_path": null,
+          "items": [
+            "Model::causal_mask",
+            "tests::causal_mask_is_batch_independent",
+            "tests::tiny_config"
+          ],
+          "added_items": [
+            "tests::causal_mask_is_batch_independent",
+            "tests::tiny_config"
+          ],
+          "change": "1d98ef5e5fbf6711"
+        }
+      ]
+    },
+    {
+      "number": 3646,
+      "head": "bb4886be1d5b0f3a62a6b3b7b5f501796cce8728",
+      "base": "f53ed3bfbd2e3291c70e4db81eaf0faeccbb8e83",
+      "commits": [
+        {
+          "sha": "bb4886be1d5b0f3a62a6b3b7b5f501796cce8728",
+          "merge": false,
+          "patch_id": "76e0c434df0224f149259c5a54ebf3c583d800ec",
+          "additions": 1,
+          "deletions": 1,
+          "files": {
+            "candle-transformers/src/models/qwen3.rs": 2
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-transformers/src/models/qwen3.rs",
+          "old_path": null,
+          "items": [
+            "Model::causal_mask"
+          ]
         }
       ]
     },

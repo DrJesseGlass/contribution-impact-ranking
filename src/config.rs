@@ -69,6 +69,10 @@ pub struct Size {
     /// review time.
     #[serde(default = "Size::default_rate")]
     pub lines_per_hour: f64,
+    /// Effective lines one review covers: a change with more is too large
+    /// for one (see [`crate::checks`]).
+    #[serde(default = "Size::default_one_review")]
+    pub one_review: f64,
     /// Tests and benchmarks. A change with any has tests, for risk.
     pub tests: Option<SizeClass>,
     pub examples: Option<SizeClass>,
@@ -79,6 +83,10 @@ pub struct Size {
 
 impl Size {
     fn default_rate() -> f64 {
+        400.0
+    }
+
+    fn default_one_review() -> f64 {
         400.0
     }
 
@@ -99,6 +107,7 @@ impl Default for Size {
     fn default() -> Self {
         Self {
             lines_per_hour: Self::default_rate(),
+            one_review: Self::default_one_review(),
             tests: None,
             examples: None,
             docs: None,
@@ -414,6 +423,10 @@ impl Config {
         let rate = self.size.lines_per_hour;
         if !(rate.is_finite() && rate > 0.0) {
             problems.push(problem("size.lines_per_hour", "must be above 0"));
+        }
+        let one_review = self.size.one_review;
+        if !(one_review.is_finite() && one_review > 0.0) {
+            problems.push(problem("size.one_review", "must be above 0"));
         }
         for (name, class) in self.size.classes() {
             let at = format!("size.{name}");
@@ -863,6 +876,7 @@ mod tests {
             paths = [\"**/*.md\"]
             [size]
             lines_per_hour = 0
+            one_review = -1
             [size.tests]
             weight = 1.5
             paths = [\"**/tests\"]
@@ -882,6 +896,7 @@ mod tests {
             locations(&problems),
             [
                 "size.lines_per_hour",
+                "size.one_review",
                 "size.tests.paths[0]",
                 "size.tests.weight",
                 "size.docs.paths",
