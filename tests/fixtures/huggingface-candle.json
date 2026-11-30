@@ -1,6 +1,6 @@
 {
   "repository": "huggingface/candle",
-  "recorded_at": "2026-11-26T17:14:45.639749Z",
+  "recorded_at": "2026-11-30T01:25:59.926275Z",
   "items": [
     {
       "repo": "huggingface/candle",
@@ -5148,6 +5148,574 @@
     },
     {
       "repo": "huggingface/candle",
+      "number": 3515,
+      "kind": "issue",
+      "url": "https://github.com/huggingface/candle/issues/3515",
+      "title": "candle-flash-attn vendored kernels ~13 months stale; long-context bf16 divergence vs PyTorch flash_attn 2.8.3",
+      "body": "# Summary\n\n`candle-flash-attn`'s vendored Tri Dao Flash Attention 2 kernels were last bumped in December 2024 (#2688/#2689/#2690). Tri Dao's upstream has since shipped v2.7.0, 2.7.1, 2.7.2, 2.7.4, 2.8.0, 2.8.1, 2.8.2, and 2.8.3. The Python `flash_attn` package, which HuggingFace `transformers` uses, is at v2.8.3.\n\nWe've measured a significant correctness divergence between `candle_flash_attn::flash_attn[_windowed]` and Python `flash_attn` 2.8.3 on the same inputs at long context. The divergence is bounded below ~500 tokens and grows with sequence length.\n\n## Repro / measurement\n\nTested against [Jina V4](https://huggingface.co/jinaai/jina-embeddings-v4) (Qwen2.5-VL base, 36 layers, hidden 2048, 16 heads / 2 KV heads, head_dim 64, sliding_window 32768) on a 1000-sample stratified fixture. bf16 inference on a single A6000 (sm86), comparing pooled final-layer embeddings.\n\nReference: HuggingFace `transformers.AutoModel` with `attn_implementation='flash_attention_2'` explicitly set, also bf16. So **both sides use FA2; both sides use bf16; the only difference is the FA2 kernel implementation.**\n\n| Token band | n | P95 cosine | mean | min |\n|---|---:|---:|---:|---:|\n| 0\u2013200 | 830 | **0.9997** | 0.9999 | 0.9986 |\n| 200\u2013500 | 65 | **0.9921** | 0.9979 | 0.9851 |\n| 500\u20131000 | 5 | 0.9867 | 0.9918 | 0.9867 |\n| 4000\u20138000 | 1 | 0.9472 | 0.9472 | \u2014 |\n| 8000\u201312000 | 20 | 0.8667 | 0.9154 | 0.8588 |\n| 12000\u201316000 | 16 | 0.8265 | 0.8711 | 0.8265 |\n| 16000\u201320000 | 14 | 0.7018 | 0.8328 | 0.7018 |\n| 20000\u201325000 | 27 | 0.7614 | 0.8191 | 0.7591 |\n| 25000\u201332000 | 19 | 0.7200 | 0.7928 | 0.7200 |\n| 32000+ | 3 | 0.7422 | 0.7729 | 0.7422 |\n\nBelow ~500 tokens, candle and Python agree to 4 nines. Above ~500 tokens it degrades steadily. By 8k+ tokens it's unmistakable (cosine ~0.87 mean), and at 20k+ tokens P95 drops below 0.77.\n\nWe ran multiple control comparisons to rule out non-kernel causes:\n\n| Reference variant | Long-context P95 |\n|---|---|\n| Python fp32 eager | 0.7705 |\n| Python bf16 SDPA (auto) | 0.7694 |\n| Python bf16 FA2 (forced) | **0.7695** |\n| candle plain `flash_attn` (no windowing) vs Python FA2 | **0.7683** |\n\nThe numbers are identical within float noise across every reference variation. The divergence is fully on the candle side and isn't sensitive to our `flash_attn` vs `flash_attn_windowed` choice.\n\n## Root cause hypothesis\n\nThe `kernels/` directory in `candle-flash-attn` was last substantively updated by the `Flash-Attn upgrade / SoftCap` PRs (#2688/#2689/#2690), merged 2024-12-31. Since then Tri Dao has shipped many fixes for bf16 numerics, sliding-window correctness, and GQA edge cases \u2014 see the upstream tag log (v2.7.0 \u2192 v2.8.3).\n\nThe `// https://github.com/Dao-AILab/flash-attention/blob/b252072409e69c25f2b9d473cc534e49b24decd2/...` reference in `src/lib.rs:33` points at FA v2.0.1 (July 2023); that comment is stale (the kernels do have softcap + unpadded_lse from PR #2688 et al), but the underlying base is still well behind upstream.\n\n## Proposal\n\nBump candle-flash-attn's vendored FA kernels to **v2.8.3** (or HEAD if you want to track Tri Dao closely). The `kernels/` directory mirrors `csrc/flash_attn/` from the upstream repo; this is mechanical work, mainly:\n\n1. Replace `kernels/` contents with v2.8.3's `csrc/flash_attn/`\n2. Reconcile any new params in `flash_api.cu` \u2194 `src/ffi.rs` \u2194 `src/lib.rs` dispatchers\n3. Update the stale source comments\n4. Build + run regression tests\n\nI'm happy to do this work and submit the PR. Filing this issue first to:\n\n- Document the correctness motivation (the table above) for reviewers\n- Surface in case anyone is already working on this or has context I'm missing (e.g., reasons the bump was held)\n- Coordinate if there are constraints around the upstream FA's newer build dependencies (e.g., CUTLASS version, sm90 kernels)\n\nHappy to scope down (v2.7.x first if v2.8.3 brings unwanted changes) or follow whatever sequencing maintainers prefer.",
+      "author": "toddwbucy",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-05-06T17:47:22Z",
+      "updated_at": "2026-06-03T23:51:25Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 2,
+      "change": null
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3520,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3520",
+      "title": "qwen2: build RoPE cos/sin tables in fp32 (fixes long-context divergence)",
+      "body": "## Summary\n\n`RotaryEmbedding::new` in `candle-transformers/src/models/qwen2.rs`\ncasts `inv_freq` and the position vector `t` to `dtype` (typically\nbf16) *before* the matmul, then computes `.sin()` / `.cos()` on the\nbf16 result. At long-context positions, bf16's 7-bit mantissa\ncannot represent integer positions above ~256 exactly, so the\ntrig outputs become noise rather than trigonometric values.\n\nConcretely: position 15962 rounds to neighbouring bf16 values 15936\nor 15968 (16-step granularity at this magnitude). For low-frequency\ndims where `inv_freq[0] = 1.0`, the angle becomes the rounded\nposition, and `cos(15962) \u2248 -0.547` vs `cos(15968) \u2248 -0.882` are\nessentially uncorrelated.\n\n## Fix\n\nKeep `inv_freq` and `t` in fp32, do the matmul + trig in fp32,\ncast to `dtype` only at the output. This mirrors:\n\n- HuggingFace `transformers`' `Qwen2_5_VLRotaryEmbedding.forward`\n  (uses `torch.autocast(enabled=False)` + `.float()` to force fp32);\n- candle's own `candle-transformers/src/models/qwen3_vl/text.rs::RotaryEmbedding::new`\n  (already does this correctly).\n\n5-line diff.\n\n## Evidence\n\nDiscovered via layer-by-layer bisection on Jina Embeddings V4\n(Qwen2.5-VL backbone). Using a 1000-sample stratified cosine\nharness against `transformers` + `flash_attn 2.8.3` on cuda:0 bf16:\n\n| Stratum (~tokens) | P95 before | P95 after |\n|---|---:|---:|\n| retrieval.query (~50\u2013500B) | 0.9996 | 0.9996 |\n| retrieval.passage (~200\u20132kB) | 0.9970 | 0.9997 |\n| text-matching | 0.9995 | 0.9995 |\n| code | 0.9959 | 0.9990 |\n| matryoshka | 0.9995 | 0.9996 |\n| **long-context (~16k tokens)** | **0.7705** | **0.9999** |\n\nLong-context min cosine: 0.7032 \u2192 0.9994. Per-position max-abs\ndiff at post-RoPE Q on a 15962-token input: 38.0 \u2192 0.25.\n\n## Refs\n\n- Closes the long-context divergence portion of #3515 (the FA bump\n  there is structurally fine but is correctness-neutral on\n  long-context \u2014 see [diagnostic update](https://github.com/huggingface/candle/issues/3515#issuecomment-4399608908)).\n- Related to #2814 (Qwen2.5-VL support) \u2014 see [comment with diagnostic data](https://github.com/huggingface/candle/issues/2814#issuecomment-4399725147).\n  Anyone running Qwen2-family or Qwen2.5-VL at long context goes\n  through this code path and has the same latent bug.\n\n## Scope note\n\nA grep for the same `.to_dtype(dtype)?` pre-matmul pattern in\n`candle-transformers/src/models/` finds it in gemma.rs, olmo.rs,\nolmo2.rs, chatglm.rs, phi3.rs, mixtral.rs, falcon.rs,\nrecurrent_gemma.rs, glm4.rs, and a few others. This PR is\ndeliberately scoped to qwen2.rs \u2014 that's the model I have direct\nempirical evidence for. Happy to do follow-ups for the others if\nmaintainers want a coordinated sweep, or leave them for separate\nPRs.\n\n## Note on M-RoPE\n\nQwen2.5-VL uses M-RoPE, not standard RoPE. For text-only inputs\nM-RoPE degenerates mathematically to standard RoPE (the\nsection-split is no-op when all three position grids are\nidentical), so the bug above propagates to any text-only\nQwen2.5-VL forward that builds on candle's qwen2 RoPE \u2014 even if\nthe model itself isn't qwen2.",
+      "author": "toddwbucy",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-05-07T20:58:14Z",
+      "updated_at": "2026-11-09T12:26:59Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 3,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "5447a8779871654e542e65693e7d26f1e33b215f",
+        "head_ref": "feat/qwen2-rope-fp32-cos-sin",
+        "head_sha": "0864f26e2b07a7f30b1319f99087a5666253aefd",
+        "head_repo": "toddwbucy/candle",
+        "additions": 17,
+        "deletions": 4,
+        "file_count": 1,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-transformers/src/models/qwen2.rs",
+            "status": "modified",
+            "additions": 17,
+            "deletions": 4
+          }
+        ],
+        "commits": [
+          {
+            "sha": "0864f26e2b07a7f30b1319f99087a5666253aefd",
+            "headline": "qwen2: build RoPE cos/sin tables in fp32",
+            "author": "r3d91ll",
+            "authored_at": "2026-05-07T20:57:37Z"
+          }
+        ],
+        "closes": []
+      }
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3521,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3521",
+      "title": "candle-flash-attn: update vendored Tri Dao FA kernels to v2.8.3",
+      "body": "Closes the kernel-vendoring portion of #3515.\n\n## Summary\n\nBumps the vendored Flash Attention 2 kernel sources from the\npost-Dec-2024 state (~v2.6.x with #2688 / #2689 / #2690 cherry-picks)\nto upstream **v2.8.3** (Tri Dao commit 060c918, 2025-08-14).\n\nSingle squashed commit. ~700 net lines including 24 new split-KV\nkernel files; the bulk is mechanical kernel updates from upstream\nv2.8.3.\n\n## What's in the bump\n\n* All `kernels/*.h` and forward sm80 `*.cu` files replaced with\n  v2.8.3 sources, path-remapped from upstream\n  `csrc/flash_attn/src/` to candle's flat `kernels/`.\n* 24 new split-KV forward sm80 kernels added (`flash_fwd_split_hdim*_*_sm80.cu`)\n  \u2014 {fp16, bf16} \u00d7 {dense, causal} \u00d7 {hdim 32, 64, 96, 128, 192, 256}.\n* `flash_api.cu` dispatcher mirrors v2.8.3's\n  `run_mha_fwd(params, stream, force_split_kernel)` shape: branches\n  between `run_mha_fwd_<>` (dense) and `run_mha_fwd_splitkv_dispatch<>`\n  based on `params.num_splits` and `force_split_kernel`.\n* `extern \"C\" run_mha` FFI gains four params (`num_splits`,\n  `softmax_lseaccum_ptr`, `oaccum_ptr`, `force_split_kernel`).\n  `src/ffi.rs` mirrors. Existing call sites pass safe defaults so\n  pre-bump behavior is preserved exactly.\n* Rust-side ports of upstream's `num_splits_heuristic` (efficiency\n  search, \u226585% of peak occupancy, capped at 128) and the\n  `set_params_splitkv` accumulator-allocation logic.\n* Dropped legacy hdim 160 / 224 / 512 forward kernels \u2014 Tri Dao\n  removed their launch-template helpers in v2.x and the previously\n  vendored .cu files for those head dims no longer compile against\n  v2.8.3's launch template.\n* CUTLASS pin retained at `7d49e6c7` (v2.8.3's pinned `dc481792`\n  is not required for the kernels we compile).\n\n## PyTorch dependency stub\n\nv2.8.3's dropout codepath references `at::PhiloxCudaState` and\n`at::cuda::philox::unpack`. Provide a candle-side stub in\n`kernels/philox_unpack.cuh` so the path compiles without dragging\nthe torch C++ runtime in. Tripwire at the dispatch site asserts\n`params.p_dropout == 1.f` to prevent any future caller from\nsilently triggering the (broken-by-stub) dropout codepath.\n\n## Compile-time fix: extern template declarations\n\nThe naive splitkv-aware `flash_api.cu` produced a runaway nvcc\ncompile (~30+ minutes, ~17 GB cicc RSS) during development. Root\ncause: `flash_fwd_launch_template.h` defines the primary template\n`run_mha_fwd_splitkv_dispatch<>`, whose body has 7 nested\n`*_SWITCH` chains (128 kernel specialisations per\n(dtype, hdim, causal) tuple, plus a 14-way combine-kernel chain).\nImplicitly instantiating all 24 tuples in the dispatcher TU\nexpanded ~3,400 kernel specialisations through CUTLASS GEMM\ntemplates in a single nvcc invocation.\n\nFixed by adding 24 `extern template` declarations in `flash_api.cu`\nafter the include. nvcc no longer instantiates the splitkv\nspecialisations in this TU; linker resolves to the explicit\ninstantiations in the per-hdim `flash_fwd_split_hdim*_*_sm80.cu`\nfiles (which compile in parallel as 24 ~30s TUs). The dense-path\ncounterpart `run_mha_fwd_<>` was already forward-declared in\n`flash.h` without a primary template definition, so it never had\nthis problem.\n\n## Testing\n\ncuda:0, sm_86, RTX A6000:\n\n```text\n$ cargo build           # 4m36s clean (49 kernels)\n$ cargo test\n  flash_attn_acausal          ok\n  flash_attn_acausal_softcap  ok\n  flash_attn_varlen           ok\n  flash_attn_acausal_splitkv  ok   # NEW\n```\n\nThe new `flash_attn_acausal_splitkv` test uses a shape\n(batch=1, heads=2, seqlen_q=8, seqlen_k=512, head_dim=64) chosen\nso `num_splits_heuristic` returns \u2265 2 on any modern sm80+ GPU,\nand asserts max-abs < 5e-3 against an fp32 attention reference.\n\n## Public Rust API\n\n`flash_attn`, `flash_attn_windowed`, `flash_attn_alibi`,\n`flash_attn_varlen`, etc. \u2014 unchanged. New FFI params are internal.\n\n## Note on framing\n\nOriginally filed under the hypothesis \"FA kernels are stale,\nbumping fixes long-context divergence.\" The bump is structurally\nfine and worth landing on its own merits (newer kernels + splitkv\nsupport + no regressions), but it is **correctness-neutral on\nlong-context** by itself. The actual long-context fix turned out\nto be in `candle-transformers/src/models/qwen2.rs::RotaryEmbedding::new`\n(filed as a separate PR, link to follow if maintainers want to\nreview them together). See the [diagnostic update on #3515](https://github.com/huggingface/candle/issues/3515#issuecomment-4399608908)\nfor the full chain.\n\nThis PR is the \"newer kernels + splitkv\" half of the original ask.",
+      "author": "toddwbucy",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-05-07T21:07:20Z",
+      "updated_at": "2026-06-03T14:28:58Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 1,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "39355c6c9187747e360a2d6ec9d67a2a501b2552",
+        "head_ref": "feat/candle-flash-attn-v2.8.3",
+        "head_sha": "d0bd0fd3a1f0de956f91ddce33008694c838b29b",
+        "head_repo": "toddwbucy/candle",
+        "additions": 1111,
+        "deletions": 369,
+        "file_count": 77,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-flash-attn/build.rs",
+            "status": "modified",
+            "additions": 68,
+            "deletions": 28
+          },
+          {
+            "path": "candle-flash-attn/kernels/alibi.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/block_info.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/dropout.h",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash.h",
+            "status": "modified",
+            "additions": 9,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_api.cu",
+            "status": "modified",
+            "additions": 119,
+            "deletions": 6
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_causal_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_causal_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim224_fp16_causal_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_causal_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim512_fp16_causal_sm80.cu",
+            "status": "deleted",
+            "additions": 0,
+            "deletions": 10
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_kernel.h",
+            "status": "modified",
+            "additions": 71,
+            "deletions": 71
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_launch_template.h",
+            "status": "modified",
+            "additions": 11,
+            "deletions": 92
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_causal_sm80.cu",
+            "status": "renamed",
+            "additions": 6,
+            "deletions": 5
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_causal_sm80.cu",
+            "status": "renamed",
+            "additions": 6,
+            "deletions": 5
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_causal_sm80.cu",
+            "status": "renamed",
+            "additions": 6,
+            "deletions": 5
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_causal_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_causal_sm80.cu",
+            "status": "renamed",
+            "additions": 6,
+            "deletions": 5
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_sm80.cu",
+            "status": "added",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/hardware_info.h",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/kernel_traits.h",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/mask.h",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/kernels/namespace_config.h",
+            "status": "added",
+            "additions": 67,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/philox.cuh",
+            "status": "modified",
+            "additions": 4,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/philox_unpack.cuh",
+            "status": "added",
+            "additions": 32,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/rotary.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/softmax.h",
+            "status": "modified",
+            "additions": 12,
+            "deletions": 11
+          },
+          {
+            "path": "candle-flash-attn/kernels/static_switch.h",
+            "status": "modified",
+            "additions": 0,
+            "deletions": 9
+          },
+          {
+            "path": "candle-flash-attn/kernels/utils.h",
+            "status": "modified",
+            "additions": 6,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/src/ffi.rs",
+            "status": "modified",
+            "additions": 11,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/src/lib.rs",
+            "status": "modified",
+            "additions": 231,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/tests/flash_attn_tests.rs",
+            "status": "modified",
+            "additions": 84,
+            "deletions": 0
+          }
+        ],
+        "commits": [
+          {
+            "sha": "d0bd0fd3a1f0de956f91ddce33008694c838b29b",
+            "headline": "candle-flash-attn: update vendored Tri Dao FA kernels to v2.8.3",
+            "author": "r3d91ll",
+            "authored_at": "2026-05-07T21:06:42Z"
+          }
+        ],
+        "closes": []
+      }
+    },
+    {
+      "repo": "huggingface/candle",
       "number": 3526,
       "kind": "change",
       "url": "https://github.com/huggingface/candle/pull/3526",
@@ -5197,6 +5765,286 @@
           }
         ],
         "closes": []
+      }
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 3576,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/3576",
+      "title": "fix(flash-attn): bump vendored FA2 kernels from Dec 2024 to v2.8.3",
+      "body": "## Problem\n\n`candle-flash-attn`'s vendored kernels were last updated December 2024 (#2688\u2013#2690). Since then, `flash_attn` upstream has shipped v2.7.0 through v2.8.3 with bf16 numerics fixes, sliding-window correctness improvements, and GQA edge case fixes.\n\nThe divergence is measurable and significant on long-context bf16 inference. Testing against Jina V4 (Qwen2.5-VL base, bf16, A6000) with both sides using FA2, comparing pooled final-layer embeddings:\n\n| Token band | P95 cosine (candle vs Python FA2 2.8.3) |\n|---|---|\n| 0\u2013200 tokens | 0.9997 \u2705 |\n| 500\u20131000 tokens | 0.9867 \u26a0\ufe0f |\n| 8k\u201312k tokens | 0.8667 \u274c |\n| 16k\u201320k tokens | 0.8265 \u274c |\n| 20k\u201325k tokens | 0.7018 \u274c |\n\nBoth sides use FA2; both sides use bf16; the only difference is the kernel version. Details in #3515.\n\n## Changes\n\nUpdated from Dao-AILab/flash-attention@v2.8.3 `csrc/flash_attn/src/`:\n\n**Headers** (algorithmic \u2014 all updated):\n`alibi.h`, `block_info.h`, `dropout.h`, `flash.h`, `hardware_info.h`, `kernel_traits.h`, `mask.h`, `philox.cuh`, `rotary.h`, `softmax.h`, `static_switch.h`, `utils.h`, `flash_fwd_launch_template.h`, `flash_fwd_kernel.h`\n\n**New file** added: `namespace_config.h` \u2014 introduced in v2.8.3 to support configurable namespace isolation. Defaults to `namespace flash` so candle's existing `flash_api.cu` is unaffected.\n\n**Forward kernels** updated: `flash_fwd_hdim{32,64,96,128,192,256}_{fp16,bf16}{,_causal}_sm80.cu` (28 files)\n\n**candle-specific adaptations** (preserved):\n- `flash.h`: PyTorch `CUDAGeneratorImpl` include and `at::PhiloxCudaState` member remain commented out \u2014 candle is a standalone CUDA build without PyTorch\n- `flash_fwd_launch_template.h`: `c10/cuda/CUDAException.h` replaced with candle's own `error.h` which provides equivalent `C10_CUDA_CHECK` / `C10_CUDA_KERNEL_LAUNCH_CHECK` macros\n- Candle-specific head dimensions (160, 224, 512) are not in upstream FA2 v2.8.3 \u2014 left unchanged\n\n## GPU validation needed\n\nI don't have access to SM80+ hardware to compile and run the full test suite. The PR is mechanically correct (all PyTorch deps removed, namespace_config.h defaults to `flash`) but needs a maintainer with GPU access to:\n1. `cargo build -p candle-flash-attn`\n2. Run the divergence measurement from #3515 to confirm the long-context cosine gap closes\n\nCloses #3515",
+      "author": "aryanputta",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-06-03T20:53:57Z",
+      "updated_at": "2026-06-04T00:07:09Z",
+      "closed_at": null,
+      "labels": [],
+      "thumbs_up": 0,
+      "comment_count": 2,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "39355c6c9187747e360a2d6ec9d67a2a501b2552",
+        "head_ref": "fix/bump-flash-attn-kernels-v2.8.3",
+        "head_sha": "1d2f5ae5f328305f0c88697c5869b200fa44e1ba",
+        "head_repo": "aryanputta/candle",
+        "additions": 322,
+        "deletions": 232,
+        "file_count": 39,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-flash-attn/kernels/alibi.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/block_info.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/dropout.h",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash.h",
+            "status": "modified",
+            "additions": 9,
+            "deletions": 3
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_kernel.h",
+            "status": "modified",
+            "additions": 71,
+            "deletions": 71
+          },
+          {
+            "path": "candle-flash-attn/kernels/flash_fwd_launch_template.h",
+            "status": "modified",
+            "additions": 13,
+            "deletions": 92
+          },
+          {
+            "path": "candle-flash-attn/kernels/hardware_info.h",
+            "status": "modified",
+            "additions": 0,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/kernel_traits.h",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          },
+          {
+            "path": "candle-flash-attn/kernels/mask.h",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 4
+          },
+          {
+            "path": "candle-flash-attn/kernels/namespace_config.h",
+            "status": "added",
+            "additions": 67,
+            "deletions": 0
+          },
+          {
+            "path": "candle-flash-attn/kernels/philox.cuh",
+            "status": "modified",
+            "additions": 4,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/rotary.h",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 2
+          },
+          {
+            "path": "candle-flash-attn/kernels/softmax.h",
+            "status": "modified",
+            "additions": 12,
+            "deletions": 11
+          },
+          {
+            "path": "candle-flash-attn/kernels/static_switch.h",
+            "status": "modified",
+            "additions": 0,
+            "deletions": 9
+          },
+          {
+            "path": "candle-flash-attn/kernels/utils.h",
+            "status": "modified",
+            "additions": 6,
+            "deletions": 4
+          }
+        ],
+        "commits": [
+          {
+            "sha": "1d2f5ae5f328305f0c88697c5869b200fa44e1ba",
+            "headline": "fix(flash-attn): bump vendored FA2 kernels to v2.8.3",
+            "author": "aryanputta",
+            "authored_at": "2026-06-03T20:52:34Z"
+          }
+        ],
+        "closes": [
+          {
+            "repo": "huggingface/candle",
+            "number": 3515
+          }
+        ]
       }
     },
     {
@@ -8555,6 +9403,62 @@
       "thumbs_up": 1,
       "comment_count": 2,
       "change": null
+    },
+    {
+      "repo": "huggingface/candle",
+      "number": 4036,
+      "kind": "change",
+      "url": "https://github.com/huggingface/candle/pull/4036",
+      "title": "chore(deps): update minijinja requirement from 2 to 3",
+      "body": "Updates the requirements on [minijinja](https://github.com/mitsuhiko/minijinja) to permit the latest version.\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a href=\"https://github.com/mitsuhiko/minijinja/blob/main/CHANGELOG.md\">minijinja's changelog</a>.</em></p>\n<blockquote>\n<h2>2.24.0</h2>\n<ul>\n<li>Added the <code>wordwrap</code> filter to the Python bindings.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/885\">#885</a></li>\n<li>Fixed conditional expressions in keyword argument values for Jinja2 compatibility in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/921\">#921</a></li>\n<li>Fixed <code>context!</code> sorting keys when the <code>preserve_order</code> feature is enabled.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/920\">#920</a></li>\n<li>Limited string repetition to 100 MB in Rust and Go to prevent excessive memory allocations.</li>\n</ul>\n<h2>2.23.0</h2>\n<ul>\n<li>Fixed Unicode identifiers in templates rendered through the Python bindings.</li>\n</ul>\n<h2>2.22.0</h2>\n<ul>\n<li>Changed rendering of none and boolean values to <code>None</code>, <code>True</code>, and <code>False</code> for Jinja2 compatibility in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/913\">#913</a></li>\n<li>Added <code>StringInput</code> for custom Rust filters and functions that transform strings while preserving safety provenance.</li>\n<li>Fixed safety handling in string-transforming and composing filters to preserve safe strings and escape unsafe fragments in Rust and Go.</li>\n<li>Fixed the <code>split</code> filter to return a sequence, enabling negative indexing and slicing in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/909\">#909</a></li>\n<li>Fixed Python-compatible dict methods being shadowed by same-named map keys.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/903\">#903</a></li>\n<li>Fixed loop-local assignments leaking into subsequent iterations in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/912\">#912</a></li>\n</ul>\n<h2>2.21.0</h2>\n<ul>\n<li>Fixed a panic when comparing two numbers that have no common lossless representation, such as a float against an integer that cannot be represented exactly as <code>f64</code> (for example <code>1.0 &lt; 9007199254740993</code>).  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/904\">#904</a></li>\n<li>Fixed a stack overflow caused by repeated sequence concatenation.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/907\">#907</a></li>\n<li>Improved performance of iteration over map items.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/906\">#906</a></li>\n</ul>\n<h2>2.20.0</h2>\n<ul>\n<li>Added support for Jinja-style <code>required</code> blocks in Rust and Go, including <code>scoped required</code> parsing compatibility and validation that required blocks only contain whitespace or comments.</li>\n<li>Added support for chained comparisons (for example <code>a &lt; b &lt; c</code>) in Rust and Go to match Jinja/Python semantics.</li>\n<li>Fixed dotted integer lookup in the middle of attribute chains (for example <code>foo.0.bar</code>) for Jinja compatibility.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/900\">#900</a></li>\n<li>Fixed compilation with <code>multi_template</code> disabled by gating block-only APIs behind the feature.</li>\n</ul>\n<h2>2.19.0</h2>\n<ul>\n<li>Fixed strict undefined behavior for comparison operators (such as <code>==</code>), string concatenation (<code>~</code>), and undefined needles in the <code>in</code> operator to better match Jinja2.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/886\">#886</a> <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/888\">#888</a></li>\n<li>Fixed the <code>default</code> filter in strict undefined mode so an explicitly passed undefined fallback argument errors instead of being treated like a missing argument.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/887\">#887</a></li>\n</ul>\n<h2>2.18.0</h2>\n<ul>\n<li>Added keyword argument support (<code>width</code>, <code>first</code>, <code>blank</code>) to the <code>indent</code> filter for Jinja2 compatibility in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/864\">#864</a></li>\n<li>Added support for dotted integer lookup (for example <code>foo.0</code>) in Rust and Go for Jinja compatibility.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/881\">#881</a></li>\n<li>Added support for dotted filter and test names (including <code>foo . bar . baz</code>) for Jinja compatibility.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/879\">#879</a></li>\n<li>Fixed string escape handling to preserve unknown escapes (such as <code>\\s</code>) for Jinja compatibility in Rust and Go.  <a href=\"https://redirect.github.com/mitsuhiko/minijinja/issues/880\">#880</a></li>\n<li>Improved generic performance across template parsing, compilation, and rendering.</li>\n<li>Fixed <code>minijinja-cabi</code> ownership and pointer-safety issues that could leak <code>mj_value</code>\nvalues on error paths.</li>\n<li>Added high-priority <code>minijinja-cabi</code> APIs for callback-based functions/filters/tests,\nglobals, loaders, path joining, auto-escape configuration, and fuel limits.</li>\n<li>Switched <code>minijinja-cabi</code> header maintenance to manual source-based syncing and</li>\n</ul>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/0ca749f7ba507514fa6b052c74130ae6ae472e03\"><code>0ca749f</code></a> chore(release): 2.24.0</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/0f2989add87d1903247c3977a72ff1f00cf21e07\"><code>0f2989a</code></a> feat(python): expose wordwrap filter</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/3eac8fabe29fc2432622dd6e8b43c1e7adb0f44c\"><code>3eac8fa</code></a> docs(changelog): document context key ordering fix</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/c867352c5b370f6218e7b273c1f17479a6d5d670\"><code>c867352</code></a> fix(macros): preserve context key order</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/a9e1813d3c6489a63532a340b4bb3afdea0bf755\"><code>a9e1813</code></a> fix(parser): allow conditionals in keyword arguments</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/c6fa683e99e2f190b60a38060607f7b9900e9012\"><code>c6fa683</code></a> fix(value): limit repeated strings to 100 MB</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/19af7d4afbd7ea529c4251c29483dce2179f3130\"><code>19af7d4</code></a> chore(release): 2.23.0</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/7f63616efcc76e326d07a7f923a5314b948010a4\"><code>7f63616</code></a> docs(changelog): document Python Unicode identifiers</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/179652f1393cd1b4c46e10e55896a5713cf15eb6\"><code>179652f</code></a> ref: Remove CLAUDE.md</li>\n<li><a href=\"https://github.com/mitsuhiko/minijinja/commit/52b1cc66b290cef1fb58b00e2fa277973bfc5f82\"><code>52b1cc6</code></a> ref: Move claude stuff</li>\n<li>Additional commits viewable in <a href=\"https://github.com/mitsuhiko/minijinja/compare/minijinja-go/v2.15.0...minijinja-go/v2.24.0\">compare view</a></li>\n</ul>\n</details>\n<br />\n\n\nDependabot will resolve any conflicts with this PR as long as you don't alter it yourself. You can also trigger a rebase manually by commenting `@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits that have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all of the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop Dependabot creating any more for this major version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop Dependabot creating any more for this minor version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop Dependabot creating any more for this dependency (unless you reopen the PR or upgrade to it yourself)\n\n\n</details>",
+      "author": "dependabot",
+      "state": "open",
+      "state_reason": null,
+      "created_at": "2026-10-13T09:25:19Z",
+      "updated_at": "2026-11-19T00:18:10Z",
+      "closed_at": null,
+      "labels": [
+        "dependencies",
+        "rust"
+      ],
+      "thumbs_up": 0,
+      "comment_count": 1,
+      "change": {
+        "draft": false,
+        "merged_at": null,
+        "base_ref": "main",
+        "base_sha": "c68b24997319b8d76e5a4e775dab197c7f26322a",
+        "head_ref": "dependabot/cargo/minijinja-3",
+        "head_sha": "0c3cd1b6cdabbf90283006ffc8afa710dedb9dad",
+        "head_repo": "huggingface/candle",
+        "additions": 2,
+        "deletions": 2,
+        "file_count": 2,
+        "commit_count": 1,
+        "files": [
+          {
+            "path": "candle-examples/Cargo.toml",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          },
+          {
+            "path": "candle-wasm-examples/chat-template/Cargo.toml",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1
+          }
+        ],
+        "commits": [
+          {
+            "sha": "0c3cd1b6cdabbf90283006ffc8afa710dedb9dad",
+            "headline": "chore(deps): update minijinja requirement from 2 to 3",
+            "author": "dependabot[bot]",
+            "authored_at": "2026-10-13T09:25:16Z"
+          }
+        ],
+        "closes": []
+      }
     },
     {
       "repo": "huggingface/candle",

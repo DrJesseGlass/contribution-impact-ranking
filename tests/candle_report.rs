@@ -72,6 +72,16 @@ fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
     (report, views)
 }
 
+/// The problem that holds issue `number` in the HTML: its `<tbody>`.
+fn problem_of(html: &str, number: u64) -> &str {
+    let at = html
+        .find(&format!("<p id=\"issue-{number}\" "))
+        .unwrap_or_else(|| panic!("no issue #{number}"));
+    let start = html[..at].rfind("<tbody class=\"problem\"").unwrap();
+    let end = at + html[at..].find("</tbody>").unwrap();
+    &html[start..end]
+}
+
 /// A change's row in the HTML.
 fn row(html: &str, number: u64) -> &str {
     let start = html
@@ -119,7 +129,7 @@ fn fields(line: &str) -> Vec<String> {
 #[test]
 fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
     let report = report();
-    assert_eq!(report.changes.len(), 39);
+    assert_eq!(report.changes.len(), 43);
     let mut placed = 0;
     for (lane, numbers) in &report.lanes {
         for (i, number) in numbers.iter().enumerate() {
@@ -128,7 +138,7 @@ fn every_open_pull_request_has_a_lane_and_a_place_in_it() {
         }
         placed += numbers.len();
     }
-    assert_eq!(placed, 39);
+    assert_eq!(placed, 43);
     // Every base in a change's lane comes before it.
     for stack in &report.stacks {
         let head = report.change(stack.number).unwrap();
@@ -205,12 +215,17 @@ fn issues_list_the_pull_requests_that_fix_them() {
     assert!(!report.issues.iter().any(|issue| issue.number == 4064));
     let wgpu = report.issues.iter().find(|i| i.number == 344).unwrap();
     assert_eq!(wgpu.votes, 37);
-    let start = html.find("<tr id=\"issue-344\" ").unwrap();
-    let issue_row = &html[start..start + html[start..].find("</tr>").unwrap()];
+    // The issue on the left with its thumbs-up, and its fix on the right,
+    // saying how it was found.
+    let problem = problem_of(&html, 344);
     assert!(
-        issue_row.ends_with(&format!("<td>37</td><td>{} (body)</td>", link(3379))),
-        "{issue_row}"
+        problem.contains("WebGPU support <small>37 thumbs-up</small></p>"),
+        "{problem}"
     );
+    let (left, right) = problem.split_once("<td class=\"fix\">").unwrap();
+    assert!(left.contains("<td class=\"issue\">"));
+    assert!(right.contains(&format!("<p>{} Add experimental wgpu backend", link(3379))));
+    assert!(right.contains("says so in its description"));
     assert!(row(&html, 3379).contains(">#344 +37 (body)</a>"));
 }
 
@@ -382,7 +397,7 @@ fn a_short_commit_is_shown_whole() {
     report.commit = "e91e465".into();
     assert_eq!(report.short_commit(), "e91e465");
     assert!(report::text(&report).starts_with(
-        "huggingface/candle: 39 pull requests, compared with upstream/main (e91e465)\n"
+        "huggingface/candle: 43 pull requests, compared with upstream/main (e91e465)\n"
     ));
     assert!(
         report::html(&report, &views)
@@ -746,8 +761,9 @@ fn filtered_to_core_training_every_tab_shows_only_its_work() {
     let html = report::html(&report, &views).unwrap();
     assert!(row(&html, 4082).starts_with("<tr id=\"pr-4082\" data-topics=\"core-training "));
     assert!(row(&html, 3458).contains("data-topics=\"add-model "));
-    let start = html.find("<tr id=\"issue-2168\" ").unwrap();
-    assert!(html[start..].starts_with("<tr id=\"issue-2168\" data-topics=\"core-training"));
+    assert!(
+        problem_of(&html, 2168).starts_with("<tbody class=\"problem\" data-topics=\"core-training")
+    );
     let cluster = report.change(4079).unwrap().cluster.unwrap();
     let entry = format!("<h4 id=\"cluster-{}\">", cluster + 1);
     let before = &html[..html.find(&entry).unwrap()];
@@ -781,7 +797,8 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
             "duplicates",
             "stacks",
             "reach",
-            "issues"
+            "issues",
+            "dependencies"
         ]
     );
     let mut at = 0;
@@ -827,9 +844,15 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
     let edges: usize = report.issues.iter().map(|i| i.fixed_by.len()).sum();
     assert!(fixing.len() < edges);
     assert!(overview.contains(&format!(
-        "{} open issues</a> have a fix waiting on merge, in {} pull requests;",
+        "{} open issues</a> ({} problems) have a fix waiting on merge, in {} pull requests;",
         report.issues.len(),
+        report.problems.len(),
         fixing.len()
+    )));
+    assert!(overview.contains(&format!(
+        "<a href=\"#dependencies\">{} dependencies bumped</a>, 1 of them by several pull \
+         requests</li>",
+        report.bumped.len()
     )));
     // Reported pull requests can be closed: they are not said to be open.
     assert!(html.contains(&format!(
@@ -901,4 +924,231 @@ fn an_issue_is_not_shown_under_another_issues_topic() {
     for topic in passed {
         assert!(report.issue_topics(issue).contains(topic), "{topic}");
     }
+}
+
+#[test]
+fn an_issue_shows_its_fixes_smallest_first_with_their_sizes() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    // #3515, stale flash-attention kernels, has three fixes.
+    let problem = problem_of(&html, 3515);
+    let fix = &problem[problem.find("<td class=\"fix\">").unwrap()..];
+    let order: Vec<u64> = fix
+        .split("<a href=\"#pr-")
+        .skip(1)
+        .map(|a| a[..a.find('"').unwrap()].parse().unwrap())
+        .collect();
+    let mut by_size = vec![3520, 3521, 3576];
+    by_size.sort_by(|a, b| {
+        let size = |n: u64| report.change(n).unwrap().size.effective;
+        size(*a).total_cmp(&size(*b))
+    });
+    assert_eq!(order, by_size);
+    assert!(fix.starts_with("<td class=\"fix\">\n<p><span class=\"tag\">smallest</span> "));
+    for number in by_size {
+        let change = report.change(number).unwrap();
+        assert!(
+            fix.contains(&format!("<small>{:.0} lines, ", change.size.effective)),
+            "#{number}"
+        );
+    }
+    // #3576 updates vendored kernels, which count for nothing: its lines
+    // as changed say how much it is.
+    let vendored = report.change(3576).unwrap();
+    assert_eq!(vendored.size.effective, 0.0);
+    assert!(fix.contains(&format!(
+        "0 lines, 1 min (+{} -{}: generated ",
+        vendored.additions, vendored.deletions
+    )));
+    // #3520 is all source: its size is its lines.
+    let qwen = report.change(3520).unwrap();
+    assert!(qwen.size.classes.keys().all(|c| *c == "source"));
+    let note = &fix[fix.find("#pr-3520").unwrap()..];
+    let note = &note[note.find("<small>").unwrap()..note.find("</small>").unwrap()];
+    assert!(note.starts_with(&format!("<small>{:.0} lines, ", qwen.size.effective)));
+    assert!(!note.contains("(+"), "{note}");
+}
+
+#[test]
+fn issues_that_are_one_problem_are_grouped() {
+    let (mut report, views) = views();
+    // #4110 fixes three issues asking for Vulkan: one problem, by the word
+    // their titles share.
+    let vulkan = report.issues.iter().find(|i| i.number == 1810).unwrap();
+    let problem = &report.problems[vulkan.problem];
+    assert_eq!(problem.issues, [1810, 3272, 3985]);
+    assert_eq!(problem.words, ["vulkan"]);
+    assert_eq!(report.solves(4110).len(), 1);
+    // Every other issue is a problem of its own here.
+    assert_eq!(report.problems.len(), report.issues.len() - 2);
+    let html = report::html(&report, &views).unwrap();
+    // Problems with the most thumbs-up first: #344's 37, then Vulkan's 36.
+    let thumbs = |p: &contribution_impact_ranking::problems::Problem| -> u64 {
+        p.issues
+            .iter()
+            .map(|n| report.issues.iter().find(|i| i.number == *n).unwrap().votes)
+            .sum()
+    };
+    let order: Vec<u64> = html
+        .split("<p id=\"issue-")
+        .skip(1)
+        .map(|p| p[..p.find('"').unwrap()].parse().unwrap())
+        .collect();
+    let firsts: Vec<u64> = order
+        .iter()
+        .copied()
+        .filter(|n| report.problems.iter().any(|p| p.issues[0] == *n))
+        .collect();
+    assert_eq!(firsts[..2], [344, 1810]);
+    let in_order: Vec<u64> = firsts
+        .iter()
+        .map(|n| thumbs(report.problems.iter().find(|p| p.issues[0] == *n).unwrap()))
+        .collect();
+    assert!(in_order.windows(2).all(|w| w[0] >= w[1]), "{in_order:?}");
+    let shown = problem_of(&html, 3272);
+    // Each issue says its topics, so that a problem counts as its issues
+    // of the topic chosen.
+    for number in [1810, 3272, 3985] {
+        let issue = report.issues.iter().find(|i| i.number == number).unwrap();
+        let topics: Vec<&str> = report.issue_topics(issue).into_iter().collect();
+        assert!(
+            shown.contains(&format!(
+                "<p id=\"issue-{number}\" data-issue-topics=\"{}\">",
+                topics.join(" ")
+            )),
+            "#{number}"
+        );
+    }
+    assert!(!shown.contains("data-weight"));
+    assert!(shown.contains(
+        "One problem of 3 issues, of which a topic shows only its own: their titles name \"vulkan\""
+    ));
+    assert!(shown.contains("fixes 3 issues of this one problem"));
+    // More thumbs-up move a problem up: #3515, with 50, comes first.
+    report
+        .issues
+        .iter_mut()
+        .find(|i| i.number == 3515)
+        .unwrap()
+        .votes = 50;
+    let html = report::html(&report, &views).unwrap();
+    assert!(
+        html.split("<p id=\"issue-")
+            .nth(1)
+            .unwrap()
+            .starts_with("3515\"")
+    );
+    // A fix of two problems that fixes several issues of one says both.
+    let wgpu = report.issues.iter_mut().find(|i| i.number == 344).unwrap();
+    wgpu.fixed_by
+        .push((4110, contribution_impact_ranking::fixes::How::Body));
+    let html = report::html(&report, &views).unwrap();
+    let vulkan = problem_of(&html, 1810);
+    let fix = &vulkan[vulkan.find("#pr-4110").unwrap()..];
+    let note = &fix[..fix.find("</small>").unwrap()];
+    assert!(
+        note.ends_with(
+            "solves 2 problems: this one and <a href=\"#issue-344\">#344</a>; fixes 3 issues of \
+             this one problem"
+        ),
+        "{note}"
+    );
+    let text = report::text(&report);
+    assert!(text.contains(&format!(
+        "problems: {} issues in {} problems; 1 pull request solves more than one",
+        report.issues.len(),
+        report.problems.len()
+    )));
+}
+
+#[test]
+fn bumps_of_the_same_dependency_are_one_group() {
+    let (report, views) = views();
+    // Dependabot's #4036 and #4137 both take minijinja from 2 to 3; #4137
+    // also changes the code that needs it.
+    let minijinja = report
+        .bumped
+        .iter()
+        .find(|b| b.name == "minijinja")
+        .unwrap();
+    // Those bumped by several come first.
+    assert_eq!(report.bumped[0].name, "minijinja");
+    assert!(report.bumped.len() > 1);
+    let mut numbers = minijinja.changes.clone();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [4036, 4137]);
+    for number in [4036, 4137] {
+        let change = report.change(number).unwrap();
+        let bump = change.bumps.iter().find(|b| b.name == "minijinja").unwrap();
+        assert_eq!((bump.from.as_str(), bump.to.as_str()), ("2", "3"));
+        assert_eq!(bump.now.as_deref(), Some("2"));
+        assert_eq!(bump.manifests.len(), 2);
+    }
+    assert_eq!(report.change(4036).unwrap().beyond_manifests, 0);
+    assert!(report.change(4137).unwrap().beyond_manifests > 0);
+    let html = report::html(&report, &views).unwrap();
+    let entry = part(&html, "<h4 id=\"dep-minijinja\">minijinja</h4>");
+    let rows: Vec<&str> = entry.split("<tr>").skip(2).collect();
+    assert_eq!(rows.len(), 2, "{entry}");
+    let row_of = |n: u64| {
+        *rows
+            .iter()
+            .find(|r| r.contains(&format!("#pr-{n}\"")))
+            .unwrap()
+    };
+    assert!(row_of(4036).contains("<td>nothing</td>"));
+    assert!(row_of(4137).contains(&format!(
+        "<td>{} files</td>",
+        report.change(4137).unwrap().beyond_manifests
+    )));
+    assert!(row_of(4036).contains("2 to 3 <small>in 2 manifests; main has 2</small>"));
+    // Both bump it in the same two manifests, so they conflict.
+    assert_eq!(
+        report.bumped[0].conflicts,
+        [
+            "candle-examples/Cargo.toml",
+            "candle-wasm-examples/chat-template/Cargo.toml"
+        ]
+    );
+    assert!(entry.contains(
+        "<p class=\"note\">They conflict: more than one bumps it in \
+         <code>candle-examples/Cargo.toml</code>, \
+         <code>candle-wasm-examples/chat-template/Cargo.toml</code>.</p>"
+    ));
+    // Each part of the tab counts its own.
+    assert!(html.contains("Bumped by several pull requests: <span class=\"shown\">"));
+    let text = report::text(&report);
+    assert!(
+        text.contains("bumped by several: minijinja (#4036, #4137; conflict in 2 manifests)"),
+        "{text}"
+    );
+    assert!(report::csv(&report).contains("minijinja 2 to 3 in 2 manifests (main has 2)"));
+}
+
+#[test]
+fn bumps_in_different_manifests_are_said_not_to_conflict() {
+    let (mut report, views) = views();
+    report.bumped[0].conflicts.clear();
+    let html = report::html(&report, &views).unwrap();
+    let entry = part(&html, "<h4 id=\"dep-minijinja\">minijinja</h4>");
+    assert!(
+        entry.contains("<p class=\"note\">No conflict: each bumps it in a different manifest.</p>")
+    );
+    assert!(report::text(&report).contains("minijinja (#4036, #4137; no conflict)"));
+}
+
+#[test]
+fn one_issue_is_one_problem() {
+    let (mut report, views) = views();
+    report.issues.retain(|i| i.number == 344);
+    report.issues[0].problem = 0;
+    report.problems = vec![contribution_impact_ranking::problems::Problem {
+        issues: vec![344],
+        words: Vec::new(),
+    }];
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains(
+        "<p>In all, 1 issue is 1 problem, which 1 pull request fixes; 0 solve more than one \
+         problem.</p>"
+    ));
 }

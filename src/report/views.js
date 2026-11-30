@@ -26,6 +26,8 @@
     reach: ['app-reach', reachView],
   };
   const tagged = [...document.querySelectorAll('[data-topics]')];
+  // A problem's issues, each shown only under its own topics.
+  const issueTagged = [...document.querySelectorAll('[data-issue-topics]')];
   const counted = [...document.querySelectorAll('nav.tabs .count, .shown')];
   for (const c of counted) c.dataset.total = c.textContent;
   const state = {
@@ -124,13 +126,22 @@
   // on its PRs.
   const L = () => (topicView() || V).lanes;
   const inTopic = (n) => !state.topic || pr(n).topics.includes(state.topic);
-  const shows = (el) => !state.topic || el.dataset.topics.split(' ').includes(state.topic);
+  const has = (topics) => !state.topic || topics.split(' ').includes(state.topic);
+  const shows = (el) => has(el.dataset.topics);
+  // An entry counts as one, and a problem as the issues it shows.
+  const weight = (el) => {
+    const issues = el.querySelectorAll('[data-issue-topics]');
+    return issues.length ? [...issues].filter((p) => !p.hidden).length : 1;
+  };
 
   function filter() {
     for (const el of tagged) el.hidden = !shows(el);
+    for (const el of issueTagged) el.hidden = !has(el.dataset.issueTopics);
     for (const c of counted) {
       const where = c.closest('nav') ? document.getElementById(c.parentNode.hash.slice(1)) : c.closest('section');
-      const n = [...where.querySelectorAll('[data-topics]')].filter((el) => !el.hidden).length;
+      const n = [...where.querySelectorAll('[data-topics]')]
+        .filter((el) => !el.hidden)
+        .reduce((sum, el) => sum + weight(el), 0);
       c.textContent = state.topic && !c.closest('nav') ? n + ' of ' + c.dataset.total : String(n);
     }
   }
@@ -153,7 +164,8 @@
       const lane = target.closest('section.lane');
       if (lane) state.lane = lane.id.slice('lane-'.length);
       const item = target.closest('[data-topics]');
-      if (item && !shows(item)) setTopic(null, false);
+      const issue = target.closest('[data-issue-topics]');
+      if ((item && !shows(item)) || (issue && !has(issue.dataset.issueTopics))) setTopic(null, false);
       const row = /^pr-(\d+)$/.exec(hash);
       if (row && pr(row[1])) choose(Number(row[1]));
       writeHash();

@@ -18,8 +18,11 @@ use crate::classify::{Classifier, Touch};
 use crate::fixes::{Finder, How};
 use crate::fixtures::to_ascii_json;
 use crate::local::Gathered;
+use crate::manifest::Bump;
 use crate::model::{Item, ItemKind, ItemState};
 use crate::order::{self, Candidate, Lane};
+use crate::problems::{self, Problem};
+use crate::repo::Facts;
 use crate::scores::{self, Own, Risk, Scorer, Size, Votes};
 use crate::topics::Topics;
 use crate::workgraph::{self, Duplicate, Overlap, Stack, Work};
@@ -48,6 +51,12 @@ pub struct Report {
     pub no_topic: Tally,
     /// Open issues a reported change fixes, by number.
     pub issues: Vec<IssueReport>,
+    /// Those issues as problems: issues that share a fix and name the same
+    /// thing are one.
+    pub problems: Vec<Problem>,
+    /// Each dependency reported changes bump, those bumped by the most
+    /// changes first.
+    pub bumped: Vec<Bumped>,
     /// How many changes' facts were compared for the edges below. Edges
     /// are found among every open change, not only the reported ones.
     pub compared: usize,
@@ -100,6 +109,34 @@ pub struct ChangeReport {
     pub cluster: Option<usize>,
     /// Open changes stacked directly on it.
     pub base_of: Vec<u64>,
+    /// The dependencies it requires another version of.
+    pub bumps: Vec<BumpReport>,
+    /// For a change with bumps, the files it changes that are not Cargo
+    /// manifests: what it does besides the bump.
+    pub beyond_manifests: usize,
+}
+
+/// A dependency a change bumps, with the manifests it bumps it in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BumpReport {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// What the revision compared with requires now.
+    pub now: Option<String>,
+    pub manifests: Vec<String>,
+}
+
+/// The changes that bump one dependency. Two that bump it in the same
+/// manifest conflict, as each changes the same line; in different
+/// manifests they don't, though the versions may need to agree.
+#[derive(Debug, Serialize)]
+pub struct Bumped {
+    pub name: String,
+    /// In review order: by lane, then place.
+    pub changes: Vec<u64>,
+    /// The manifests that more than one of them bumps it in.
+    pub conflicts: Vec<String>,
 }
 
 impl ChangeReport {
@@ -166,6 +203,8 @@ pub struct IssueReport {
     pub topics: Vec<String>,
     /// The reported changes that fix it, and how each was found.
     pub fixed_by: Vec<(u64, How)>,
+    /// Its problem, as an index into [`Report::problems`].
+    pub problem: usize,
 }
 
 /// What a report is built from.
@@ -195,6 +234,87 @@ fn reported(item: &Item, numbers: &[u64]) -> bool {
         } else {
             numbers.contains(&item.number)
         }
+}
+
+/// Whether `path` is a Cargo manifest or lock file.
+fn is_manifest(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
+}
+
+/// The dependencies a change bumps, by its facts, one entry for each bump
+/// with the manifests it is in; and with any, how many files it changes
+/// that are not manifests.
+fn bumps_of(facts: Option<&Facts>) -> (Vec<BumpReport>, usize) {
+    let Some(facts) = facts else {
+        return (Vec::new(), 0);
+    };
+    let mut bumps: BTreeMap<&Bump, Vec<String>> = BTreeMap::new();
+    for file in &facts.files {
+        for bump in &file.bumps {
+            bumps.entry(bump).or_default().push(file.path.clone());
+        }
+    }
+    if bumps.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let beyond = facts.files.iter().filter(|f| !is_manifest(&f.path)).count();
+    let bumps = bumps
+        .into_iter()
+        .map(|(bump, manifests)| BumpReport {
+            name: bump.name.clone(),
+            from: bump.from.clone(),
+            to: bump.to.clone(),
+            now: bump.now.clone(),
+            manifests,
+        })
+        .collect();
+    (bumps, beyond)
+}
+
+/// The dependencies `changes` bump, each with the changes that bump it in
+/// review order, those with the most changes first.
+fn bumped(changes: &[ChangeReport]) -> Vec<Bumped> {
+    let mut by_name: BTreeMap<&str, Vec<&ChangeReport>> = BTreeMap::new();
+    for change in changes {
+        let names: BTreeSet<&str> = change.bumps.iter().map(|b| b.name.as_str()).collect();
+        for name in names {
+            by_name.entry(name).or_default().push(change);
+        }
+    }
+    let mut bumped: Vec<Bumped> = by_name
+        .into_iter()
+        .map(|(name, mut changes)| {
+            changes.sort_by_key(|c| (c.lane, c.rank));
+            let manifests = changes.iter().map(|c| {
+                c.bumps
+                    .iter()
+                    .filter(|b| b.name == name)
+                    .flat_map(|b| b.manifests.iter().map(String::as_str))
+                    .collect::<BTreeSet<&str>>()
+            });
+            Bumped {
+                name: name.to_string(),
+                changes: changes.iter().map(|c| c.number).collect(),
+                conflicts: shared(manifests),
+            }
+        })
+        .collect();
+    bumped.sort_by_key(|b| std::cmp::Reverse(b.changes.len()));
+    bumped
+}
+
+/// The manifests in more than one of `each`.
+fn shared<'a>(each: impl IntoIterator<Item = BTreeSet<&'a str>>) -> Vec<String> {
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for manifests in each {
+        for manifest in manifests {
+            *seen.entry(manifest).or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(manifest, _)| manifest.to_string())
+        .collect()
 }
 
 /// The changes whose facts a report needs: every open one, since edges
@@ -334,6 +454,7 @@ impl Report {
                 inputs.unbatched,
             );
             let change = item.change.as_ref();
+            let (bumps, beyond_manifests) = bumps_of(current);
             reports.push(ChangeReport {
                 number: item.number,
                 title: item.title.clone(),
@@ -368,6 +489,8 @@ impl Report {
                     tops.sort_unstable();
                     tops
                 },
+                bumps,
+                beyond_manifests,
             });
         }
 
@@ -411,7 +534,7 @@ impl Report {
                 }
             }
         }
-        let issues = fixed
+        let mut fixed_issues: Vec<IssueReport> = fixed
             .into_iter()
             .map(|(number, mut fixed_by)| {
                 let issue = issues[&number];
@@ -423,9 +546,31 @@ impl Report {
                     votes: issue.thumbs_up,
                     topics: topics_of_issue(number),
                     fixed_by,
+                    problem: 0,
                 }
             })
             .collect();
+        let grouped: Vec<(u64, &str, Vec<u64>)> = fixed_issues
+            .iter()
+            .map(|issue| {
+                let fixes = issue.fixed_by.iter().map(|(n, _)| *n).collect();
+                (issue.number, issue.title.as_str(), fixes)
+            })
+            .collect();
+        let open_titles = issues
+            .values()
+            .filter(|issue| issue.state == ItemState::Open)
+            .map(|issue| issue.title.as_str());
+        let problems = problems::group(&grouped, open_titles);
+        for (i, problem) in problems.iter().enumerate() {
+            for issue in fixed_issues
+                .iter_mut()
+                .filter(|issue| problem.issues.contains(&issue.number))
+            {
+                issue.problem = i;
+            }
+        }
+        let bumped = bumped(&reports);
 
         let mut report = Report {
             repository: repo.to_string(),
@@ -440,7 +585,9 @@ impl Report {
             topics: Vec::new(),
             no_topic: Tally::default(),
             changes: reports,
-            issues,
+            issues: fixed_issues,
+            problems,
+            bumped,
             compared: gathered.facts.len(),
             stacks,
             series,
@@ -485,6 +632,16 @@ impl Report {
             }
         }
         all
+    }
+
+    /// The problems `number` solves, as indices into [`Report::problems`]:
+    /// those of the issues it fixes.
+    pub fn solves(&self, number: u64) -> BTreeSet<usize> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.fixed_by.iter().any(|(n, _)| *n == number))
+            .map(|issue| issue.problem)
+            .collect()
     }
 
     /// The commit's first 12 characters, or all of a shorter one.
@@ -594,4 +751,25 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
 pub fn numbered(numbers: &[u64]) -> String {
     let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
     all.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bumps_conflict_only_in_a_manifest_they_share() {
+        let set =
+            |manifests: &[&'static str]| manifests.iter().copied().collect::<BTreeSet<&str>>();
+        // Two bumps of rand in different manifests can both merge.
+        assert!(shared([set(&["Cargo.toml"]), set(&["candle-nn/Cargo.toml"])]).is_empty());
+        assert_eq!(
+            shared([
+                set(&["a/Cargo.toml", "b/Cargo.toml"]),
+                set(&["b/Cargo.toml"]),
+                set(&["c/Cargo.toml"]),
+            ]),
+            ["b/Cargo.toml"]
+        );
+    }
 }
