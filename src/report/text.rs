@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{ChangeReport, Report, TopicTag, numbered};
+use super::{BumpReport, ChangeReport, Report, TopicTag, numbered};
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::scores::{self, Reason, Risk, Size, Tier, Votes};
@@ -47,6 +47,12 @@ pub fn text(report: &Report) -> String {
             line(
                 &mut out,
                 &format!("       topics: {}", describe_topics(&change.topics)),
+            );
+        }
+        if !change.bumps.is_empty() {
+            line(
+                &mut out,
+                &format!("       bumps: {}", describe_bumps(&change.bumps)),
             );
         }
         line(&mut out, &format!("       {}", describe_risk(&change.risk)));
@@ -158,6 +164,35 @@ pub fn text(report: &Report) -> String {
              bodies and commits; {inheriting} pull requests inherit votes"
         ),
     );
+    let fixing: BTreeSet<u64> = report
+        .issues
+        .iter()
+        .flat_map(|i| i.fixed_by.iter().map(|(n, _)| *n))
+        .collect();
+    let several = fixing
+        .iter()
+        .filter(|n| report.solves(**n).len() > 1)
+        .count();
+    line(
+        &mut out,
+        &format!(
+            "problems: {} issues are {} problems; {several} pull requests solve more than one",
+            report.issues.len(),
+            report.problems.len()
+        ),
+    );
+    let conflicting: Vec<String> = report
+        .bumped
+        .iter()
+        .filter(|b| b.changes.len() > 1)
+        .map(|b| format!("{} ({})", b.name, numbered(&b.changes)))
+        .collect();
+    if !conflicting.is_empty() {
+        line(
+            &mut out,
+            &format!("bumped by several: {}", conflicting.join("; ")),
+        );
+    }
     let reported = |numbers: &&Vec<u64>| numbers.iter().any(|n| report.change(*n).is_some());
     // Series found among all open pull requests, holding one reported here.
     let series: Vec<String> = report
@@ -218,6 +253,25 @@ fn describe(change: &ChangeReport) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// `minijinja 2 to 3 in 2 manifests (main has 2)`, for each bump.
+pub(super) fn describe_bumps(bumps: &[BumpReport]) -> String {
+    let all: Vec<String> = bumps
+        .iter()
+        .map(|b| {
+            let place = match b.manifests.as_slice() {
+                [one] => one.clone(),
+                all => format!("{} manifests", all.len()),
+            };
+            let now = b.now.as_deref().unwrap_or("none");
+            format!(
+                "{} {} to {} in {place} (main has {now})",
+                b.name, b.from, b.to
+            )
+        })
+        .collect();
+    all.join("; ")
 }
 
 /// `core-training, model-bug (from #3505)`: a topic a change has only

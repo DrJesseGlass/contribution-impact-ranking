@@ -341,7 +341,8 @@ row of tabs at the top, one subject each, rather than one long scroll:
 | Duplicates | The overlap of a cluster or pair (view 2), and every cluster with its evidence |
 | Stacks | The dependency tree (view 3), and the series |
 | Reach map | View 4 |
-| Issues | Open issues with fixes waiting on merge, and the PRs that fix them |
+| Issues | Open issues with fixes waiting on merge as problems: the issues on the left and the PRs that fix them on the right, smallest first, each with its size, lane and place |
+| Dependencies | Every dependency an open PR bumps in a Cargo manifest, those bumped by several PRs first, with what main requires now |
 
 Under the tabs, the topic filter applies to every tab at once: the tables
 show only the topic's rows, clusters, series and issues, with "12 of 102"
@@ -357,6 +358,29 @@ script, the tabs are sections of one page.
 The filter takes one topic at a time. Several at once would need the folds
 of every combination, or folding in the page, and the views' folds are
 decided in Rust, where they are tested.
+
+**Issues are counted as problems.** Several issues can report one problem:
+#1810, #3272 and #3985 all ask for Vulkan, and #4110 fixes the three. Issues
+are one problem when a PR fixes both and their titles share a word that at
+most one title in a hundred holds (at least three, among few titles):
+`vulkan`, or `maxpool`. A word every area uses (`cuda`, `support`) only says
+two issues are near each other, and one PR can close issues that are not
+one problem: #3615 fixes a missing slice step and a shape check, two. So
+"fixes 3 issues of this one problem" and "solves 2 problems" say what a
+PR is worth, and the issues tab counts issues, each problem weighing as
+many as it holds. A problem's fixes are listed smallest first, by effective
+size; when some lines count for less than source, the raw `+322 -232` and
+the classes come along, since "0 lines" alone would hide a vendored kernel
+update.
+
+**Dependency bumps conflict.** Two PRs that change the same requirement
+change the same line, so one is merged and the others rebased or closed.
+Bumps come from the manifests themselves, a `Cargo.toml` at the merge base
+and at the head, so a person's bump counts as Dependabot's does: #4036
+(Dependabot) and #4137 both take minijinja from 2 to 3, and #4137 changes
+two files besides the manifests, the code the new version needs. Main's
+requirement now says whether a bump is still needed ("main has 0.19.10,
+past this already").
 
 **Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
 most have no edges at all. Every view collapses what is uninteresting into a
@@ -499,7 +523,8 @@ settle.
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
 | `snapshot` | Incremental sync from the source into `store` |
-| `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts per file, files with rename sources and a fingerprint of their change, the items each Rust file's diff changes and adds, and cfg predicates. Later blame |
+| `repo` | Git: the base tree, and the work clone (a bare repository beside the snapshot that PR heads are fetched into, so the user's clone is only read). Facts per PR: commits with `patch-id` and line counts per file, files with rename sources and a fingerprint of their change, the items each Rust file's diff changes and adds, cfg predicates, and the bumps of each Cargo manifest with what the revision compared with requires now. Later blame |
+| `manifest` | Cargo manifests: the version each dependency is required at, in every dependency table, and the bumps between two manifests |
 | `items` | Rust items and their line spans, from `syn`: what each changed line belongs to |
 | `local` | Facts for a set of PRs: fetches the heads the work clone lacks, reads facts in parallel, caches them by head and revision |
 | `classify` | Types from the config's rules; L0 reach: which end points a PR's files fall in, and which of them it adds (with facts, also the end points renamed files leave); machines |
@@ -507,6 +532,7 @@ settle.
 | `codegraph` | Levels L1-L3 and blast radius through references |
 | `workgraph` | Edges: stacks (with each stack's own commits and lines per file) and series; overlaps, duplicates with their evidence, and clusters |
 | `fixes` | `fixes` edges: closing references from the source, and what titles, bodies and commit headlines say |
+| `problems` | Issues that are one problem: they share a fix and a rare word in their titles |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
 | `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report`. Later Projects v2 sync |
@@ -601,7 +627,7 @@ they are not tests.
 | 7 (done) | `order`: lanes and review order; `report`: one report for `analyze` and for static HTML, CSV and JSON | The report shows every M1 fixture. Measured 2026-11-28 on 467 open PRs: fast lane 102, standard 324, careful 41; the fused-backward cluster at 111-115 of the standard lane, #3668 at 274 right after its bases, the conv_transpose1d cluster at 135-138; `index.html` 827 KB, `report.csv` 118 KB, `report.json` 1.7 MB, written in a second from cached facts |
 | 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.48 MB, 630 KB of it the views' data, written in a second from cached facts |
 | 9 (done) | [Topics](#topics) and tabs: `topics` from config rules on PRs and issues; counts per topic first; one topic filter over every tab; the page as tabs at the top | From the fixture data: #3458 is "add-model"; the fused backward passes, the conv_transpose1d pair and issue #2168 are "core-training"; #4137 is "dependencies"; a PR has the topics of the issues it fixes. Filtered to core-training, every tab shows only that work, the fused cluster and the conv pair included. The overview fits one screen. Measured 2026-11-29 on 467 open PRs: 17 topics, 19 PRs and 3 issues without one; filtered to core-training, 51 PRs and 11 issues, the graph 9 groups and 33 independent PRs; `index.html` is 1.73 MB, 169 KB of it the topics' graphs and trees |
-| 10 | Issues with fixes waiting on merge, and dependency bumps. Each issue on the left and the PRs that fix it on the right, with their size, in two shaded columns; issues that are one problem grouped, and how many each PR solves; votes worded plainly. A dependabot tab: each dependency bump with the other PRs that bump the same dependency | #3515 shows its three fixes with their sizes; #4036 (dependabot, minijinja 2 to 3) and #4137 (minijinja 3 with the code changes it needs) are one group, #4137 doing more |
+| 10 (done) | Issues with fixes waiting on merge, and dependency bumps. Each issue on the left and the PRs that fix it on the right, with their size, in two shaded columns; issues that are one problem grouped, and how many each PR solves; votes worded plainly. A dependabot tab: each dependency bump with the other PRs that bump the same dependency | #3515 shows its three fixes with their sizes; #4036 (dependabot, minijinja 2 to 3) and #4137 (minijinja 3 with the code changes it needs) are one group, #4137 doing more. Measured 2026-11-29 on 467 open PRs: 107 issues are 103 problems, which 115 PRs fix, 2 of them solving two problems; 13 issues have more than one fix; 15 PRs bump 23 dependencies, 6 of them bumped by several PRs; `index.html` is 1.78 MB, 58 KB of it the issues tab and 14 KB the dependencies tab |
 | 11 | Principle checks per PR, shown in the report: too large for one review, duplicates an open PR, fixes an issue already closed, adds an end point and edits others. These become the stage 2 comment | Each check fires on a fixture that breaks it (#3458 for stray edits) and on none that doesn't |
 
 ### M4: Hugging Face repositories

@@ -8664,7 +8664,15 @@
         {
           "path": "candle-wasm-examples/bert/Cargo.toml",
           "old_path": null,
-          "change": "8f3fb49d1b34ce59"
+          "change": "8f3fb49d1b34ce59",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/bert/bertWorker.js",
@@ -8693,7 +8701,15 @@
         {
           "path": "candle-wasm-examples/blip/Cargo.toml",
           "old_path": null,
-          "change": "8f3fb49d1b34ce59"
+          "change": "8f3fb49d1b34ce59",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/blip/blipWorker.js",
@@ -8849,7 +8865,21 @@
         {
           "path": "candle-wasm-examples/llama2-c/Cargo.toml",
           "old_path": null,
-          "change": "71d5e849e989bcad"
+          "change": "71d5e849e989bcad",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            },
+            {
+              "name": "web-sys",
+              "from": "0.3.70",
+              "to": "0.3.74",
+              "now": "0.3.70"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/llama2-c/lib-example.html",
@@ -8914,7 +8944,15 @@
         {
           "path": "candle-wasm-examples/moondream/Cargo.toml",
           "old_path": null,
-          "change": "8f3fb49d1b34ce59"
+          "change": "8f3fb49d1b34ce59",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/moondream/code.js",
@@ -8948,7 +8986,15 @@
         {
           "path": "candle-wasm-examples/phi/Cargo.toml",
           "old_path": null,
-          "change": "8f3fb49d1b34ce59"
+          "change": "8f3fb49d1b34ce59",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/phi/index.html",
@@ -8980,7 +9026,15 @@
         {
           "path": "candle-wasm-examples/segment-anything/Cargo.toml",
           "old_path": null,
-          "change": "8f3fb49d1b34ce59"
+          "change": "8f3fb49d1b34ce59",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/segment-anything/lib-example.html",
@@ -9109,7 +9163,15 @@
         {
           "path": "candle-wasm-examples/t5/Cargo.toml",
           "old_path": null,
-          "change": "6da0298ed026d9bb"
+          "change": "6da0298ed026d9bb",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/t5/T5ModelConditionalGeneration.js",
@@ -9487,7 +9549,21 @@
         {
           "path": "candle-wasm-examples/whisper/Cargo.toml",
           "old_path": null,
-          "change": "999fd30afdbf1953"
+          "change": "999fd30afdbf1953",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            },
+            {
+              "name": "web-sys",
+              "from": "0.3.70",
+              "to": "0.3.74",
+              "now": "0.3.70"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/whisper/lib-example.html",
@@ -9693,7 +9769,15 @@
         {
           "path": "candle-wasm-examples/yolo/Cargo.toml",
           "old_path": null,
-          "change": "b443b4f8f012294f"
+          "change": "b443b4f8f012294f",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/yolo/lib-example.html",
@@ -9768,7 +9852,15 @@
         {
           "path": "candle-wasm-tests/Cargo.toml",
           "old_path": null,
-          "change": "2f6100ecfc282377"
+          "change": "2f6100ecfc282377",
+          "bumps": [
+            {
+              "name": "getrandom",
+              "from": "0.2",
+              "to": "0.3",
+              "now": "0.3"
+            }
+          ]
         },
         {
           "path": "candle-wasm-tests/README.md",
@@ -16144,6 +16236,537 @@
       ]
     },
     {
+      "number": 3520,
+      "head": "0864f26e2b07a7f30b1319f99087a5666253aefd",
+      "base": "5447a8779871654e542e65693e7d26f1e33b215f",
+      "commits": [
+        {
+          "sha": "0864f26e2b07a7f30b1319f99087a5666253aefd",
+          "merge": false,
+          "patch_id": "30b9cf11ee95ea0678b62271772839c5cdfc8664",
+          "additions": 17,
+          "deletions": 4,
+          "files": {
+            "candle-transformers/src/models/qwen2.rs": 21
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-transformers/src/models/qwen2.rs",
+          "old_path": null,
+          "items": [
+            "RotaryEmbedding::new"
+          ],
+          "change": "beff2911d64c33a1"
+        }
+      ]
+    },
+    {
+      "number": 3521,
+      "head": "d0bd0fd3a1f0de956f91ddce33008694c838b29b",
+      "base": "39355c6c9187747e360a2d6ec9d67a2a501b2552",
+      "commits": [
+        {
+          "sha": "d0bd0fd3a1f0de956f91ddce33008694c838b29b",
+          "merge": false,
+          "patch_id": "27c622e8bd8ced0035b75d1c17ef60bf38c5be48",
+          "additions": 1111,
+          "deletions": 369,
+          "files": {
+            "candle-flash-attn/build.rs": 96,
+            "candle-flash-attn/kernels/alibi.h": 5,
+            "candle-flash-attn/kernels/block_info.h": 5,
+            "candle-flash-attn/kernels/dropout.h": 9,
+            "candle-flash-attn/kernels/flash.h": 13,
+            "candle-flash-attn/kernels/flash_api.cu": 125,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_causal_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_causal_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim224_fp16_causal_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_causal_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim512_fp16_causal_sm80.cu": 10,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_kernel.h": 142,
+            "candle-flash-attn/kernels/flash_fwd_launch_template.h": 103,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_causal_sm80.cu": 11,
+            "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_sm80.cu": 11,
+            "candle-flash-attn/kernels/hardware_info.h": 3,
+            "candle-flash-attn/kernels/kernel_traits.h": 2,
+            "candle-flash-attn/kernels/mask.h": 9,
+            "candle-flash-attn/kernels/namespace_config.h": 67,
+            "candle-flash-attn/kernels/philox.cuh": 6,
+            "candle-flash-attn/kernels/philox_unpack.cuh": 32,
+            "candle-flash-attn/kernels/rotary.h": 5,
+            "candle-flash-attn/kernels/softmax.h": 23,
+            "candle-flash-attn/kernels/static_switch.h": 9,
+            "candle-flash-attn/kernels/utils.h": 10,
+            "candle-flash-attn/src/ffi.rs": 11,
+            "candle-flash-attn/src/lib.rs": 233,
+            "candle-flash-attn/tests/flash_attn_tests.rs": 84
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-flash-attn/build.rs",
+          "old_path": null,
+          "items": [
+            "KERNEL_FILES",
+            "main"
+          ],
+          "change": "0627c56fd71cddb8"
+        },
+        {
+          "path": "candle-flash-attn/kernels/alibi.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/block_info.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/dropout.h",
+          "old_path": null,
+          "change": "1d26ba312f3940ba"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash.h",
+          "old_path": null,
+          "change": "98e15e5a4420a0ea"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_api.cu",
+          "old_path": null,
+          "change": "b8e491bf8f3ce5a8"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "8f08166e0664878c"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim160_bf16_sm80.cu",
+          "old_path": null,
+          "change": "3024f918a819bad8"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "7553b25395421d66"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim224_bf16_sm80.cu",
+          "old_path": null,
+          "change": "997dd4ea8d611b52"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim224_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "30d76f307a474a76"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "664aabccac19f122"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim512_bf16_sm80.cu",
+          "old_path": null,
+          "change": "5961e60309b5f06a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim512_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "1afbe9cd92a14372"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_kernel.h",
+          "old_path": null,
+          "change": "efe6d189fd2b0455"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_launch_template.h",
+          "old_path": null,
+          "change": "167004e30142162a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "7a791786e8e25aa1"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_bf16_sm80.cu",
+          "old_path": null,
+          "change": "d4dfd1ed0252aaba"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_causal_sm80.cu",
+          "old_path": "candle-flash-attn/kernels/flash_fwd_hdim160_fp16_causal_sm80.cu",
+          "change": "3644e5c9903108be"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim128_fp16_sm80.cu",
+          "old_path": null,
+          "change": "bb04d829cac58308"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "66654591f1026d10"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_bf16_sm80.cu",
+          "old_path": null,
+          "change": "db78eb4983a7f82d"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "86683fbe452c2b98"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim192_fp16_sm80.cu",
+          "old_path": null,
+          "change": "0b8df6533115caaf"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "7161012edc5e2b3b"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_bf16_sm80.cu",
+          "old_path": null,
+          "change": "9a6a09827d0a75ea"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a993e5422567a94f"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim256_fp16_sm80.cu",
+          "old_path": null,
+          "change": "006cc461f9ee2ec8"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "18fe3ea344fe12df"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_bf16_sm80.cu",
+          "old_path": null,
+          "change": "42642acf56dcac16"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_causal_sm80.cu",
+          "old_path": "candle-flash-attn/kernels/flash_fwd_hdim224_fp16_sm80.cu",
+          "change": "bd2d123e56ab43ae"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim32_fp16_sm80.cu",
+          "old_path": null,
+          "change": "24d97c3395067e1c"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "5f58fc6b00159e9a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_bf16_sm80.cu",
+          "old_path": null,
+          "change": "097e963326f359bd"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_causal_sm80.cu",
+          "old_path": "candle-flash-attn/kernels/flash_fwd_hdim512_fp16_sm80.cu",
+          "change": "03d18220fea73cc7"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim64_fp16_sm80.cu",
+          "old_path": null,
+          "change": "6b3907f8b76ca5eb"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "b7d2c40fb966a251"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_bf16_sm80.cu",
+          "old_path": null,
+          "change": "10e37e8c81709a60"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_causal_sm80.cu",
+          "old_path": "candle-flash-attn/kernels/flash_fwd_hdim160_fp16_sm80.cu",
+          "change": "392b220a16b500b4"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_split_hdim96_fp16_sm80.cu",
+          "old_path": null,
+          "change": "c329c84c0fbc876a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/hardware_info.h",
+          "old_path": null,
+          "change": "ba3a4f1414c9999b"
+        },
+        {
+          "path": "candle-flash-attn/kernels/kernel_traits.h",
+          "old_path": null
+        },
+        {
+          "path": "candle-flash-attn/kernels/mask.h",
+          "old_path": null,
+          "change": "f5c8f842d8dc4556"
+        },
+        {
+          "path": "candle-flash-attn/kernels/namespace_config.h",
+          "old_path": null,
+          "change": "4d9c7a8031deec7c"
+        },
+        {
+          "path": "candle-flash-attn/kernels/philox.cuh",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/philox_unpack.cuh",
+          "old_path": null,
+          "change": "f5241f51b46f4756"
+        },
+        {
+          "path": "candle-flash-attn/kernels/rotary.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/softmax.h",
+          "old_path": null,
+          "change": "5b76295e0df012c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/static_switch.h",
+          "old_path": null,
+          "change": "9ef2a140ba574f8d"
+        },
+        {
+          "path": "candle-flash-attn/kernels/utils.h",
+          "old_path": null,
+          "change": "6aae149429ffc766"
+        },
+        {
+          "path": "candle-flash-attn/src/ffi.rs",
+          "old_path": null,
+          "items": [
+            "run_mha"
+          ],
+          "change": "5f9315ffe314fb29"
+        },
+        {
+          "path": "candle-flash-attn/src/lib.rs",
+          "old_path": null,
+          "items": [
+            "FlashAttn::cuda_fwd_t",
+            "FlashAttnVarLen::cuda_fwd_t",
+            "num_splits_heuristic",
+            "set_params_splitkv",
+            "splitkv_block_n"
+          ],
+          "added_items": [
+            "num_splits_heuristic",
+            "set_params_splitkv",
+            "splitkv_block_n"
+          ],
+          "change": "efedd6e582c1c1b6"
+        },
+        {
+          "path": "candle-flash-attn/tests/flash_attn_tests.rs",
+          "old_path": null,
+          "items": [
+            "flash_attn_acausal_splitkv"
+          ],
+          "added_items": [
+            "flash_attn_acausal_splitkv"
+          ],
+          "change": "a5e6b7f62fed934e"
+        }
+      ]
+    },
+    {
       "number": 3526,
       "head": "0d3c513160efb26f2675d7825c45139c164837b5",
       "base": "5447a8779871654e542e65693e7d26f1e33b215f",
@@ -16180,6 +16803,256 @@
             "<RmsNorm as CustomOp2>::bwd"
           ],
           "change": "5606945ba5ade357"
+        }
+      ]
+    },
+    {
+      "number": 3576,
+      "head": "1d2f5ae5f328305f0c88697c5869b200fa44e1ba",
+      "base": "39355c6c9187747e360a2d6ec9d67a2a501b2552",
+      "commits": [
+        {
+          "sha": "1d2f5ae5f328305f0c88697c5869b200fa44e1ba",
+          "merge": false,
+          "patch_id": "459d69bae20d5e578936dd008764fa33c76990a3",
+          "additions": 322,
+          "deletions": 232,
+          "files": {
+            "candle-flash-attn/kernels/alibi.h": 5,
+            "candle-flash-attn/kernels/block_info.h": 5,
+            "candle-flash-attn/kernels/dropout.h": 9,
+            "candle-flash-attn/kernels/flash.h": 12,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu": 6,
+            "candle-flash-attn/kernels/flash_fwd_kernel.h": 142,
+            "candle-flash-attn/kernels/flash_fwd_launch_template.h": 105,
+            "candle-flash-attn/kernels/hardware_info.h": 1,
+            "candle-flash-attn/kernels/kernel_traits.h": 2,
+            "candle-flash-attn/kernels/mask.h": 9,
+            "candle-flash-attn/kernels/namespace_config.h": 67,
+            "candle-flash-attn/kernels/philox.cuh": 6,
+            "candle-flash-attn/kernels/rotary.h": 5,
+            "candle-flash-attn/kernels/softmax.h": 23,
+            "candle-flash-attn/kernels/static_switch.h": 9,
+            "candle-flash-attn/kernels/utils.h": 10
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-flash-attn/kernels/alibi.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/block_info.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/dropout.h",
+          "old_path": null,
+          "change": "1d26ba312f3940ba"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash.h",
+          "old_path": null,
+          "change": "02ffc830eb642ddb"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim128_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim192_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim256_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim32_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim64_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_bf16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_causal_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_hdim96_fp16_sm80.cu",
+          "old_path": null,
+          "change": "a46d2a619cd5993a"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_kernel.h",
+          "old_path": null,
+          "change": "efe6d189fd2b0455"
+        },
+        {
+          "path": "candle-flash-attn/kernels/flash_fwd_launch_template.h",
+          "old_path": null,
+          "change": "ef24f4187a925c39"
+        },
+        {
+          "path": "candle-flash-attn/kernels/hardware_info.h",
+          "old_path": null
+        },
+        {
+          "path": "candle-flash-attn/kernels/kernel_traits.h",
+          "old_path": null
+        },
+        {
+          "path": "candle-flash-attn/kernels/mask.h",
+          "old_path": null,
+          "change": "f5c8f842d8dc4556"
+        },
+        {
+          "path": "candle-flash-attn/kernels/namespace_config.h",
+          "old_path": null,
+          "change": "4d9c7a8031deec7c"
+        },
+        {
+          "path": "candle-flash-attn/kernels/philox.cuh",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/rotary.h",
+          "old_path": null,
+          "change": "b1d6ad71e28806c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/softmax.h",
+          "old_path": null,
+          "change": "5b76295e0df012c2"
+        },
+        {
+          "path": "candle-flash-attn/kernels/static_switch.h",
+          "old_path": null,
+          "change": "9ef2a140ba574f8d"
+        },
+        {
+          "path": "candle-flash-attn/kernels/utils.h",
+          "old_path": null,
+          "change": "6aae149429ffc766"
         }
       ]
     },
@@ -24450,6 +25323,50 @@
             "AttentionWeights::new"
           ],
           "change": "0ea8796231d02555"
+        }
+      ]
+    },
+    {
+      "number": 4036,
+      "head": "0c3cd1b6cdabbf90283006ffc8afa710dedb9dad",
+      "base": "c68b24997319b8d76e5a4e775dab197c7f26322a",
+      "commits": [
+        {
+          "sha": "0c3cd1b6cdabbf90283006ffc8afa710dedb9dad",
+          "merge": false,
+          "patch_id": "e675c0ccde0ec34ef6ae38e3d2437bec5c316bb0",
+          "additions": 2,
+          "deletions": 2,
+          "files": {
+            "candle-examples/Cargo.toml": 2,
+            "candle-wasm-examples/chat-template/Cargo.toml": 2
+          }
+        }
+      ],
+      "files": [
+        {
+          "path": "candle-examples/Cargo.toml",
+          "old_path": null,
+          "bumps": [
+            {
+              "name": "minijinja",
+              "from": "2",
+              "to": "3",
+              "now": "2"
+            }
+          ]
+        },
+        {
+          "path": "candle-wasm-examples/chat-template/Cargo.toml",
+          "old_path": null,
+          "bumps": [
+            {
+              "name": "minijinja",
+              "from": "2",
+              "to": "3",
+              "now": "2"
+            }
+          ]
         }
       ]
     },
@@ -35858,7 +36775,15 @@
       "files": [
         {
           "path": "candle-examples/Cargo.toml",
-          "old_path": null
+          "old_path": null,
+          "bumps": [
+            {
+              "name": "minijinja",
+              "from": "2",
+              "to": "3",
+              "now": "2"
+            }
+          ]
         },
         {
           "path": "candle-examples/src/chat_template.rs",
@@ -35870,7 +36795,15 @@
         },
         {
           "path": "candle-wasm-examples/chat-template/Cargo.toml",
-          "old_path": null
+          "old_path": null,
+          "bumps": [
+            {
+              "name": "minijinja",
+              "from": "2",
+              "to": "3",
+              "now": "2"
+            }
+          ]
         },
         {
           "path": "candle-wasm-examples/chat-template/src/lib.rs",

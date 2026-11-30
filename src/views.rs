@@ -1329,6 +1329,8 @@ mod tests {
             rank,
             cluster: None,
             base_of: Vec::new(),
+            bumps: Vec::new(),
+            beyond_manifests: 0,
         }
     }
 
@@ -1366,6 +1368,8 @@ mod tests {
             no_topic: Tally::default(),
             changes,
             issues: Vec::new(),
+            problems: Vec::new(),
+            bumped: Vec::new(),
             compared: 0,
             stacks,
             series: Vec::new(),
@@ -1702,6 +1706,7 @@ mod tests {
                 (4, crate::fixes::How::Closes),
                 (5, crate::fixes::How::Closes),
             ],
+            problem: 0,
         }];
         let scope = Scope {
             report: &report,

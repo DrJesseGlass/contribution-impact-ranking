@@ -1,5 +1,5 @@
 //! The recorded Candle fixture must hold what the snapshot
-//! (docs/research/candle-snapshot-2026-11-25.md) says, because M1 steps 3-6
+//! (docs/research/candle-snapshot-2026-11-25.md) says, because M1 steps 3-10
 //! are tested against it. If a re-record changes one of these facts, update
 //! the snapshot doc and this test together.
 
@@ -9,11 +9,14 @@ use std::path::Path;
 use contribution_impact_ranking::fixtures::Fixture;
 use contribution_impact_ranking::model::{Change, ItemKind, ItemRef};
 
-/// Every issue and pull request the snapshot names.
-const SNAPSHOT: [u64; 47] = [
+/// Every issue and pull request the snapshot names: the M1 fixtures, and
+/// those step 10 added, issue #3515 with its three fixes and Dependabot's
+/// #4036.
+const SNAPSHOT: [u64; 52] = [
     344, 346, 1177, 1810, 2168, 2609, 2745, 2998, 3082, 3216, 3236, 3272, 3325, 3379, 3424, 3450,
-    3458, 3466, 3482, 3526, 3612, 3613, 3664, 3665, 3666, 3667, 3668, 3682, 3684, 3722, 3723, 3724,
-    3741, 3768, 3797, 3801, 3823, 3974, 3985, 4059, 4060, 4079, 4082, 4110, 4113, 4137, 4160,
+    3458, 3466, 3482, 3515, 3520, 3521, 3526, 3576, 3612, 3613, 3664, 3665, 3666, 3667, 3668, 3682,
+    3684, 3722, 3723, 3724, 3741, 3768, 3797, 3801, 3823, 3974, 3985, 4036, 4059, 4060, 4079, 4082,
+    4110, 4113, 4137, 4160,
 ];
 
 fn fixture() -> Fixture {
@@ -46,7 +49,7 @@ fn holds_every_item_the_snapshot_names() {
         .filter(|i| i.kind == ItemKind::Issue)
         .map(|i| i.number)
         .collect();
-    assert_eq!(issues, [344, 346, 1177, 1810, 2168, 2609, 3272, 3985]);
+    assert_eq!(issues, [344, 346, 1177, 1810, 2168, 2609, 3272, 3515, 3985]);
 }
 
 #[test]

@@ -628,7 +628,7 @@ mod tests {
             store
                 .count(repo, ItemKind::Change, ItemState::Open)
                 .unwrap(),
-            38
+            42
         );
     }
 
@@ -656,15 +656,15 @@ mod tests {
             .save_sync(repo, ItemKind::Issue, &issues, &[], None)
             .unwrap();
         let states = store.states(repo, ItemKind::Issue).unwrap();
-        assert_eq!(states.len(), 8);
+        assert_eq!(states.len(), 9);
         assert_eq!(states[&346], ItemState::Open);
-        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 39);
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 43);
 
         // Removing deletes the item and its rows, and only for its kind.
         store
             .save_sync(repo, ItemKind::Change, &[], &[3668, 346], None)
             .unwrap();
-        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 38);
+        assert_eq!(store.states(repo, ItemKind::Change).unwrap().len(), 42);
         assert!(
             store
                 .states(repo, ItemKind::Issue)
@@ -718,7 +718,7 @@ mod tests {
                 .items("huggingface/candle")
                 .unwrap()
                 .len(),
-            47
+            52
         );
 
         Connection::open(&path)
@@ -742,7 +742,7 @@ mod tests {
         drop(conn);
 
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.items("huggingface/candle").unwrap().len(), 47);
+        assert_eq!(store.items("huggingface/candle").unwrap().len(), 52);
         let version: i64 = store
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))

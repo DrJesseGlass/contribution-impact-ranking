@@ -1,6 +1,7 @@
-//! The report as one HTML page of tabs (M1 step 9): an overview with the
-//! counts per topic, the review order, the work graph, duplicates, stacks,
-//! the reach map, and issues with fixes waiting on merge. A topic filter
+//! The report as one HTML page of tabs (M1 steps 9 and 10): an overview
+//! with the counts per topic, the review order, the work graph, duplicates,
+//! stacks, the reach map, issues with fixes waiting on merge as problems,
+//! and the dependency bumps, those that conflict first. A topic filter
 //! applies to every tab. The tables are rendered here and need no script;
 //! they are the views' table equivalent, and every part of a score is in
 //! them, for screen readers too. Without script the tabs are one page,
@@ -14,9 +15,10 @@ use std::fmt::Write as _;
 
 use super::text::{
     describe_also, describe_classes, describe_duplicate, describe_fixes, describe_reach,
-    describe_reasons, describe_shared, describe_stack, describe_topics, how, review_time,
+    describe_reasons, describe_shared, describe_stack, describe_topics, review_time,
 };
-use super::{ChangeReport, Report};
+use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
+use crate::fixes::How;
 use crate::order::Lane;
 use crate::scores::Tier;
 use crate::views::Views;
@@ -47,6 +49,7 @@ const TABS: &[(&str, &str)] = &[
     ("stacks", "Stacks"),
     ("reach", "Reach map"),
     ("issues", "Issues"),
+    ("dependencies", "Dependencies"),
 ];
 
 pub fn html(report: &Report, views: &Views) -> Result<String> {
@@ -83,6 +86,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         ("duplicates", report.clusters.len()),
         ("stacks", report.series.len()),
         ("issues", report.issues.len()),
+        ("dependencies", report.bumped.len()),
     ]
     .into();
     let _ = writeln!(
@@ -149,6 +153,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
          the more a review has to check.",
     );
     issues(&mut out, report);
+    dependencies(&mut out, report);
     let _ = writeln!(
         out,
         "</main>\n<script type=\"application/json\" id=\"views-data\">{}</script>\n\
@@ -279,15 +284,20 @@ fn summary(out: &mut String, report: &Report) {
         "<ul class=\"summary\">\n\
          <li>Lanes: {}</li>\n\
          <li>Risk: {}</li>\n\
-         <li><a href=\"#issues\">{} open issues</a> have a fix waiting on merge, in {} pull \
-         requests; {inheriting} pull requests count an issue's votes</li>\n\
+         <li><a href=\"#issues\">{} open issues</a> ({} problems) have a fix waiting on merge, \
+         in {} pull requests; {inheriting} pull requests count an issue's votes</li>\n\
+         <li><a href=\"#dependencies\">{} dependencies bumped</a>, {} of them by several pull \
+         requests</li>\n\
          <li><a href=\"#stacks\">{} stacks in {} series</a>; <a href=\"#duplicates\">{} duplicate \
          pairs in {} clusters</a>; {} overlapping pairs, among {} pull requests compared</li>\n\
          <li>End points: {}</li>\n</ul>",
         lanes.join(", "),
         tiers.join(", "),
         report.issues.len(),
+        report.problems.len(),
         fixing.len(),
+        report.bumped.len(),
+        report.bumped.iter().filter(|b| b.changes.len() > 1).count(),
         report.stacks.len(),
         report.series.len(),
         report.duplicates.len(),
@@ -585,14 +595,32 @@ fn stacks(out: &mut String, report: &Report) {
 }
 
 fn issues(out: &mut String, report: &Report) {
+    let fixing: BTreeSet<u64> = report
+        .issues
+        .iter()
+        .flat_map(|i| i.fixed_by.iter().map(|(number, _)| *number))
+        .collect();
+    let several = fixing
+        .iter()
+        .filter(|n| report.solves(**n).len() > 1)
+        .count();
     let _ = writeln!(
         out,
         "<section id=\"issues\" class=\"tab\">\n<h2>Issues with fixes waiting on merge: \
          <span class=\"shown\">{}</span></h2>\n<p class=\"intro\">Open issues that an open pull \
-         request closes, or says it fixes in its title, body or commits. An issue's votes are \
-         its thumbs-up; each pull request that fixes it adds them to its own votes, which moves \
-         it up its lane.</p>",
-        report.issues.len()
+         request closes, or says it fixes in its title, description or commits: each issue on \
+         the left, and the pull requests that fix it on the right, the smallest first. Issues \
+         that share a fix and name the same thing are one problem. An issue's thumbs-up are \
+         added to the votes of each pull request that fixes it, so a fix for a wanted issue \
+         comes earlier in its lane.</p>\n<p>{} issue{} are {} problem{}, which {} pull \
+         request{} fix; {several} of them solve more than one problem.</p>",
+        report.issues.len(),
+        report.issues.len(),
+        plural(report.issues.len()),
+        report.problems.len(),
+        plural(report.problems.len()),
+        fixing.len(),
+        plural(fixing.len())
     );
     if report.issues.is_empty() {
         let _ = writeln!(out, "</section>");
@@ -600,29 +628,321 @@ fn issues(out: &mut String, report: &Report) {
     }
     let _ = writeln!(
         out,
-        "<div class=\"scroll\"><table>\n<thead><tr><th scope=\"col\">Issue</th>\
-         <th scope=\"col\">Votes</th><th scope=\"col\">Fixed by</th></tr></thead>\n<tbody>"
+        "<div class=\"scroll\"><table class=\"fixes\">\n<thead><tr><th scope=\"col\">Issue</th>\
+         <th scope=\"col\" class=\"fix\">Fixed by</th></tr></thead>"
     );
-    let mut issues: Vec<_> = report.issues.iter().collect();
-    issues.sort_by_key(|issue| (std::cmp::Reverse(issue.votes), issue.number));
-    for issue in issues {
-        let fixed_by: Vec<String> = issue
-            .fixed_by
+    let issue = |number: u64| report.issues.iter().find(|i| i.number == number);
+    let thumbs = |problem: &crate::problems::Problem| -> u64 {
+        problem
+            .issues
             .iter()
-            .map(|(number, found)| format!("{}{}", link(*number), how(*found)))
-            .collect();
+            .filter_map(|n| issue(*n))
+            .map(|i| i.votes)
+            .sum()
+    };
+    let mut problems: Vec<(usize, &crate::problems::Problem)> =
+        report.problems.iter().enumerate().collect();
+    problems.sort_by_key(|(_, p)| (std::cmp::Reverse(thumbs(p)), p.issues[0]));
+    for (index, problem) in problems {
+        let issues: Vec<&IssueReport> = problem.issues.iter().filter_map(|n| issue(*n)).collect();
+        let mut fixes: Vec<(u64, How)> = Vec::new();
+        for issue in &issues {
+            for &(number, found) in &issue.fixed_by {
+                if !fixes.iter().any(|(n, _)| *n == number) {
+                    fixes.push((number, found));
+                }
+            }
+        }
+        let size = |n: u64| report.change(n).map_or(f64::MAX, |c| c.size.effective);
+        fixes.sort_by(|a, b| size(a.0).total_cmp(&size(b.0)).then(a.0.cmp(&b.0)));
+        let topics = topics_attr(issues.iter().flat_map(|i| report.issue_topics(i)));
         let _ = writeln!(
             out,
-            "<tr id=\"issue-{0}\"{5}><td><a href=\"{1}\">#{0}</a> {2}</td><td>{3}</td><td>{4}</td></tr>",
-            issue.number,
-            esc(&issue.url),
-            esc(&issue.title),
-            issue.votes,
-            fixed_by.join(", "),
-            topics_attr(report.issue_topics(issue))
+            "<tbody class=\"problem\"{topics} data-weight=\"{}\">\n<tr><td class=\"issue\">",
+            issues.len()
+        );
+        for issue in &issues {
+            let votes = match issue.votes {
+                0 => "no thumbs-up".to_string(),
+                1 => "1 thumbs-up".to_string(),
+                n => format!("{n} thumbs-up"),
+            };
+            let _ = writeln!(
+                out,
+                "<p id=\"issue-{0}\"><a href=\"{1}\">#{0}</a> {2} <small>{votes}</small></p>",
+                issue.number,
+                esc(&issue.url),
+                esc(&issue.title)
+            );
+        }
+        if issues.len() > 1 {
+            let words: Vec<String> = problem
+                .words
+                .iter()
+                .map(|w| format!("\"{}\"", esc(w)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "<small class=\"note\">One problem: their titles name {}, and a pull request \
+                 fixes more than one of them.</small>",
+                words.join(", ")
+            );
+        }
+        let _ = writeln!(out, "</td><td class=\"fix\">");
+        for (i, (number, found)) in fixes.iter().enumerate() {
+            let Some(change) = report.change(*number) else {
+                continue;
+            };
+            let smallest = if i == 0 && fixes.len() > 1 {
+                "<span class=\"tag\">smallest</span> "
+            } else {
+                ""
+            };
+            let mut notes = vec![
+                size_note(change),
+                format!(
+                    "{} lane, {} of {}",
+                    change.lane.name(),
+                    change.rank,
+                    report.lanes.get(&change.lane).map_or(0, Vec::len)
+                ),
+                fixes_how(*found).to_string(),
+            ];
+            let solves = report.solves(*number);
+            let here = issues
+                .iter()
+                .filter(|i| i.fixed_by.iter().any(|(n, _)| n == number))
+                .count();
+            if solves.len() > 1 {
+                let others: Vec<String> = solves
+                    .iter()
+                    .filter(|p| **p != index)
+                    .filter_map(|p| report.problems[*p].issues.first())
+                    .map(|n| format!("<a href=\"#issue-{n}\">#{n}</a>"))
+                    .collect();
+                notes.push(format!(
+                    "solves {} problems: this one and {}",
+                    solves.len(),
+                    others.join(", ")
+                ));
+            } else if here > 1 {
+                notes.push(format!("fixes {here} issues of this one problem"));
+            }
+            let _ = writeln!(
+                out,
+                "<p>{smallest}{} {} <small>{}</small></p>",
+                link(*number),
+                esc(&change.title),
+                notes.join("; ")
+            );
+        }
+        let _ = writeln!(out, "</td></tr>\n</tbody>");
+    }
+    let _ = writeln!(out, "</table></div>\n</section>");
+}
+
+/// `21 lines, 3 min`, its effective size and review time; with its lines
+/// as changed and by class when some count for less than source, as
+/// vendored kernels do: `0 lines, 1 min (+322 -232: generated 554 at 0)`.
+fn size_note(change: &ChangeReport) -> String {
+    let at_least = if change.partial { "at least " } else { "" };
+    let note = format!(
+        "{at_least}{:.0} lines, {}",
+        change.size.effective,
+        review_time(&change.size)
+    );
+    if change
+        .size
+        .classes
+        .keys()
+        .all(|c| *c == crate::scores::SOURCE)
+    {
+        return note;
+    }
+    format!(
+        "{note} (+{} -{}: {})",
+        change.additions,
+        change.deletions,
+        esc(&describe_classes(&change.size))
+    )
+}
+
+/// How a fix was found, said of the issue.
+fn fixes_how(how: How) -> &'static str {
+    match how {
+        How::Closes => "closes it",
+        How::Title => "says so in its title",
+        How::Body => "says so in its description",
+        How::Commit => "says so in a commit",
+    }
+}
+
+/// The dependency bumps: those several changes make first, then the rest.
+fn dependencies(out: &mut String, report: &Report) {
+    let (several, one): (Vec<&Bumped>, Vec<&Bumped>) =
+        report.bumped.iter().partition(|b| b.changes.len() > 1);
+    let _ = writeln!(
+        out,
+        "<section id=\"dependencies\" class=\"tab\">\n<h2>Dependency bumps: \
+         <span class=\"shown\">{}</span></h2>\n<p class=\"intro\">Open pull requests that \
+         require another version of a dependency in a Cargo manifest, Dependabot's or anyone's. \
+         Pull requests that bump the same dependency conflict, as each changes the same lines: \
+         one is merged, and the rest are rebased or closed. One that changes more than the \
+         manifests usually carries the code changes the new version needs. Main's version says \
+         whether a bump is still needed.</p>",
+        report.bumped.len()
+    );
+    let _ = writeln!(
+        out,
+        "<section class=\"part\">\n<h3>Bumped by several pull requests: \
+         <span class=\"shown\">{}</span></h3>",
+        several.len()
+    );
+    for bumped in &several {
+        let _ = writeln!(
+            out,
+            "<div class=\"entry\"{}>\n<h4 id=\"dep-{1}\">{1}</h4>",
+            change_topics(report, &bumped.changes),
+            esc(&bumped.name)
+        );
+        bump_table(out, report, bumped, false);
+        let _ = writeln!(out, "</div>");
+    }
+    let _ = writeln!(
+        out,
+        "</section>\n<section class=\"part\">\n<h3>Bumped by one: \
+         <span class=\"shown\">{}</span></h3>",
+        one.len()
+    );
+    if !one.is_empty() {
+        let _ = writeln!(out, "<div class=\"scroll\">");
+        bump_head(out, true);
+        for bumped in &one {
+            bump_rows(out, report, bumped, true);
+        }
+        let _ = writeln!(out, "</tbody>\n</table></div>");
+    }
+    let _ = writeln!(out, "</section>\n</section>");
+}
+
+/// What main's version `now` says of a bump: nothing when the bump is
+/// still to do.
+fn describe_now(bump: &BumpReport, now: &str) -> &'static str {
+    if now == bump.from {
+        ""
+    } else if now == bump.to {
+        ", so has this already"
+    } else if version(now)
+        .zip(version(&bump.to))
+        .is_some_and(|(now, to)| now > to)
+    {
+        ", past this already"
+    } else {
+        ", changed since"
+    }
+}
+
+/// Whether a bump requires an older version than before, as #3738 takes
+/// symphonia from 0.6.0 to 0.5.4.
+fn is_downgrade(bump: &BumpReport) -> bool {
+    version(&bump.to)
+        .zip(version(&bump.from))
+        .is_some_and(|(to, from)| to < from)
+}
+
+/// A requirement's version as numbers, without its operator: `=0.3.104`
+/// is `[0, 3, 104]`. `None` for anything else, such as `>=1, <2`.
+fn version(requirement: &str) -> Option<Vec<u64>> {
+    requirement
+        .trim_start_matches(['=', '^', '~', ' '])
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect()
+}
+
+fn bump_head(out: &mut String, named: bool) {
+    let dependency = if named {
+        "<th scope=\"col\">Dependency</th>"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "<table class=\"bumps\">\n<thead><tr>{dependency}<th scope=\"col\">Pull request</th>\
+         <th scope=\"col\">Bump</th><th scope=\"col\">Besides manifests</th><th scope=\"col\">Size</th></tr></thead>\n<tbody>"
+    );
+}
+
+fn bump_table(out: &mut String, report: &Report, bumped: &Bumped, named: bool) {
+    bump_head(out, named);
+    bump_rows(out, report, bumped, named);
+    let _ = writeln!(out, "</tbody>\n</table>");
+}
+
+/// A row for each change that bumps `bumped`: tagged with its topics when
+/// the rows stand alone, `named`, rather than in a dependency's entry.
+fn bump_rows(out: &mut String, report: &Report, bumped: &Bumped, named: bool) {
+    for &number in &bumped.changes {
+        let Some(change) = report.change(number) else {
+            continue;
+        };
+        let bumps: Vec<&BumpReport> = change
+            .bumps
+            .iter()
+            .filter(|b| b.name == bumped.name)
+            .collect();
+        let what: Vec<String> = bumps
+            .iter()
+            .map(|b| {
+                let manifests = b.manifests.len();
+                let place = if manifests == 1 {
+                    esc(&b.manifests[0])
+                } else {
+                    format!("{manifests} manifests")
+                };
+                let now = match &b.now {
+                    Some(now) => format!("main has {}{}", esc(now), describe_now(b, now)),
+                    None => "main doesn't list it".to_string(),
+                };
+                let down = if is_downgrade(b) { ", a downgrade" } else { "" };
+                format!(
+                    "<p>{} to {}{down} <small>in {place}; {now}</small></p>",
+                    esc(&b.from),
+                    esc(&b.to)
+                )
+            })
+            .collect();
+        let beyond = match change.beyond_manifests {
+            0 => "nothing".to_string(),
+            n => format!("{n} file{}", plural(n)),
+        };
+        let (cell, tags) = if named {
+            (
+                format!(
+                    "<th scope=\"row\" id=\"dep-{0}\">{0}</th>",
+                    esc(&bumped.name)
+                ),
+                change_topics(report, &[number]),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let _ = writeln!(
+            out,
+            "<tr{tags}>{cell}<td>{}</td><td class=\"bump\">{}</td><td>{beyond}</td>\
+             <td>{}</td></tr>",
+            member_with(
+                report,
+                number,
+                &format!(
+                    ", by {}",
+                    esc(change.author.as_deref().unwrap_or("unknown"))
+                )
+            ),
+            what.join(""),
+            size_note(change)
         );
     }
-    let _ = writeln!(out, "</tbody>\n</table></div>\n</section>");
 }
 
 /// A change in a list: link, title, lane and place.
@@ -723,12 +1043,14 @@ const STYLE: &str = ":root {
   --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0; --head: #f6f8fa;
   --link: #0969da; --low: #1a7f37; --medium: #9a6700; --high: #cf222e;
   --set0: #0969da; --set1: #bf3989; --set2: #1a7f37;
+  --issue-bg: #fff4e5; --fix-bg: #eaf3ff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #3d444d; --head: #151b23;
     --link: #4493f8; --low: #3fb950; --medium: #d29922; --high: #f85149;
     --set0: #4493f8; --set1: #db61a2; --set2: #3fb950;
+    --issue-bg: #2a2012; --fix-bg: #0f2136;
   }
 }
 * { box-sizing: border-box; }
@@ -778,6 +1100,13 @@ small.topics { color: var(--link); }
   border: 1px solid var(--line); border-radius: 6px; }
 .lane-picker button[aria-selected=\"true\"] { background: var(--bg); border-color: var(--link); font-weight: 600; }
 .entry { border-top: 1px solid var(--line); }
+/* Issues on the left and their fixes on the right, each shaded. */
+table.fixes td { width: 50%; padding: 8px 10px; }
+table.fixes td.issue { background: var(--issue-bg); }
+table.fixes .fix { background: var(--fix-bg); text-align: right; }
+table.fixes td p { margin: 0 0 6px; }
+table.fixes tbody.problem { border-top: 2px solid var(--bg); }
+td.bump p { margin: 0 0 4px; }
 a { color: var(--link); }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 small { display: block; color: var(--muted); }
@@ -898,5 +1227,33 @@ mod tests {
             "stacked on <a href=\"#pr-2\">#2</a>, <a href=\"#pr-20\">#20</a>: \
              1 commit of its own, +3 -1"
         );
+    }
+
+    #[test]
+    fn main_says_whether_a_bump_is_still_needed() {
+        let bump = |from: &str, to: &str| BumpReport {
+            name: "x".into(),
+            from: from.into(),
+            to: to.into(),
+            now: None,
+            manifests: Vec::new(),
+        };
+        assert_eq!(describe_now(&bump("2", "3"), "2"), "");
+        assert_eq!(describe_now(&bump("2", "3"), "3"), ", so has this already");
+        assert_eq!(
+            describe_now(&bump("=0.3.104", "=0.3.107"), "=0.3.110"),
+            ", past this already"
+        );
+        assert_eq!(
+            describe_now(&bump("0.19.8", "0.19.9"), "0.19.10"),
+            ", past this already"
+        );
+        assert_eq!(describe_now(&bump("1", "2"), "1.5"), ", changed since");
+        assert_eq!(describe_now(&bump("1", "2"), ">=1, <3"), ", changed since");
+        assert!(is_downgrade(&bump("0.6.0", "0.5.4")));
+        assert!(!is_downgrade(&bump("0.5.4", "0.6.0")));
+        assert!(!is_downgrade(&bump("1", ">=1, <3")));
+        assert_eq!(version("^0.3.104"), Some(vec![0, 3, 104]));
+        assert_eq!(version("1.*"), None);
     }
 }

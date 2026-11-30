@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::items;
+use crate::manifest::{self, Bump};
 
 /// Every path in a commit's tree: the files, plus the directories that
 /// contain them. Paths are relative to the repository root and use `/`.
@@ -332,6 +333,7 @@ impl WorkClone {
         }
         let mut files = self.changed_files(&base, head)?;
         self.read_patch(&base, head, &mut files)?;
+        self.read_manifests(&base, head, rev, &mut files)?;
         Ok(Some(Facts {
             number,
             head: head.to_string(),
@@ -535,6 +537,52 @@ impl WorkClone {
         Ok(())
     }
 
+    /// Reads into each changed `Cargo.toml` the dependencies it bumps, with
+    /// what `rev` requires of them now. A manifest added or removed bumps
+    /// nothing, nor does one either side of which isn't TOML.
+    fn read_manifests(
+        &self,
+        base: &str,
+        head: &str,
+        rev: &str,
+        files: &mut [FileFacts],
+    ) -> Result<()> {
+        let manifests: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| {
+                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+                name == "Cargo.toml" && !file.path.contains(['\n', '\u{fffd}'])
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let specs: Vec<String> = manifests
+            .iter()
+            .flat_map(|&i| {
+                let file = &files[i];
+                let before = file.old_path.as_ref().unwrap_or(&file.path);
+                [
+                    format!("{base}:{before}"),
+                    format!("{head}:{}", file.path),
+                    format!("{rev}:{}", file.path),
+                ]
+            })
+            .collect();
+        let blobs = self.blobs(&specs)?;
+        for (n, &i) in manifests.iter().enumerate() {
+            let text = |blob: &Option<Vec<u8>>| {
+                blob.as_deref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            };
+            let (Some(before), Some(after)) = (text(&blobs[3 * n]), text(&blobs[3 * n + 1])) else {
+                continue;
+            };
+            let now = text(&blobs[3 * n + 2]);
+            files[i].bumps = manifest::bumps(&before, &after, now.as_deref()).unwrap_or_default();
+        }
+        Ok(())
+    }
+
     /// The contents of each `<commit>:<path>`, or `None` where there is no
     /// such file, from one `git cat-file --batch`.
     fn blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -593,7 +641,7 @@ impl WorkClone {
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 7;
+pub const FACTS_VERSION: i64 = 8;
 
 /// `git log -z --format=%x01%H %P --numstat`: each commit's header, then
 /// `added<TAB>deleted<TAB>path` per file, every field ending in a NUL. A
@@ -700,6 +748,10 @@ pub struct FileFacts {
     /// changed lines that aren't blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
+    /// `Cargo.toml` only: the dependencies the change requires another
+    /// version of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bumps: Vec<Bump>,
 }
 
 /// One added or removed line, with its number on its own side.
@@ -1184,6 +1236,67 @@ mod tests {
         assert_eq!(
             facts.files[0].cfgs.iter().collect::<Vec<_>>(),
             ["target_arch=\"x86_64\""]
+        );
+    }
+
+    #[test]
+    fn manifests_say_what_they_bump_and_what_main_has_now() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace.dependencies]\nrand = \"0.8\"\nzip = \"1\"\n",
+        );
+        write(&root, "a/Cargo.toml", "[dependencies]\nminijinja = \"2\"\n");
+        write(
+            &root,
+            "b/Cargo.toml",
+            "[dependencies]\nrand = { workspace = true }\n",
+        );
+        commit(&root, "base");
+        // The change bumps rand and minijinja, adds a crate, and moves b's
+        // manifest; main bumps rand on its own meanwhile.
+        git(&root, &["checkout", "-q", "-b", "pr"]);
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace.dependencies]\nrand = \"0.9\"\nzip = \"1\"\n",
+        );
+        write(&root, "a/Cargo.toml", "[dependencies]\nminijinja = \"3\"\n");
+        write(&root, "c/Cargo.toml", "[dependencies]\nnew = \"1\"\n");
+        git(&root, &["mv", "b", "d"]);
+        write(&root, "a/src/lib.rs", "fn uses_minijinja_3() {}\n");
+        let head = commit(&root, "bump");
+        git(&root, &["checkout", "-q", "main"]);
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace.dependencies]\nrand = \"0.8.5\"\nzip = \"1\"\n",
+        );
+        let main = commit(&root, "main moves");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &main).unwrap().unwrap();
+        let bumps: Vec<(&str, &Bump)> = facts
+            .files
+            .iter()
+            .flat_map(|f| f.bumps.iter().map(move |b| (f.path.as_str(), b)))
+            .collect();
+        let bump = |name: &str, from: &str, to: &str, now: &str| Bump {
+            name: name.into(),
+            from: from.into(),
+            to: to.into(),
+            now: Some(now.into()),
+        };
+        assert_eq!(
+            bumps,
+            [
+                ("Cargo.toml", &bump("rand", "0.8", "0.9", "0.8.5")),
+                ("a/Cargo.toml", &bump("minijinja", "2", "3", "2")),
+            ]
         );
     }
 

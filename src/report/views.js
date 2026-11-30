@@ -130,7 +130,10 @@
     for (const el of tagged) el.hidden = !shows(el);
     for (const c of counted) {
       const where = c.closest('nav') ? document.getElementById(c.parentNode.hash.slice(1)) : c.closest('section');
-      const n = [...where.querySelectorAll('[data-topics]')].filter((el) => !el.hidden).length;
+      // An entry can count for several: a problem, for its issues.
+      const n = [...where.querySelectorAll('[data-topics]')]
+        .filter((el) => !el.hidden)
+        .reduce((sum, el) => sum + Number(el.dataset.weight || 1), 0);
       c.textContent = state.topic && !c.closest('nav') ? n + ' of ' + c.dataset.total : String(n);
     }
   }

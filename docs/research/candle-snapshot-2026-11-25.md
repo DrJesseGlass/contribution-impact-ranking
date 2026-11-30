@@ -758,3 +758,44 @@ in the fast, standard and careful lanes, the graph 9 groups and "... 33
 independent PRs", duplicates 6 of 36 clusters, and issues 11 of 107.
 `index.html` grows from 1.48 MB to 1.73 MB, 169 KB of it each topic's
 graph and tree.
+
+## Issues and dependency bumps (M1 step 10, 2026-11-29)
+
+**Issues as problems.** The 107 open issues with a fix waiting on merge
+are 103 problems. Three groups hold more than one issue: #1810, #3272 and
+#3985 ask for Vulkan and #4110 fixes all three; #2181 and #2361 are
+`sort_last_dim` on CUDA, fixed by #3955; #2255 and #2497 are ONNX MaxPool
+padding, fixed by #3673. A shared fix alone isn't enough: #3615 fixes
+#3095 (a slice step) and #3534 (a shape check), and #3895 fixes #3884 (a
+kernel name lost in an error) and #3886 (F8E4M3 kernels unreachable), so
+each solves two problems. What tells them apart is a title word few
+issues use: `vulkan` and `maxpool` are each in 3 of the 547 open titles,
+while `cuda`, which #3884 and #3886 share, is in 42 and `support` in 87.
+
+**Several fixes for one issue.** 13 issues have more than one fix, often
+of very different sizes: #3425 (TurboQuant) has fixes of 311 and 4,392
+effective lines, #3816 of 27 and 204. #3515, Candle's vendored
+flash-attention kernels being 13 months stale, has three: #3520 (21 lines,
+build qwen2's RoPE tables in fp32), #3521 (361 lines, update the kernels)
+and #3576 (+322 -232, also an update of the kernels, all of it vendored so
+0 effective lines). Two of the three are the same update; the issues tab
+puts them side by side.
+
+**Dependency bumps.** 15 open PRs change a dependency's required version
+in a Cargo manifest, 23 dependencies in all; 5 are Dependabot's. Six
+dependencies are bumped by more than one PR, and each such pair conflicts:
+
+| Dependency | PRs | Main now |
+|---|---|---|
+| minijinja | #4036 (Dependabot, manifests only), #4137 (2 more files) | 2: both still needed |
+| cudarc | #3083 (0.16.3 to 0.17.3), #3895 (0.19.8 to 0.19.9) | 0.19.10: past both |
+| getrandom | #2857, #3379 (0.2 to 0.3) | 0.2; 0.3 already in `candle-wasm-tests` |
+| rand | #4166 (Dependabot, 0.9.0 to 0.10.4), #2838 (0.8.5 to 0.9.0) | 0.9.0 in one manifest, 0.9.2 in another |
+| rubato | #2838 (0.15.0 to 0.16.1), #3474 (1 to 2) | 5: past both |
+| web-sys | #4085 (Dependabot, =0.3.104 to =0.3.107), #3379 (0.3.70 to 0.3.74) | as before: both still needed |
+
+#2838, "Refresh cargo dependencies", bumps 14 dependencies, and main has
+since caught up with or passed 12 of them; of the others, main requires
+thiserror `2` where the PR asks for `2.0.12`, and no longer lists `metal`
+at all. #3738 takes symphonia from 0.6.0 down to 0.5.4, a downgrade, which the
+tab names as one.
