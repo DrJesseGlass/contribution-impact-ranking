@@ -17,6 +17,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::model::ItemKind;
 use crate::repo::Tree;
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +31,11 @@ pub struct Config {
     /// of them matches.
     #[serde(default)]
     pub types: BTreeMap<String, Vec<TypeRule>>,
+    /// Topics: tags people follow and filter the report by. Each has one or
+    /// more rules, and applies when any of them matches. Without any, each
+    /// type is a topic.
+    #[serde(default)]
+    pub topics: BTreeMap<String, Vec<TopicRule>>,
     /// Machines code can be specific to: an architecture, or an accelerator.
     #[serde(default)]
     pub machines: BTreeMap<String, Machine>,
@@ -219,6 +225,39 @@ pub struct TypeRule {
     pub title: Option<String>,
 }
 
+/// One way for a topic to apply to a pull request or an issue. It matches
+/// when every condition it sets holds, and it must set one besides `kind`
+/// and `title_not`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicRule {
+    /// Only changes, or only issues.
+    pub kind: Option<ItemKind>,
+    /// A change has one of these types.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// A change is specific to one of these machines.
+    #[serde(default)]
+    pub machines: Vec<String>,
+    /// A change changes a file matching one of these.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// A regular expression the title must match.
+    pub title: Option<String>,
+    /// A regular expression the title must not match.
+    pub title_not: Option<String>,
+    /// The item has one of these labels.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The item's author is one of these logins, in any case.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// The title names an end point of this kind, as its path ends:
+    /// `qwen3_vl` for `models/qwen3_vl`, written `Qwen3 VL`, `qwen3-vl` or
+    /// `qwen3_vl`.
+    pub mentions: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchMode {
@@ -322,6 +361,22 @@ impl Config {
             }
         }
 
+        for (name, rules) in &self.topics {
+            let at = format!("topics.{name}");
+            if !is_topic_name(name) {
+                problems.push(problem(
+                    &at,
+                    "is not a topic name: lowercase letters, digits and dashes",
+                ));
+            }
+            if rules.is_empty() {
+                problems.push(problem(&at, "has no rules"));
+            }
+            for (i, rule) in rules.iter().enumerate() {
+                self.check_topic_rule(&format!("{at}[{i}]"), rule, anywhere, &mut problems);
+            }
+        }
+
         for (name, machine) in &self.machines {
             let at = format!("machines.{name}");
             compile_all(
@@ -399,6 +454,67 @@ impl Config {
             Ok(endpoints)
         } else {
             Err(problems)
+        }
+    }
+
+    fn check_topic_rule(
+        &self,
+        at: &str,
+        rule: &TopicRule,
+        anywhere: Option<&[&str]>,
+        problems: &mut Vec<Problem>,
+    ) {
+        compile_all(at, "paths", &rule.paths, anywhere, NOTHING, problems);
+        for (i, name) in rule.types.iter().enumerate() {
+            if !self.types.contains_key(name) {
+                problems.push(problem(
+                    format!("{at}.types[{i}]"),
+                    format!("`{name}` is not a type"),
+                ));
+            }
+        }
+        for (i, name) in rule.machines.iter().enumerate() {
+            if !self.machines.contains_key(name) {
+                problems.push(problem(
+                    format!("{at}.machines[{i}]"),
+                    format!("`{name}` is not a machine"),
+                ));
+            }
+        }
+        for (key, pattern) in [("title", &rule.title), ("title_not", &rule.title_not)] {
+            if let Some(pattern) = pattern
+                && let Err(err) = title_regex(pattern)
+            {
+                problems.push(problem(format!("{at}.{key}"), err));
+            }
+        }
+        if let Some(kind) = &rule.mentions
+            && !self.endpoints.contains_key(kind)
+        {
+            problems.push(problem(
+                format!("{at}.mentions"),
+                format!("`{kind}` is not an end point kind"),
+            ));
+        }
+        let changes_only =
+            !rule.types.is_empty() || !rule.machines.is_empty() || !rule.paths.is_empty();
+        if changes_only && rule.kind == Some(ItemKind::Issue) {
+            problems.push(problem(
+                format!("{at}.kind"),
+                "is \"issue\", but `types`, `machines` and `paths` only hold for changes",
+            ));
+        }
+        if !changes_only
+            && rule.title.is_none()
+            && rule.labels.is_empty()
+            && rule.authors.is_empty()
+            && rule.mentions.is_none()
+        {
+            problems.push(problem(
+                at,
+                "sets no condition; give `types`, `machines`, `paths`, `title`, `labels`, \
+                 `authors` or `mentions`",
+            ));
         }
     }
 
@@ -545,6 +661,15 @@ pub fn matches_within(globs: &[GlobMatcher], path: &str) -> bool {
 }
 
 const NOTHING: &str = "matches nothing";
+
+/// Topic names go in URLs and attributes: `core-training`.
+fn is_topic_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 fn problem(location: impl Into<String>, message: impl Into<String>) -> Problem {
     Problem {
@@ -844,6 +969,63 @@ mod tests {
             problems[1].message,
             "is not a valid regular expression: unclosed group"
         );
+    }
+
+    #[test]
+    fn topic_rules_are_checked() {
+        let problems = check(&format!(
+            "{HEADER}
+            [endpoints.models]
+            paths = [\"models/*\"]
+            [machines.cuda]
+            cfg = ['feature = \"cuda\"']
+            [[types.docs]]
+            title = \"docs\"
+            [[topics.ok]]
+            kind = \"issue\"
+            mentions = \"models\"
+            [[topics.ok]]
+            types = [\"docs\"]
+            machines = [\"cuda\"]
+            paths = [\"models/**\"]
+            title_not = \"wip\"
+            [[topics.a]]
+            types = [\"doc\"]
+            machines = [\"cpu\"]
+            paths = [\"model/*\"]
+            [[topics.a]]
+            title = \"(\"
+            title_not = \"[\"
+            mentions = \"model\"
+            [[topics.b]]
+            kind = \"issue\"
+            paths = [\"models/**\"]
+            [[topics.b]]
+            kind = \"change\"
+            title_not = \"wip\"
+            [[topics.Bad_name]]
+            title = \"x\"
+            [topics]
+            c = []"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            locations(&problems),
+            [
+                "topics.Bad_name",
+                "topics.a[0].paths[0]",
+                "topics.a[0].types[0]",
+                "topics.a[0].machines[0]",
+                "topics.a[1].title",
+                "topics.a[1].title_not",
+                "topics.a[1].mentions",
+                "topics.b[0].kind",
+                "topics.b[1]",
+                "topics.c",
+            ]
+        );
+        assert_eq!(problems[2].message, "`doc` is not a type");
+        assert_eq!(problems[6].message, "`model` is not an end point kind");
     }
 
     #[test]

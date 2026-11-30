@@ -1,6 +1,7 @@
-//! M1 steps 7 and 8 against the recorded Candle fixtures: the report shows
+//! M1 steps 7 to 9 against the recorded Candle fixtures: the report shows
 //! every M1 fixture, its HTML, CSV, JSON and text agree on the review order,
-//! and its views draw the fixtures and fold the rest.
+//! its views draw the fixtures and fold the rest, and its topics filter
+//! every tab.
 //! See `tests/candle_stacks.rs` for re-recording the git fixture.
 
 use std::path::Path;
@@ -13,6 +14,7 @@ use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
+use contribution_impact_ranking::topics::Topics;
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
 
 fn report() -> Report {
@@ -30,13 +32,20 @@ fn views() -> (Report, Views) {
 }
 
 fn built(numbers: &[u64]) -> (Report, Views) {
+    built_with(numbers, "")
+}
+
+/// As [`built`], with `more` added to the target's config.
+fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let config = Config::load(&root.join("targets/huggingface-candle.toml")).unwrap();
+    let text = std::fs::read_to_string(root.join("targets/huggingface-candle.toml")).unwrap();
+    let config = Config::parse(&format!("{text}\n{more}")).unwrap();
     let listing =
         std::fs::read_to_string(root.join("tests/fixtures/huggingface-candle-tree.txt")).unwrap();
     let tree = Tree::from_files(listing.lines().filter(|line| !line.starts_with('#')));
     let classifier = Classifier::new(&config, tree).unwrap();
     let scorer = Scorer::new(&config).unwrap();
+    let topics = Topics::new(&config, &classifier).unwrap();
     let items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
     let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
     let gathered = Gathered {
@@ -53,6 +62,7 @@ fn built(numbers: &[u64]) -> (Report, Views) {
         synced_at: Some(items.recorded_at),
         classifier: &classifier,
         scorer: &scorer,
+        topics: &topics,
         unbatched: &config.lanes.unbatched,
         items: &items.items,
         numbers,
@@ -65,17 +75,17 @@ fn built(numbers: &[u64]) -> (Report, Views) {
 /// A change's row in the HTML.
 fn row(html: &str, number: u64) -> &str {
     let start = html
-        .find(&format!("<tr id=\"pr-{number}\">"))
+        .find(&format!("<tr id=\"pr-{number}\" "))
         .unwrap_or_else(|| panic!("no row for #{number}"));
     let end = start + html[start..].find("</tr>").unwrap();
     &html[start..end]
 }
 
-/// The HTML between `from` and the next `<h3` or `</section>`.
+/// The HTML between `from` and the next heading or `</section>`.
 fn part<'a>(html: &'a str, from: &str) -> &'a str {
     let start = html.find(from).unwrap_or_else(|| panic!("no {from}"));
     let rest = &html[start + from.len()..];
-    let end = [rest.find("<h3"), rest.find("</section>")]
+    let end = [rest.find("<h3"), rest.find("<h4"), rest.find("</section>")]
         .into_iter()
         .flatten()
         .min()
@@ -155,7 +165,7 @@ fn the_fused_backward_passes_are_one_cluster_reviewed_together() {
     assert_eq!(ranks[4] - ranks[0], 4, "{ranks:?}");
 
     let html = report::html(&report, &views).unwrap();
-    let section = part(&html, &format!("<h3 id=\"cluster-{}\">", cluster + 1));
+    let section = part(&html, &format!("<h4 id=\"cluster-{}\">", cluster + 1));
     for number in fused {
         assert!(section.contains(&link(number)), "#{number}");
     }
@@ -195,7 +205,7 @@ fn issues_list_the_pull_requests_that_fix_them() {
     assert!(!report.issues.iter().any(|issue| issue.number == 4064));
     let wgpu = report.issues.iter().find(|i| i.number == 344).unwrap();
     assert_eq!(wgpu.votes, 37);
-    let start = html.find("<tr id=\"issue-344\">").unwrap();
+    let start = html.find("<tr id=\"issue-344\" ").unwrap();
     let issue_row = &html[start..start + html[start..].find("</tr>").unwrap()];
     assert!(
         issue_row.ends_with(&format!("<td>37</td><td>{} (body)</td>", link(3379))),
@@ -227,7 +237,7 @@ fn the_3668_stack_shows_its_bases_and_comes_after_them() {
         assert!(rank(base) < rank(3668), "#{base}");
     }
     assert_eq!(report.change(3666).unwrap().lane, Lane::Fast);
-    let series = part(&html, "<h3>Series ");
+    let series = part(&html, "<h4>Series ");
     assert!(series.contains(&link(3668)) && series.contains(&link(3664)));
 }
 
@@ -571,9 +581,234 @@ fn the_page_carries_the_views_and_their_script() {
     let data = &data[..data.find("</script>").unwrap()];
     let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(parsed["prs"]["3668"]["lane"], "standard");
-    assert!(html.contains("<div id=\"views-app\" hidden></div>"));
+    for tab in ["graph", "duplicates", "stacks", "reach"] {
+        assert!(html.contains(&format!(
+            "<div id=\"app-{tab}\" class=\"app\" hidden></div>"
+        )));
+    }
     // The script is the last thing in the page and holds no `</script`.
     let script = &html[html.rfind("<script>").unwrap()..];
     assert_eq!(script.matches("</script>").count(), 1);
     assert!(script.ends_with("</script>\n</body>\n</html>\n"));
+}
+
+/// The topics of a change in the report.
+fn topics_of(report: &Report, number: u64) -> Vec<&str> {
+    let change = report
+        .change(number)
+        .unwrap_or_else(|| panic!("no #{number}"));
+    change.topics.iter().map(|t| t.name.as_str()).collect()
+}
+
+#[test]
+fn topics_come_from_the_rules_of_the_target() {
+    let report = report();
+    assert!(topics_of(&report, 3458).contains(&"add-model"));
+    for number in [3526, 3613, 3724, 3823, 4059, 4079, 4082] {
+        assert!(
+            topics_of(&report, number).contains(&"core-training"),
+            "#{number}"
+        );
+    }
+    assert!(topics_of(&report, 4137).contains(&"dependencies"));
+    assert!(!topics_of(&report, 3458).contains(&"core-training"));
+    // An issue: "No backward pass for `RmsNorm` ...", and #3526, which
+    // fixes it.
+    let rms = report.issues.iter().find(|i| i.number == 2168).unwrap();
+    assert!(rms.topics.contains(&"core-training".to_string()));
+    // A request for a model is one, and the GPU backend it asks for is not.
+    let wgpu = report.issues.iter().find(|i| i.number == 344).unwrap();
+    assert!(wgpu.topics.contains(&"gpu-backends".to_string()));
+    assert!(!wgpu.topics.contains(&"add-model".to_string()));
+    // Counted per topic, the largest first in the page; every topic that
+    // holds something is counted, and nothing else.
+    let core = report
+        .topics
+        .iter()
+        .find(|t| t.name == "core-training")
+        .unwrap();
+    let expected = report
+        .changes
+        .iter()
+        .filter(|c| c.has_topic("core-training"))
+        .count();
+    assert_eq!(core.changes, expected);
+    assert!(report.topics.iter().all(|t| t.changes + t.issues > 0));
+}
+
+#[test]
+fn a_change_has_the_topics_of_the_issues_it_fixes() {
+    // A topic only an issue's rules give: #3526 fixes #2168, so it has it,
+    // and says where from.
+    let (report, views) = built_with(
+        &[],
+        "[[topics.rms-norm]]\nkind = \"issue\"\ntitle = 'RmsNorm'\n",
+    );
+    let rms = report.change(3526).unwrap();
+    let tag = rms.topics.iter().find(|t| t.name == "rms-norm").unwrap();
+    assert_eq!(tag.from, [2168]);
+    assert_eq!(
+        report
+            .changes
+            .iter()
+            .filter(|c| c.has_topic("rms-norm"))
+            .count(),
+        1
+    );
+    let text = report::text(&report);
+    assert!(text.contains("rms-norm (from #2168)"), "{text}");
+    let topic = views.topics.iter().find(|t| t.name == "rms-norm").unwrap();
+    assert_eq!((topic.changes, topic.issues), (1, 1));
+    let nodes: Vec<&str> = topic.graph.groups[0]
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(nodes, ["issue-2168", "pr-3526"]);
+    // An issue is shown under its fixes' topics too: #344 asks for WebGPU,
+    // and #3379, the wgpu backend that fixes it, is more than that.
+    let wgpu = report.issues.iter().find(|i| i.number == 344).unwrap();
+    let shown = report.issue_topics(wgpu);
+    let extra: Vec<&str> = topics_of(&report, 3379)
+        .into_iter()
+        .filter(|t| !wgpu.topics.iter().any(|own| own == t))
+        .collect();
+    assert!(!extra.is_empty());
+    for name in &extra {
+        assert!(shown.contains(name), "{name}");
+        let topic = views.topics.iter().find(|t| t.name == *name).unwrap();
+        let nodes = topic.graph.groups.iter().flat_map(|g| &g.nodes);
+        assert!(nodes.clone().any(|n| n.issue && n.number == 344), "{name}");
+    }
+    // Every topic a change has through an issue is the issue's.
+    for change in &report.changes {
+        for topic in &change.topics {
+            for issue in &topic.from {
+                let fixed = report.issues.iter().find(|i| i.number == *issue).unwrap();
+                assert!(
+                    fixed.topics.contains(&topic.name),
+                    "#{} {}",
+                    change.number,
+                    topic.name
+                );
+                assert!(fixed.fixed_by.iter().any(|(n, _)| *n == change.number));
+            }
+        }
+    }
+    let text = report::text(&report);
+    assert!(text.contains("topics (pull requests/issues): "), "{text}");
+}
+
+#[test]
+fn filtered_to_core_training_every_tab_shows_only_its_work() {
+    let (report, views) = views();
+    let core = views
+        .topics
+        .iter()
+        .find(|t| t.name == "core-training")
+        .unwrap();
+    let in_topic = |n: u64| {
+        report
+            .change(n)
+            .is_some_and(|c| c.has_topic("core-training"))
+    };
+    // The work graph: only its PRs, the fused cluster and the conv pair
+    // among them, and the issues they fix.
+    let nodes: Vec<&views::Node> = core.graph.groups.iter().flat_map(|g| &g.nodes).collect();
+    assert!(
+        nodes
+            .iter()
+            .filter(|n| !n.issue)
+            .all(|n| in_topic(n.number))
+    );
+    for number in [3526, 3613, 3724, 3823, 4059, 4079, 4082] {
+        assert!(
+            nodes.iter().any(|n| !n.issue && n.number == number),
+            "#{number}"
+        );
+    }
+    assert!(nodes.iter().any(|n| n.issue && n.number == 2168));
+    let grouped = nodes.iter().filter(|n| !n.issue).count();
+    assert_eq!(grouped + core.graph.independent, core.changes);
+    // The tree: every one of its PRs once, and no other.
+    let mut in_tree: Vec<u64> = core.tree.iter().flat_map(TreeNode::numbers).collect();
+    in_tree.sort_unstable();
+    let mut expected: Vec<u64> = report
+        .changes
+        .iter()
+        .filter(|c| c.has_topic("core-training"))
+        .map(|c| c.number)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(in_tree, expected);
+    // The tables: each row, cluster, series and issue says the topics it
+    // is shown under, for the page's filter.
+    let html = report::html(&report, &views).unwrap();
+    assert!(row(&html, 4082).starts_with("<tr id=\"pr-4082\" data-topics=\"core-training "));
+    assert!(row(&html, 3458).contains("data-topics=\"add-model "));
+    let start = html.find("<tr id=\"issue-2168\" ").unwrap();
+    assert!(html[start..].starts_with("<tr id=\"issue-2168\" data-topics=\"core-training"));
+    let cluster = report.change(4079).unwrap().cluster.unwrap();
+    let entry = format!("<h4 id=\"cluster-{}\">", cluster + 1);
+    let before = &html[..html.find(&entry).unwrap()];
+    let entry_start = before.rfind("<div class=\"entry\"").unwrap();
+    assert!(before[entry_start..].contains("core-training"));
+}
+
+#[test]
+fn the_page_opens_on_the_overview_with_the_topics_first() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    // Tabs, in order, each a section of the page.
+    let nav = &html[html.find("<nav class=\"tabs\"").unwrap()..html.find("</nav>").unwrap()];
+    let tabs: Vec<&str> = nav
+        .split("<a href=\"#")
+        .skip(1)
+        .map(|a| &a[..a.find('"').unwrap()])
+        .collect();
+    assert_eq!(
+        tabs,
+        [
+            "overview",
+            "review",
+            "graph",
+            "duplicates",
+            "stacks",
+            "reach",
+            "issues"
+        ]
+    );
+    let mut at = 0;
+    for tab in &tabs {
+        let found = html
+            .find(&format!("<section id=\"{tab}\" class=\"tab\">"))
+            .unwrap();
+        assert!(found > at, "{tab}");
+        at = found;
+    }
+    // The overview counts the topics, the largest first, and links each
+    // to its review order; what has no topic is counted last.
+    let overview = &html[html.find("<section id=\"overview\"").unwrap()
+        ..html.find("<section id=\"review\"").unwrap()];
+    let counts: Vec<usize> = overview
+        .split("style=\"width: ")
+        .skip(1)
+        .map(|cell| {
+            let n = &cell[cell.find("</span>").unwrap() + 7..];
+            n[..n.find('<').unwrap()].parse().unwrap()
+        })
+        .collect();
+    assert_eq!(counts.len(), report.topics.len());
+    assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
+    assert!(
+        overview.contains(
+            "<a href=\"#tab=review&amp;topic=core-training\" data-topic=\"core-training\">"
+        )
+    );
+    assert!(overview.contains(&format!(
+        "<tr class=\"none\"><th scope=\"row\">no topic</th><td>{}</td>",
+        report.no_topic.changes
+    )));
+    // Issues are those with fixes waiting on merge, said so.
+    assert!(html.contains("<h2>Issues with fixes waiting on merge: "));
 }

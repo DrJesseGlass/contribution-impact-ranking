@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{ChangeReport, Report, numbered};
+use super::{ChangeReport, Report, TopicTag, numbered};
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::scores::{self, Reason, Risk, Size, Tier, Votes};
@@ -42,6 +42,12 @@ pub fn text(report: &Report) -> String {
     for change in &report.changes {
         for text in describe(change) {
             line(&mut out, &text);
+        }
+        if !change.topics.is_empty() {
+            line(
+                &mut out,
+                &format!("       topics: {}", describe_topics(&change.topics)),
+            );
         }
         line(&mut out, &format!("       {}", describe_risk(&change.risk)));
         line(&mut out, &format!("       {}", describe_size(change)));
@@ -114,6 +120,19 @@ pub fn text(report: &Report) -> String {
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
     line(&mut out, &format!("\ntypes: {}", tally.join(", ")));
+    let mut topics: Vec<String> = report
+        .topics
+        .iter()
+        .map(|t| format!("{} {}/{}", t.name, t.changes, t.issues))
+        .collect();
+    topics.push(format!(
+        "(none) {}/{}",
+        report.no_topic.changes, report.no_topic.issues
+    ));
+    line(
+        &mut out,
+        &format!("topics (pull requests/issues): {}", topics.join(", ")),
+    );
     let machine_tally: Vec<String> = machine_tally
         .iter()
         .map(|(name, count)| format!("{name} {count}"))
@@ -199,6 +218,19 @@ fn describe(change: &ChangeReport) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// `core-training, model-bug (from #3505)`: a topic a change has only
+/// through issues it fixes says which.
+pub(super) fn describe_topics(topics: &[TopicTag]) -> String {
+    let all: Vec<String> = topics
+        .iter()
+        .map(|t| match t.from.as_slice() {
+            [] => t.name.clone(),
+            from => format!("{} (from {})", t.name, numbered(from)),
+        })
+        .collect();
+    all.join(", ")
 }
 
 /// `models +1 ~2, 3 shared files`.

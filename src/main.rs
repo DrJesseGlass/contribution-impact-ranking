@@ -15,6 +15,7 @@ use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
+use contribution_impact_ranking::topics::Topics;
 use contribution_impact_ranking::views::Views;
 use jiff::Timestamp;
 
@@ -223,6 +224,7 @@ fn build_report(
     let commit = repo::resolve_commit(repo_path, rev)?;
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
     let scorer = Scorer::new(&config)?;
+    let topics = Topics::new(&config, &classifier)?;
     let items = store.items(&repo)?;
     for number in numbers {
         if !items
@@ -265,6 +267,7 @@ fn build_report(
         synced_at: store.synced_at(&repo)?,
         classifier: &classifier,
         scorer: &scorer,
+        topics: &topics,
         unbatched: &config.lanes.unbatched,
         items: &items,
         numbers,
@@ -546,5 +549,11 @@ fn check_config(config_path: &Path, repo_path: &Path, rev: &str, list: bool) -> 
     }
     let types: Vec<_> = config.types.keys().map(String::as_str).collect();
     println!("types: {}", types.join(", "));
+    let topics: Vec<_> = config.topics.keys().map(String::as_str).collect();
+    if topics.is_empty() {
+        println!("topics: one per type");
+    } else {
+        println!("topics: {}", topics.join(", "));
+    }
     Ok(ExitCode::SUCCESS)
 }

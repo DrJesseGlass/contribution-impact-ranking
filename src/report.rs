@@ -8,7 +8,7 @@ mod csv;
 mod html;
 mod text;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use jiff::Timestamp;
@@ -21,6 +21,7 @@ use crate::local::Gathered;
 use crate::model::{Item, ItemKind, ItemState};
 use crate::order::{self, Candidate, Lane};
 use crate::scores::{self, Own, Risk, Scorer, Size, Votes};
+use crate::topics::Topics;
 use crate::workgraph::{self, Duplicate, Overlap, Stack, Work};
 
 pub use csv::csv;
@@ -40,6 +41,11 @@ pub struct Report {
     pub endpoints: BTreeMap<String, usize>,
     /// The changes reported, newest first.
     pub changes: Vec<ChangeReport>,
+    /// Per topic, how many reported changes and issues it holds; topics
+    /// that hold none are left out.
+    pub topics: Vec<TopicCount>,
+    /// How many have no topic.
+    pub no_topic: Tally,
     /// Open issues a reported change fixes, by number.
     pub issues: Vec<IssueReport>,
     /// How many changes' facts were compared for the edges below. Edges
@@ -75,6 +81,7 @@ pub struct ChangeReport {
     pub file_count: u64,
     pub types: Vec<TypeReport>,
     pub machines: Vec<String>,
+    pub topics: Vec<TopicTag>,
     /// By kind, the end points it adds and edits.
     pub reach: BTreeMap<String, Touched>,
     /// Changed files in no end point.
@@ -93,6 +100,12 @@ pub struct ChangeReport {
     pub cluster: Option<usize>,
     /// Open changes stacked directly on it.
     pub base_of: Vec<u64>,
+}
+
+impl ChangeReport {
+    pub fn has_topic(&self, name: &str) -> bool {
+        self.topics.iter().any(|t| t.name == name)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -119,12 +132,38 @@ pub struct Group {
     pub paths: Vec<String>,
 }
 
+/// A topic of a change: from its own rules, or from issues it fixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopicTag {
+    pub name: String,
+    /// The fixed issues it comes from, when the change's own rules don't
+    /// give it.
+    pub from: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopicCount {
+    pub name: String,
+    pub changes: usize,
+    /// Issues with the topic, or fixed by a change with it.
+    pub issues: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Tally {
+    pub changes: usize,
+    pub issues: usize,
+}
+
 #[derive(Debug, Serialize)]
 pub struct IssueReport {
     pub number: u64,
     pub title: String,
     pub url: String,
     pub votes: u64,
+    /// From its own rules. It is also shown under the topics of the
+    /// changes that fix it: see [`Report::issue_topics`].
+    pub topics: Vec<String>,
     /// The reported changes that fix it, and how each was found.
     pub fixed_by: Vec<(u64, How)>,
 }
@@ -137,6 +176,7 @@ pub struct Inputs<'a> {
     pub synced_at: Option<Timestamp>,
     pub classifier: &'a Classifier,
     pub scorer: &'a Scorer,
+    pub topics: &'a Topics,
     /// Types never reviewed in a batch (`[lanes] unbatched`).
     pub unbatched: &'a [String],
     /// Every stored item of the repository, changes and issues.
@@ -175,6 +215,7 @@ impl Report {
             repo,
             classifier,
             scorer,
+            topics,
             gathered,
             ..
         } = *inputs;
@@ -212,6 +253,13 @@ impl Report {
         let clusters = workgraph::clusters(&duplicates);
 
         let finder = Finder::new(repo);
+        let mut issue_topics: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut topics_of_issue = |number: u64| -> Vec<String> {
+            issue_topics
+                .entry(number)
+                .or_insert_with(|| topics.of(issues[&number], &[], &[]))
+                .clone()
+        };
         let mut reports = Vec::new();
         for &item in &related_changes {
             let current = gathered.current(item.number);
@@ -250,6 +298,36 @@ impl Report {
                     also_changes: groups(classifier, &t.also_changes),
                 })
                 .collect();
+            let type_names: Vec<&str> = classification
+                .types
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            let own_topics = topics.of(item, &type_names, &machines);
+            let mut from: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            for inherited in &votes.through {
+                let issue = &inherited.issue;
+                if issue.repo == repo && inherited.votes.is_some() {
+                    for name in topics_of_issue(issue.number) {
+                        if !own_topics.contains(&name) {
+                            from.entry(name).or_default().push(issue.number);
+                        }
+                    }
+                }
+            }
+            let mut change_topics: Vec<TopicTag> = own_topics
+                .into_iter()
+                .map(|name| TopicTag {
+                    name,
+                    from: Vec::new(),
+                })
+                .chain(from.into_iter().map(|(name, mut from)| {
+                    from.sort_unstable();
+                    from.dedup();
+                    TopicTag { name, from }
+                }))
+                .collect();
+            change_topics.sort_by(|a, b| a.name.cmp(&b.name));
             let lane = order::lane(
                 risk.tier,
                 classification.types.iter().map(|t| t.name.as_str()),
@@ -270,6 +348,7 @@ impl Report {
                 file_count: change.map_or(0, |c| c.file_count),
                 types,
                 machines,
+                topics: change_topics,
                 reach,
                 shared_files: classification.reach.shared.clone(),
                 size: scorer.size(&own),
@@ -342,12 +421,13 @@ impl Report {
                     title: issue.title.clone(),
                     url: issue.url.clone(),
                     votes: issue.thumbs_up,
+                    topics: topics_of_issue(number),
                     fixed_by,
                 }
             })
             .collect();
 
-        Report {
+        let mut report = Report {
             repository: repo.to_string(),
             rev: inputs.rev.to_string(),
             commit: inputs.commit.to_string(),
@@ -357,6 +437,8 @@ impl Report {
                 .into_iter()
                 .map(|(kind, count)| (kind.to_string(), count))
                 .collect(),
+            topics: Vec::new(),
+            no_topic: Tally::default(),
             changes: reports,
             issues,
             compared: gathered.facts.len(),
@@ -367,7 +449,40 @@ impl Report {
             clusters,
             lanes,
             warnings: warnings(gathered, inputs.rev),
+        };
+        report.count_topics(topics);
+        report
+    }
+
+    fn count_topics(&mut self, topics: &Topics) {
+        let shown: Vec<BTreeSet<&str>> = self.issues.iter().map(|i| self.issue_topics(i)).collect();
+        let counts = topics
+            .names()
+            .map(|name| TopicCount {
+                name: name.to_string(),
+                changes: self.changes.iter().filter(|c| c.has_topic(name)).count(),
+                issues: shown.iter().filter(|s| s.contains(name)).count(),
+            })
+            .filter(|count| count.changes + count.issues > 0)
+            .collect();
+        let no_topic = Tally {
+            changes: self.changes.iter().filter(|c| c.topics.is_empty()).count(),
+            issues: shown.iter().filter(|s| s.is_empty()).count(),
+        };
+        self.topics = counts;
+        self.no_topic = no_topic;
+    }
+
+    /// The topics an issue is shown under: its own and those of the
+    /// reported changes that fix it.
+    pub fn issue_topics<'a>(&'a self, issue: &'a IssueReport) -> BTreeSet<&'a str> {
+        let mut all: BTreeSet<&str> = issue.topics.iter().map(String::as_str).collect();
+        for (number, _) in &issue.fixed_by {
+            if let Some(change) = self.change(*number) {
+                all.extend(change.topics.iter().map(|t| t.name.as_str()));
+            }
         }
+        all
     }
 
     /// The commit's first 12 characters, or all of a shorter one.

@@ -36,7 +36,10 @@ fixes), effective size and risk tier (step 6). `report` writes the same
 analysis as one HTML page, with each lane in review order, plus CSV and JSON
 (step 7). The page also draws the work graph, the overlap of duplicate
 PRs, the dependency tree and each PR's reach, folded to fit one screen
-(step 8). It needs no server, so it can be opened from disk:
+(step 8). It opens on an overview that counts the PRs and issues of each
+topic, with a tab for each view, and a topic filter applies to every tab
+(step 9); topics are rules in the target's TOML. It needs no server, so it
+can be opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \
