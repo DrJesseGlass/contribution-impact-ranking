@@ -1020,7 +1020,9 @@ fn issues_that_are_one_problem_are_grouped() {
         );
     }
     assert!(!shown.contains("data-weight"));
-    assert!(shown.contains("their titles name \"vulkan\""));
+    assert!(shown.contains(
+        "One problem of 3 issues, of which a topic shows only its own: their titles name \"vulkan\""
+    ));
     assert!(shown.contains("fixes 3 issues of this one problem"));
     // More thumbs-up move a problem up: #3515, with 50, comes first.
     report

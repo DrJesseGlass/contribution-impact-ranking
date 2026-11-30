@@ -698,8 +698,10 @@ fn issues(out: &mut String, report: &Report) {
                 .collect();
             let _ = writeln!(
                 out,
-                "<small class=\"note\">One problem: their titles name {}, and a pull request \
-                 fixes more than one of them.</small>",
+                "<small class=\"note\">One problem of {} issues, of which a topic shows only \
+                 its own: their titles name {}, and a pull request fixes more than one of \
+                 them.</small>",
+                issues.len(),
                 words.join(", ")
             );
         }

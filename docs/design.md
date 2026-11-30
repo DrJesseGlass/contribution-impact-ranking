@@ -369,8 +369,9 @@ from rare ones. A word every area uses (`cuda`, `support`) only says
 two issues are near each other, and one PR can close issues that are not
 one problem: #3615 fixes a missing slice step and a shape check, two. So
 "fixes 3 issues of this one problem" and "solves 2 problems" say what a
-PR is worth, and the issues tab counts issues: each problem counts as
-its issues of the topic chosen, so the counts agree with the overview's. A problem's fixes are listed smallest first, by effective
+PR is worth, and the issues tab counts issues: with a topic chosen, a
+problem shows and counts only its issues of that topic, so the counts
+agree with the overview's. A problem's fixes are listed smallest first, by effective
 size; when some lines count for less than source, the raw `+322 -232` and
 the classes come along, since "0 lines" alone would hide a vendored kernel
 update.
