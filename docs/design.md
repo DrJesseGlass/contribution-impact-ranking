@@ -204,8 +204,71 @@ and "memory" are not types. On Candle's open backlog 22% of PRs get no type;
 nearly all are small changes to core tensor code, `candle-nn` layers or
 example helpers, which go to the standard lane.
 
-"Speculative decoding", "f16 KV" and similar are **topics**, derived from
-`series` edges and clusters, not types.
+## Topics
+
+Types drive the mechanics (risk, lanes); **topics** are for people. A topic
+is a tag such as "add-model", "model-bug" or "core-training" that someone
+follows, and the report counts PRs and issues per topic first and filters
+every tab to the topic chosen. An item can have several topics, and issues
+have them as well as PRs, so a filter shows the problems in an area next to
+the work on them.
+
+Topics are rules in the target config, like types: a topic applies when any
+of its rules matches, and a rule's conditions must all hold. Conditions:
+`kind` (`change` or `issue`), `types` and `machines` (a PR has one of
+them), `paths` (a PR changes a matching file), `title` and `title_not`
+(regular expressions), `labels` and `authors` (in any case), and
+`mentions` (the title names an end point of a kind as its path ends,
+written in any of the usual ways: "Qwen3 VL", "qwen3-vl" and "qwen3_vl" all
+name `models/qwen3_vl`, and "whisper-large-v3" names `models/whisper`.
+Words part at dashes, as checkpoints are named, but not at `_`, which joins
+an identifier (`qwen3_5` is Qwen3.5, and `clip_grad_norm` is no CLIP), nor
+at a dot ("llama.cpp", another project, names nothing)).
+`mentions_not` passes over end points named for an ordinary word: Candle
+has a model called Based, but titles say "Red Hat based". That is how an
+issue about one model is found without labels: "qwen3: causal_mask ..." is
+a model bug. Words in titles carry intent, which paths can't: a
+fix, a refactor, a speedup.
+
+**A PR has the topics of the open issues it fixes**, as it has their votes,
+and says where each came from ("model-bug (from #3505)"). An issue counts,
+and is shown, under its own topics and those of the PRs that fix it, so
+filtering to a topic shows the issues its work fixes.
+
+A target with no topics gets one per type. Topics no item matches drop out
+of the counts, so a config can list topics ahead of the work. Candle has
+almost no labels on open items (5 `dependencies`, 5 `help wanted`, 1
+`bug`), so its topics come from types, paths, titles and authors; a
+repository that labels its work can map labels to topics instead. Proposing
+topics from the data (labels in use, recurring title words, clusters and
+series such as "f16 KV") comes with other repositories, in M4.
+
+Candle's 17 topics, from the areas its maintainers and contributors work in
+(measured 2026-11-29 on 467 open PRs and the 107 issues they fix; PRs and
+issues):
+
+| Topic | What | PRs | Issues |
+|---|---|---|---|
+| `tensor-ops` | The tensor and its ops on the CPU: most untyped changes | 188 | 55 |
+| `gpu-backends` | CUDA, Metal, ROCm, WebGPU, Vulkan; new backends | 140 | 32 |
+| `quantization` | Quantized types, GGUF and GGML, by title: nearly every op change also touches `quantized/` | 79 | 19 |
+| `nn-layers` | `candle-nn`'s layers, activations and attention | 69 | 18 |
+| `model-abstraction` | What models share: generation, sampling, KV caches, var builders, MoE, AutoModel | 68 | 17 |
+| `core-training` | Gradients, backward passes, optimizers, losses, datasets | 51 | 11 |
+| `performance` | Speed and memory on any machine | 51 | 10 |
+| `weight-formats` | Reading and writing weights: safetensors, GGUF, pickle, npy | 47 | 13 |
+| `model-bug` | A model change that fixes something, or a title naming a model and a fault; an issue naming a model | 44 | 19 |
+| `robustness` | Panics, overflow, unsound APIs, untrusted input | 42 | 14 |
+| `add-model` | A PR that adds a model; an issue asking for one | 41 | 14 |
+| `onnx` | `candle-onnx` | 33 | 13 |
+| `build-and-ci` | Workflows, builds, linking | 26 | 10 |
+| `wasm` | WebAssembly | 20 | 6 |
+| `docs` | Docs, the book, typos | 15 | 4 |
+| `dependencies` | Dependabot and other bumps | 9 | 0 |
+| `code-structure` | How the code is organized: refactors, moves, renames | 6 | 0 |
+
+19 PRs and 3 issues have none: model changes that neither add nor fix
+(`MistralConfig from json`), example fixes, and a few helpers.
 
 ## Machines
 
@@ -267,11 +330,33 @@ Outputs:
 
 ## Graphical interface
 
-Tables rank the backlog; pictures show how it hangs together. The report
-has four linked views. Selecting a PR in any of them selects it in all, and
-the selection is kept in the URL (`#pr=3668`, or `#pr=3668&view=tree` for
-another view), so a view can be linked from an issue or a chat. A link to a
-PR's row in the tables (`#pr-3668`) selects it too.
+Tables rank the backlog; pictures show how it hangs together. The page is a
+row of tabs at the top, one subject each, rather than one long scroll:
+
+| Tab | Holds |
+|---|---|
+| Overview | The PRs and issues of each topic, largest first, each linking to its review order; lanes, risk, stacks and duplicates at a glance; how to read the report. Fits one screen |
+| Review order | A table per lane, one lane at a time |
+| Work graph | View 1 below |
+| Duplicates | The overlap of a cluster or pair (view 2), and every cluster with its evidence |
+| Stacks | The dependency tree (view 3), and the series |
+| Reach map | View 4 |
+| Issues | Open issues with fixes waiting on merge, and the PRs that fix them |
+
+Under the tabs, the topic filter applies to every tab at once: the tables
+show only the topic's rows, clusters, series and issues, with "12 of 102"
+counts, and the views show the topic's work graph and tree, built in Rust
+for each topic. A PR chosen in any tab, or found by number or title, stays
+chosen in the others; choosing one outside the topic drops the filter. The
+tab, topic, lane and PR are kept in the URL
+(`#tab=graph&topic=core-training&pr=3668`), so a view can be linked from an
+issue or a chat. A link to a row (`#pr-3668`, `#issue-4064`) or a cluster
+opens its tab, and step 8's `#pr=3668&view=tree` still works. Without
+script, the tabs are sections of one page.
+
+The filter takes one topic at a time. Several at once would need the folds
+of every combination, or folding in the page, and the views' folds are
+decided in Rust, where they are tested.
 
 **Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
 most have no edges at all. Every view collapses what is uninteresting into a
@@ -341,12 +426,15 @@ are placed in the tree for it. Untouched subtrees fold ("... 117
 untouched models"), so a PR's blast radius reads at a glance: "models 58/123"
 is 58 marked leaves in an otherwise folded tree.
 
-**How it is built.** `report` writes `report.json` (items with types, reach,
-size, votes, tier, lane and place; edges with their evidence; clusters;
-stacks), `report.csv`, and `index.html`. Step 7's tables are rendered in
-Rust, so they need no script and are the views' table equivalent. What
-each view holds and folds is decided in Rust too (`views`), from the
-report, and tested against the fixtures. The page carries that as JSON,
+**How it is built.** `report` writes `report.json` (items with types,
+topics, reach, size, votes, tier, lane and place; edges with their
+evidence; clusters; stacks; counts per topic), `report.csv`, and
+`index.html`. Step 7's tables are rendered in Rust, so they need no script
+and are the views' table equivalent; each row says the topics it is shown
+under, and the script hides the rest. What each view holds and folds is
+decided in Rust too (`views`), from the report, for the whole backlog and
+for each topic, and tested against the fixtures. The page carries that as
+JSON,
 and a script in the page draws it as SVG and lists. A page opened from disk
 can't fetch a file beside it or load an ES module, so the data and the
 script are both in the page, and the views open from disk, from Pages or
@@ -415,13 +503,14 @@ settle.
 | `items` | Rust items and their line spans, from `syn`: what each changed line belongs to |
 | `local` | Facts for a set of PRs: fetches the heads the work clone lacks, reads facts in parallel, caches them by head and revision |
 | `classify` | Types from the config's rules; L0 reach: which end points a PR's files fall in, and which of them it adds (with facts, also the end points renamed files leave); machines |
+| `topics` | Topics from the config's rules, for PRs and issues: tags people follow and filter the report by |
 | `codegraph` | Levels L1-L3 and blast radius through references |
 | `workgraph` | Edges: stacks (with each stack's own commits and lines per file) and series; overlaps, duplicates with their evidence, and clusters |
 | `fixes` | `fixes` edges: closing references from the source, and what titles, bodies and commit headlines say |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
 | `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report`. Later Projects v2 sync |
-| `views` | What the page's views show and fold: work graph groups, Venn and UpSet regions, the dependency tree and the code tree for the reach map |
+| `views` | What the page's views show and fold: work graph groups, Venn and UpSet regions, the dependency tree and the code tree for the reach map; the graph and tree again for each topic |
 
 CLI subcommands: `check-config`, `record-fixtures`, `record-facts`,
 `snapshot`, `analyze`, `report`, `sync-project`.
@@ -452,7 +541,9 @@ The Candle config is
 [`targets/huggingface-candle.toml`](../targets/huggingface-candle.toml), and
 its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
 `paths` and `exclude`, `[[types.<name>]]` rules with `match`, `paths`,
-`files`, `adds`, `allow_edits` and `title`, `[machines.<name>]` with `cfg`
+`files`, `adds`, `allow_edits` and `title`, `[[topics.<name>]]` rules with
+`kind`, `types`, `title`, `title_not`, `labels`, `authors` and `mentions`,
+`[machines.<name>]` with `cfg`
 and `paths`, `[size]` with `lines_per_hour` and a `weight` and `paths` per
 class, `[risk]` with `careful`, `wide`, `small`, `low_types` and
 `depended_on`, and `[lanes]` with `unbatched`. `check-config` validates it
@@ -509,6 +600,9 @@ they are not tests.
 | 6 (done) | `fixes`: edges from closing references and from what titles, bodies and commits say; `scores`: votes, own and through `fixes`, effective size (a stack's own commits) and the risk tier with its parts | Every snapshot PR shows its own and inherited thumbs-up and a tier with its parts. Measured 2026-11-28 on 467 open PRs: 121 `fixes` edges to open issues, 28 of them in text GitHub doesn't link; 25 PRs inherit votes, #3379 37 through #344 and #4110 36 through #1810 and #3985; 41 high, 324 medium (15 lowered from high) and 102 low; #3668 is 338 effective lines in its own commits |
 | 7 (done) | `order`: lanes and review order; `report`: one report for `analyze` and for static HTML, CSV and JSON | The report shows every M1 fixture. Measured 2026-11-28 on 467 open PRs: fast lane 102, standard 324, careful 41; the fused-backward cluster at 111-115 of the standard lane, #3668 at 274 right after its bases, the conv_transpose1d cluster at 135-138; `index.html` 827 KB, `report.csv` 118 KB, `report.json` 1.7 MB, written in a second from cached facts |
 | 8 (done) | [Graphical interface](#graphical-interface): `views`, and the work graph, overlap, dependency tree and reach map drawn in the report's page, with ellipsis folding | From the fixture data: the #3668 stack shows four bases and "+8 commits", and #3684 sits on #3682; the conv_transpose1d pair is a two-set Venn of three shared files, both closing #4064; #3723 and #3667 are a Venn of three shared files; the fused-backward cluster is an UpSet without the backend PRs. Folded, the whole open backlog fits one screen, and every PR can be reached by expanding. Measured 2026-11-29 on 467 open PRs: the folded graph shows 6 of 111 groups in 40 nodes, with "... 105 more groups" and "... 272 independent PRs"; the folded tree shows 7 rows a lane; `index.html` is 1.48 MB, 630 KB of it the views' data, written in a second from cached facts |
+| 9 (done) | [Topics](#topics) and tabs: `topics` from config rules on PRs and issues; counts per topic first; one topic filter over every tab; the page as tabs at the top | From the fixture data: #3458 is "add-model"; the fused backward passes, the conv_transpose1d pair and issue #2168 are "core-training"; #4137 is "dependencies"; a PR has the topics of the issues it fixes. Filtered to core-training, every tab shows only that work, the fused cluster and the conv pair included. The overview fits one screen. Measured 2026-11-29 on 467 open PRs: 17 topics, 19 PRs and 3 issues without one; filtered to core-training, 51 PRs and 11 issues, the graph 9 groups and 33 independent PRs; `index.html` is 1.73 MB, 169 KB of it the topics' graphs and trees |
+| 10 | Issues with fixes waiting on merge, and dependency bumps. Each issue on the left and the PRs that fix it on the right, with their size, in two shaded columns; issues that are one problem grouped, and how many each PR solves; votes worded plainly. A dependabot tab: each dependency bump with the other PRs that bump the same dependency | #3515 shows its three fixes with their sizes; #4036 (dependabot, minijinja 2 to 3) and #4137 (minijinja 3 with the code changes it needs) are one group, #4137 doing more |
+| 11 | Principle checks per PR, shown in the report: too large for one review, duplicates an open PR, fixes an issue already closed, adds an end point and edits others. These become the stage 2 comment | Each check fires on a fixture that breaks it (#3458 for stray edits) and on none that doesn't |
 
 ### M4: Hugging Face repositories
 

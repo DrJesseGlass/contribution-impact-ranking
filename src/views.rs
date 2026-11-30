@@ -18,7 +18,9 @@ use serde::Serialize;
 use crate::classify::Classifier;
 use crate::model::{Item, ItemKind};
 use crate::order::Lane;
-use crate::report::{ChangeReport, Report, Touched};
+#[cfg(test)]
+use crate::report::Tally;
+use crate::report::{ChangeReport, IssueReport, Report, Touched};
 use crate::scores::Tier;
 
 /// Nodes the folded work graph shows, about one screen.
@@ -46,6 +48,21 @@ pub struct Views {
     pub tree: Vec<TreeNode>,
     /// Crates, their directories, and the end points in them.
     pub code: Vec<CodeNode>,
+    /// The work graph and tree of each topic's PRs, for the topic filter.
+    pub topics: Vec<TopicView>,
+}
+
+/// What the page shows filtered to one topic.
+#[derive(Debug, Serialize)]
+pub struct TopicView {
+    pub name: String,
+    pub changes: usize,
+    pub issues: usize,
+    /// How many of its PRs each lane holds. Not those under the lane's
+    /// root in `tree`: a PR stacked on one in another lane sits there.
+    pub lanes: BTreeMap<Lane, usize>,
+    pub graph: Graph,
+    pub tree: Vec<TreeNode>,
 }
 
 impl Views {
@@ -72,6 +89,11 @@ impl Views {
                         title: i.title.clone(),
                         url: i.url.clone(),
                         votes: i.votes,
+                        topics: report
+                            .issue_topics(i)
+                            .into_iter()
+                            .map(String::from)
+                            .collect(),
                     };
                     (i.number, issue)
                 })
@@ -81,6 +103,24 @@ impl Views {
             overlaps: overlaps(report, items),
             tree: tree(report),
             code: code(classifier),
+            topics: report
+                .topics
+                .iter()
+                .map(|count| {
+                    let scope = Scope {
+                        report,
+                        topic: Some(&count.name),
+                    };
+                    TopicView {
+                        name: count.name.clone(),
+                        changes: count.changes,
+                        issues: count.issues,
+                        lanes: lanes_of(scope),
+                        graph: graph_of(scope),
+                        tree: tree_of(scope),
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -116,6 +156,7 @@ pub struct Pr {
     pub url: String,
     pub draft: bool,
     pub types: Vec<String>,
+    pub topics: Vec<String>,
     pub tier: Tier,
     pub lane: Lane,
     pub rank: usize,
@@ -171,6 +212,7 @@ impl Pr {
             url: change.url.clone(),
             draft: change.draft,
             types: change.types.iter().map(|t| t.name.clone()).collect(),
+            topics: change.topics.iter().map(|t| t.name.clone()).collect(),
             tier: change.risk.tier,
             lane: change.lane,
             rank: change.rank,
@@ -206,10 +248,20 @@ pub struct Issue {
     pub title: String,
     pub url: String,
     pub votes: u64,
+    /// The topics it is shown under: its own and its fixes'.
+    pub topics: Vec<String>,
 }
 
 /// How many PRs each lane holds, an empty lane too: the report only has
 /// the lanes some PR is in.
+/// How many of a scope's PRs each lane holds.
+fn lanes_of(scope: Scope) -> BTreeMap<Lane, usize> {
+    Lane::ALL
+        .iter()
+        .map(|&lane| (lane, scope.changes().filter(|c| c.lane == lane).count()))
+        .collect()
+}
+
 fn lanes(report: &Report) -> BTreeMap<Lane, usize> {
     Lane::ALL
         .iter()
@@ -288,6 +340,44 @@ fn issue_id(number: u64) -> String {
     format!("issue-{number}")
 }
 
+/// The PRs a view shows: every reported one, or those with a topic.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    report: &'a Report,
+    topic: Option<&'a str>,
+}
+
+impl<'a> Scope<'a> {
+    fn all(report: &'a Report) -> Self {
+        Self {
+            report,
+            topic: None,
+        }
+    }
+
+    fn change(&self, number: u64) -> Option<&'a ChangeReport> {
+        self.report
+            .change(number)
+            .filter(|c| self.topic.is_none_or(|t| c.has_topic(t)))
+    }
+
+    fn changes(&self) -> impl Iterator<Item = &'a ChangeReport> + use<'a> {
+        let topic = self.topic;
+        self.report
+            .changes
+            .iter()
+            .filter(move |c| topic.is_none_or(|t| c.has_topic(t)))
+    }
+
+    /// Whether `issue` is shown: under the topic as the issues tab and the
+    /// counts have it, not merely fixed by a change that is. A change can
+    /// have the topic from one issue it fixes and not the others.
+    fn issue(&self, issue: &IssueReport) -> bool {
+        self.topic
+            .is_none_or(|t| self.report.issue_topics(issue).contains(t))
+    }
+}
+
 /// A change's votes and place, for choosing what stays shown: the most
 /// votes, then the earliest in its lane.
 fn value(change: &ChangeReport) -> (std::cmp::Reverse<u64>, Lane, usize) {
@@ -299,14 +389,20 @@ fn value(change: &ChangeReport) -> (std::cmp::Reverse<u64>, Lane, usize) {
 }
 
 fn graph(report: &Report) -> Graph {
+    graph_of(Scope::all(report))
+}
+
+/// The work graph of the PRs in `scope` and the issues they fix.
+fn graph_of(scope: Scope) -> Graph {
+    let report = scope.report;
     // Edges among reported PRs and the open issues they fix.
     let mut edges: Vec<Edge> = Vec::new();
     for stack in &report.stacks {
-        if report.change(stack.number).is_none() {
+        if scope.change(stack.number).is_none() {
             continue;
         }
         for base in &stack.bases {
-            if report.change(*base).is_some() {
+            if scope.change(*base).is_some() {
                 let plural = if stack.new_commits == 1 { "" } else { "s" };
                 edges.push(Edge {
                     from: pr_id(*base),
@@ -317,8 +413,11 @@ fn graph(report: &Report) -> Graph {
             }
         }
     }
-    for issue in &report.issues {
+    for issue in report.issues.iter().filter(|i| scope.issue(i)) {
         for (number, _) in &issue.fixed_by {
+            if scope.change(*number).is_none() {
+                continue;
+            }
             edges.push(Edge {
                 from: pr_id(*number),
                 to: issue_id(issue.number),
@@ -341,7 +440,7 @@ fn graph(report: &Report) -> Graph {
     for cluster in &report.clusters {
         let members: Vec<String> = cluster
             .iter()
-            .filter(|n| report.change(**n).is_some())
+            .filter(|n| scope.change(**n).is_some())
             .map(|n| pr_id(*n))
             .collect();
         if members.len() < 2 {
@@ -449,9 +548,8 @@ fn graph(report: &Report) -> Graph {
         .collect();
     Graph {
         shown,
-        independent: report
-            .changes
-            .iter()
+        independent: scope
+            .changes()
             .filter(|c| !in_graph.contains(&c.number))
             .count(),
         groups,
@@ -985,18 +1083,25 @@ impl TreeNode {
 }
 
 fn tree(report: &Report) -> Vec<TreeNode> {
+    tree_of(Scope::all(report))
+}
+
+/// The dependency tree of the PRs in `scope`: one under a base outside it
+/// is a root.
+fn tree_of(scope: Scope) -> Vec<TreeNode> {
+    let report = scope.report;
     // Each PR sits under one base: in its own lane if it can be, the one
     // reviewed last.
     let mut parent: HashMap<u64, u64> = HashMap::new();
     let mut also: HashMap<u64, Vec<u64>> = HashMap::new();
     for stack in &report.stacks {
-        let Some(head) = report.change(stack.number) else {
+        let Some(head) = scope.change(stack.number) else {
             continue;
         };
         let bases: Vec<&ChangeReport> = stack
             .bases
             .iter()
-            .filter_map(|b| report.change(*b))
+            .filter_map(|b| scope.change(*b))
             .collect();
         let Some(chosen) = bases
             .iter()
@@ -1078,7 +1183,7 @@ fn tree(report: &Report) -> Vec<TreeNode> {
                 .get(&lane)
                 .into_iter()
                 .flatten()
-                .filter(|n| report.change(**n).is_some() && !parent.contains_key(n))
+                .filter(|n| scope.change(**n).is_some() && !parent.contains_key(n))
                 .map(|n| node(report, *n, 1, &children, &also))
                 .collect();
             folded(
@@ -1199,6 +1304,7 @@ mod tests {
             file_count: 0,
             types: Vec::new(),
             machines: Vec::new(),
+            topics: Vec::new(),
             reach: BTreeMap::new(),
             shared_files: Vec::new(),
             size: Size {
@@ -1256,6 +1362,8 @@ mod tests {
             commit: "0".repeat(40),
             synced_at: None,
             endpoints: BTreeMap::new(),
+            topics: Vec::new(),
+            no_topic: Tally::default(),
             changes,
             issues: Vec::new(),
             compared: 0,
@@ -1563,6 +1671,96 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_shows_only_its_prs_and_the_issues_they_fix() {
+        let tagged = |number: u64, topic: &str| {
+            let mut c = change(number, 0, 0, Tier::Medium);
+            c.topics = vec![crate::report::TopicTag {
+                name: topic.into(),
+                from: Vec::new(),
+            }];
+            c
+        };
+        // 2 is stacked on 1, outside the topic; 3 is on 2; 4 and 5 both
+        // fix issue 9, and 6 is alone.
+        let changes = vec![
+            change(1, 0, 0, Tier::Medium),
+            tagged(2, "t"),
+            tagged(3, "t"),
+            tagged(4, "t"),
+            change(5, 0, 0, Tier::Medium),
+            tagged(6, "t"),
+        ];
+        let stacks = vec![stack(2, &[1]), stack(3, &[2])];
+        let mut report = report(changes, stacks, Vec::new());
+        report.issues = vec![crate::report::IssueReport {
+            number: 9,
+            title: "issue 9".into(),
+            url: String::new(),
+            votes: 0,
+            topics: Vec::new(),
+            fixed_by: vec![
+                (4, crate::fixes::How::Closes),
+                (5, crate::fixes::How::Closes),
+            ],
+        }];
+        let scope = Scope {
+            report: &report,
+            topic: Some("t"),
+        };
+        let drawn = graph_of(scope);
+        let nodes: Vec<Vec<&str>> = drawn
+            .groups
+            .iter()
+            .map(|g| g.nodes.iter().map(|n| n.id.as_str()).collect())
+            .collect();
+        assert_eq!(nodes, [vec!["pr-2", "pr-3"], vec!["issue-9", "pr-4"]]);
+        assert_eq!(drawn.independent, 1);
+        let roots: Vec<u64> = tree_of(scope)[1]
+            .children
+            .iter()
+            .filter_map(|c| c.number)
+            .collect();
+        assert_eq!(roots, [2, 4, 6]);
+        assert_eq!(tree_of(scope)[1].children[0].children[0].number, Some(3));
+        // Unfiltered, 1 is there and 2 is under it.
+        assert_eq!(graph(&report).groups[0].nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_topics_lanes_count_its_prs_where_the_tree_puts_them() {
+        // 2, in the fast lane, is stacked on 1, in the careful lane: the
+        // tree puts it under 1, and it is still a fast lane PR.
+        // 3, careful too, is not in the topic.
+        let mut changes = vec![change(1, 0, 0, Tier::High), change(2, 0, 0, Tier::Low)];
+        changes[0].lane = Lane::Careful;
+        changes[1].lane = Lane::Fast;
+        let mut other = change(3, 1, 0, Tier::High);
+        other.lane = Lane::Careful;
+        for c in &mut changes {
+            c.topics = vec![crate::report::TopicTag {
+                name: "t".into(),
+                from: Vec::new(),
+            }];
+        }
+        changes.push(other);
+        let mut report = report(changes, vec![stack(2, &[1])], Vec::new());
+        report.lanes = [(Lane::Fast, vec![2]), (Lane::Careful, vec![1, 3])].into();
+        let scope = Scope {
+            report: &report,
+            topic: Some("t"),
+        };
+        let tree = tree_of(scope);
+        assert_eq!(tree[0].lane, Some(Lane::Fast));
+        assert!(tree[0].children.is_empty());
+        assert_eq!(tree[2].children[0].children[0].number, Some(2));
+        let lanes = lanes_of(scope);
+        assert_eq!(
+            lanes.into_iter().collect::<Vec<_>>(),
+            [(Lane::Fast, 1), (Lane::Standard, 0), (Lane::Careful, 1)]
+        );
+    }
+
+    #[test]
     fn script_json_cannot_end_the_script() {
         let mut changes = vec![change(1, 0, 0, Tier::Low)];
         changes[0].title = "</script><b>&amp; caf\u{e9}".into();
@@ -1579,6 +1777,7 @@ mod tests {
             overlaps: Vec::new(),
             tree: tree(&report),
             code: Vec::new(),
+            topics: Vec::new(),
         };
         let json = views.script_json().unwrap();
         assert!(json.is_ascii());

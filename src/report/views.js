@@ -1,24 +1,38 @@
-// The report's views: the work graph, overlap, dependency tree and reach
-// map, drawn from the data in #views-data. What each view holds and folds
-// is decided in Rust (src/views.rs); this lays it out and draws it. A plain
-// script, not a module, so the page works opened from disk. Text from the
-// data only ever becomes text nodes, never markup.
+// The report's page: its tabs, the topic filter, the chosen pull request,
+// and the views drawn in their tabs (the work graph, the overlap of
+// duplicates, the dependency tree and the reach map), from the data in
+// #views-data. What each view holds and folds is decided in Rust
+// (src/views.rs), for the whole backlog and for each topic; this lays it
+// out and draws it. The tables are in the page already and are only
+// shown or hidden here. A plain script, not a module, so the page works
+// opened from disk. Text from the data only ever becomes text nodes,
+// never markup.
 (function () {
   'use strict';
   const dataNode = document.getElementById('views-data');
-  const app = document.getElementById('views-app');
-  if (!dataNode || !app) return;
+  const controls = document.getElementById('controls');
+  const nav = document.querySelector('nav.tabs');
+  if (!dataNode || !controls || !nav) return;
   const V = JSON.parse(dataNode.textContent);
 
-  const VIEWS = [
-    ['graph', 'Work graph'],
-    ['overlap', 'Overlap'],
-    ['tree', 'Dependency tree'],
-    ['reach', 'Reach map'],
-  ];
+  const TABS = [...document.querySelectorAll('main > section.tab')].map((sec) => sec.id);
+  const LANES = Object.keys(V.lanes);
+  // Links of the step 8 page, #pr=N&view=tree, still open their view.
+  const OLD_VIEWS = { graph: 'graph', overlap: 'duplicates', tree: 'stacks', reach: 'reach' };
+  const apps = {
+    graph: ['app-graph', graphView],
+    duplicates: ['app-duplicates', overlapView],
+    stacks: ['app-stacks', treeView],
+    reach: ['app-reach', reachView],
+  };
+  const tagged = [...document.querySelectorAll('[data-topics]')];
+  const counted = [...document.querySelectorAll('nav.tabs .count, .shown')];
+  for (const c of counted) c.dataset.total = c.textContent;
   const state = {
+    tab: 'overview',
+    topic: null,
+    lane: null, // the lane the review order shows; by default the chosen PR's
     pr: null,
-    view: 'graph',
     open: new Set(), // graph folds expanded
     allGroups: false,
     overlap: null,
@@ -100,7 +114,28 @@
     return h('span', { class: 'tier ' + tier, title: tier + ' risk' }, h('b', {}, letter(tier)));
   }
 
-  // Selection, kept in the URL.
+  // The topic filter: the views of a topic are built in Rust; the tables'
+  // rows say which topics they are shown under.
+
+  const topicView = () => (state.topic ? V.topics.find((t) => t.name === state.topic) : null);
+  const G = () => (topicView() || V).graph;
+  const T = () => (topicView() || V).tree;
+  // PRs a lane holds, of the topic: a lane's tree can hold others, stacked
+  // on its PRs.
+  const L = () => (topicView() || V).lanes;
+  const inTopic = (n) => !state.topic || pr(n).topics.includes(state.topic);
+  const shows = (el) => !state.topic || el.dataset.topics.split(' ').includes(state.topic);
+
+  function filter() {
+    for (const el of tagged) el.hidden = !shows(el);
+    for (const c of counted) {
+      const where = c.closest('nav') ? document.getElementById(c.parentNode.hash.slice(1)) : c.closest('section');
+      const n = [...where.querySelectorAll('[data-topics]')].filter((el) => !el.hidden).length;
+      c.textContent = state.topic && !c.closest('nav') ? n + ' of ' + c.dataset.total : String(n);
+    }
+  }
+
+  // State, kept in the URL: #tab=graph&topic=core-training&pr=3668.
 
   function readHash() {
     let hash = location.hash.slice(1);
@@ -109,89 +144,216 @@
     } catch (e) {
       // Not percent-encoded as it should be: read it as it is.
     }
-    const row = /^pr-(\d+)$/.exec(hash);
-    if (row) {
-      // A link to a table row: select it, and keep the row in view, since
-      // the views above it may change height.
-      if (pr(row[1])) {
-        select(Number(row[1]), false);
-        const target = document.getElementById(hash);
-        if (target) target.scrollIntoView();
-      }
+    const target = /^[\w-]+$/.test(hash) ? document.getElementById(hash) : null;
+    if (target) {
+      // A link to a part of the page: a tab, a lane, a row or a cluster.
+      // Its tab opens, and the filter is dropped if it hides it.
+      const tab = target.closest('section.tab');
+      if (tab) state.tab = tab.id;
+      const lane = target.closest('section.lane');
+      if (lane) state.lane = lane.id.slice('lane-'.length);
+      const item = target.closest('[data-topics]');
+      if (item && !shows(item)) setTopic(null, false);
+      const row = /^pr-(\d+)$/.exec(hash);
+      if (row && pr(row[1])) choose(Number(row[1]));
+      writeHash();
+      render();
+      if (target === tab) window.scrollTo(0, 0);
+      else target.scrollIntoView({ block: 'center' });
       return;
     }
     const params = new URLSearchParams(hash);
-    const view = params.get('view');
-    if (VIEWS.some((v) => v[0] === view)) state.view = view;
+    const tab = params.get('tab') || OLD_VIEWS[params.get('view')] || (params.get('pr') ? 'graph' : 'overview');
+    state.tab = TABS.includes(tab) ? tab : 'overview';
+    const topic = params.get('topic');
+    setTopic(V.topics.some((t) => t.name === topic) ? topic : null, false);
+    state.lane = LANES.includes(params.get('lane')) ? params.get('lane') : null;
     const n = Number(params.get('pr'));
-    if (n && pr(n)) select(n, false);
-    else render();
+    state.pr = null;
+    if (n && pr(n)) choose(n);
+    writeHash();
+    render();
   }
+  // The tab is always written with the rest: #pr=N alone is a step 8
+  // link, to the work graph.
   function writeHash() {
     const parts = [];
+    if (state.topic) parts.push('topic=' + encodeURIComponent(state.topic));
+    if (state.tab === 'review' && state.lane) parts.push('lane=' + state.lane);
     if (state.pr) parts.push('pr=' + state.pr);
-    if (state.view !== 'graph') parts.push('view=' + state.view);
+    if (state.tab !== 'overview' || parts.length) parts.unshift('tab=' + state.tab);
     const hash = parts.length ? '#' + parts.join('&') : location.pathname + location.search;
     history.replaceState(null, '', hash);
   }
-  function select(n, write = true) {
+
+  // A chosen PR is always in the filter: choosing one outside it drops it.
+  function choose(n) {
+    if (!inTopic(n)) setTopic(null, false);
     state.pr = n;
     state.overlap = null;
     state.region = null;
     revealGraph(n);
     revealTree(n);
-    if (write) writeHash();
-    render();
-    const row = app.querySelector('.tree-box .row.selected');
-    const box = app.querySelector('.tree-box');
-    if (row && box) box.scrollTop = row.offsetTop - box.clientHeight / 2;
   }
-  function showView(view) {
-    state.view = view;
+  function select(n) {
+    choose(n);
+    writeHash();
+    render();
+    const box = document.querySelector('#app-stacks .tree-box');
+    const row = box && box.querySelector('.row.selected');
+    if (row) box.scrollTop = row.offsetTop - box.clientHeight / 2;
+  }
+  function clear() {
+    state.pr = null;
     writeHash();
     render();
   }
+  // A new filter starts its views folded, and keeps the chosen PR if it
+  // is in the topic.
+  function setTopic(topic, draw = true) {
+    if (topic === state.topic) return;
+    state.topic = topic || null;
+    state.open.clear();
+    state.allGroups = false;
+    state.tree.clear();
+    state.overlap = null;
+    state.region = null;
+    if (state.pr && !inTopic(state.pr)) state.pr = null;
+    if (state.pr) {
+      revealGraph(state.pr);
+      revealTree(state.pr);
+    }
+    if (draw) {
+      writeHash();
+      render();
+    }
+  }
+  function showTab(tab) {
+    state.tab = tab;
+    writeHash();
+    render();
+    window.scrollTo(0, 0);
+  }
 
   function render() {
+    for (const id of TABS) document.getElementById(id).hidden = id !== state.tab;
+    for (const a of nav.querySelectorAll('a')) {
+      if (a.hash === '#' + state.tab) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    }
+    filter();
+    for (const row of document.querySelectorAll('tr.chosen')) row.classList.remove('chosen');
+    const row = state.pr && document.getElementById('pr-' + state.pr);
+    if (row) row.classList.add('chosen');
+    drawControls();
+    if (state.tab === 'review') drawLanes();
+    const app = apps[state.tab];
+    const box = app && document.getElementById(app[0]);
+    if (!box) return;
     const scroll = {};
-    for (const box of app.querySelectorAll('[data-scroll]')) scroll[box.dataset.scroll] = [box.scrollTop, box.scrollLeft];
-    app.hidden = false;
-    const panel = { graph: graphView, overlap: overlapView, tree: treeView, reach: reachView }[state.view];
-    const name = VIEWS.find((v) => v[0] === state.view)[1];
-    app.replaceChildren(
-      selection(),
-      h('div', { class: 'tabs', role: 'tablist' },
-        VIEWS.map(([id, label]) => h('button', {
-          type: 'button', role: 'tab', 'aria-selected': String(id === state.view),
-          onclick: () => showView(id),
-        }, label))),
-      h('div', { class: 'panel', role: 'tabpanel', 'aria-label': name }, panel()),
-    );
-    for (const box of app.querySelectorAll('[data-scroll]')) {
-      const at = scroll[box.dataset.scroll];
-      if (at) [box.scrollTop, box.scrollLeft] = at;
+    for (const b of box.querySelectorAll('[data-scroll]')) scroll[b.dataset.scroll] = [b.scrollTop, b.scrollLeft];
+    box.hidden = false;
+    box.replaceChildren();
+    add(box, [app[1]()]);
+    for (const b of box.querySelectorAll('[data-scroll]')) {
+      const at = scroll[b.dataset.scroll];
+      if (at) [b.scrollTop, b.scrollLeft] = at;
     }
   }
 
-  function selection() {
-    if (!state.pr) {
-      return h('p', { class: 'selection' },
-        'Select a pull request in any view, or link to one with #pr=NUMBER. ',
-        'The tables below hold the same facts.');
-    }
-    const d = pr(state.pr);
-    return h('p', { class: 'selection' },
-      badge(d.tier), ' ', h('a', { href: d.url }, '#' + state.pr), ' ', d.title,
-      h('small', {},
-        d.lane + ' lane, ' + d.rank + ' of ' + V.lanes[d.lane] + '; ' + d.tier + ' risk; ' +
-        plural(d.votes, 'vote') + '; ' + lines(d.lines) + ', about ' + minutes(d.minutes) +
-        ' to review; ',
-        h('a', { href: '#pr-' + state.pr }, 'row in the tables'), '; ',
-        h('button', {
-          type: 'button', class: 'link',
-          onclick: () => { state.pr = null; writeHash(); render(); },
-        }, 'clear')));
+  // The controls under the tabs: the topic, finding a PR, and the chosen
+  // one. Built once, so typing in them is not interrupted.
+
+  const topicPicker = h('select', { id: 'topic', onchange: (e) => setTopic(e.target.value) },
+    h('option', { value: '' }, 'All topics'),
+    V.topics.map((t) => h('option', { value: t.name },
+      t.name + ' (' + plural(t.changes, 'PR') + ', ' + plural(t.issues, 'issue') + ')')));
+  const finder = h('input', {
+    id: 'find', type: 'search', list: 'pr-list', size: 30, placeholder: '#number or words of a title',
+    onchange: (e) => find(e.target.value),
+  });
+  const prList = h('datalist', { id: 'pr-list' });
+  const status = h('div', { class: 'status' });
+  let listed = undefined;
+  function find(text) {
+    const want = text.trim().toLowerCase();
+    if (!want) return;
+    const number = /^#?(\d+)\b/.exec(want);
+    const all = Object.keys(V.prs).map(Number);
+    const n = number && pr(number[1]) ? Number(number[1])
+      : all.find((m) => inTopic(m) && pr(m).title.toLowerCase().includes(want)) ||
+        all.find((m) => pr(m).title.toLowerCase().includes(want));
+    if (n) select(n);
   }
+
+  function drawControls() {
+    if (controls.hidden) {
+      controls.append(
+        h('label', {}, 'Topic ', topicPicker),
+        h('label', {}, 'Find a pull request ', finder),
+        prList, status);
+      controls.hidden = false;
+    }
+    topicPicker.value = state.topic || '';
+    if (listed !== state.topic) {
+      listed = state.topic;
+      prList.replaceChildren(...Object.keys(V.prs).filter(inTopic).map((n) =>
+        h('option', { value: '#' + n + ' ' + pr(n).title })));
+    }
+    const parts = [];
+    const t = topicView();
+    if (t) {
+      parts.push(h('p', { class: 'filtered' },
+        'Showing only ', h('b', {}, t.name), ': ', plural(t.changes, 'pull request'), ' of ',
+        Object.keys(V.prs).length, ' and ', plural(t.issues, 'issue'), ' of ', Object.keys(V.issues).length, '. ',
+        h('button', { type: 'button', class: 'link', onclick: () => setTopic(null) }, 'Show all topics')));
+    }
+    if (state.pr) {
+      const d = pr(state.pr);
+      parts.push(h('p', { class: 'selection' },
+        badge(d.tier), ' ', h('a', { href: d.url }, '#' + state.pr), ' ', d.title,
+        h('small', {},
+          d.lane + ' lane, ' + d.rank + ' of ' + V.lanes[d.lane] + '; ' + d.tier + ' risk; ' +
+          plural(d.votes, 'vote') + '; ' + lines(d.lines) + ', about ' + minutes(d.minutes) + ' to review',
+          d.topics.length ? '; ' + d.topics.join(', ') : '', '. ',
+          h('a', { href: '#pr-' + state.pr }, 'Its row in the review order'), ', or ',
+          h('button', { type: 'button', class: 'link', onclick: clear }, 'choose none'), '.')));
+    }
+    status.replaceChildren(...parts);
+  }
+
+  // The review order: one lane at a time.
+
+  function drawLanes() {
+    const sections = [...document.querySelectorAll('section.lane')];
+    const count = (sec) => [...sec.querySelectorAll('tr[data-topics]')].filter((r) => !r.hidden).length;
+    const counts = Object.fromEntries(sections.map((sec) => [sec.id.slice('lane-'.length), count(sec)]));
+    let lane = state.lane || (state.pr && pr(state.pr).lane);
+    if (!LANES.includes(lane)) lane = LANES.find((l) => counts[l] > 0) || LANES[0];
+    for (const sec of sections) sec.hidden = sec.id !== 'lane-' + lane;
+    document.getElementById('lanes').replaceChildren(h('div', { class: 'lane-picker', role: 'tablist', 'aria-label': 'Lanes' },
+      LANES.map((l) => h('button', {
+        type: 'button', role: 'tab', 'aria-selected': String(l === lane),
+        onclick: () => { state.lane = l; writeHash(); render(); },
+      }, capital(l) + ' ', h('span', { class: 'count' }, counts[l])))));
+  }
+
+  // Tabs and topic links keep the chosen PR, which following their href
+  // alone would drop.
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    const a = ev.target.closest('a');
+    if (!a) return;
+    if (a.dataset.topic) {
+      ev.preventDefault();
+      state.tab = 'review';
+      setTopic(a.dataset.topic, false);
+      showTab('review');
+    } else if (a.parentNode === nav) {
+      ev.preventDefault();
+      showTab(a.hash.slice(1));
+    }
+  });
 
   // 1. The work graph: groups of connected work, each laid out in layers
   // from left to right, bases first and issues last.
@@ -200,10 +362,10 @@
 
   function revealGraph(n) {
     const id = 'pr-' + n;
-    V.graph.groups.forEach((g, i) => {
+    G().groups.forEach((g, i) => {
       const node = g.nodes.find((x) => x.id === id);
       if (!node) return;
-      if (i >= V.graph.shown) state.allGroups = true;
+      if (i >= G().shown) state.allGroups = true;
       if (node.fold) state.open.add(node.fold);
     });
   }
@@ -352,9 +514,10 @@
   }
 
   function graphView() {
-    const groups = state.allGroups ? V.graph.groups : V.graph.groups.slice(0, V.graph.shown);
+    const graph = G();
+    const groups = state.allGroups ? graph.groups : graph.groups.slice(0, graph.shown);
     const laid = groups.map(layout);
-    const width = Math.max(640, app.clientWidth - 8);
+    const width = Math.max(640, document.getElementById('app-graph').clientWidth - 8);
     let x = 0, y = 0, rowH = 0, right = 0;
     const placed = [];
     for (const g of laid) {
@@ -369,7 +532,7 @@
       rowH = Math.max(rowH, g.h);
     }
     const extras = [];
-    const hidden = V.graph.groups.slice(groups.length);
+    const hidden = graph.groups.slice(groups.length);
     if (hidden.length) {
       const prs = hidden.reduce((a, g) => a + g.prs, 0);
       extras.push({
@@ -377,15 +540,16 @@
         act: () => { state.allGroups = true; render(); },
       });
     }
-    if (V.graph.independent) {
-      // They open the tables at the first lane that holds one.
-      const linked = new Set(V.graph.groups.flatMap((g) => g.nodes.filter((n) => !n.issue).map((n) => n.number)));
-      const lane = Object.keys(V.lanes).find((l) => Object.keys(V.prs).some((n) => V.prs[n].lane === l && !linked.has(Number(n))));
+    if (graph.independent) {
+      // They open the review order at the first lane that holds one.
+      const linked = new Set(graph.groups.flatMap((g) => g.nodes.filter((n) => !n.issue).map((n) => n.number)));
+      const lane = LANES.find((l) => Object.keys(V.prs).some((n) => V.prs[n].lane === l && inTopic(n) && !linked.has(Number(n))));
       extras.push({
-        label: '... ' + plural(V.graph.independent, 'independent PR') + ', in the tables',
-        act: () => { const table = document.getElementById('lane-' + lane); if (table) table.scrollIntoView(); },
+        label: '... ' + plural(graph.independent, 'independent PR') + ', in the review order',
+        act: () => { state.lane = lane; showTab('review'); },
       });
     }
+    if (!placed.length && !extras.length) return h('p', { class: 'note' }, 'Nothing to show.');
     const EW = 330;
     const extraY = placed.length ? y + rowH + GAP : 0;
     const height = extras.length ? extraY + H : y + rowH;
@@ -409,9 +573,7 @@
     const anyOpen = state.open.size > 0 || state.allGroups;
     return [
       h('p', { class: 'note' },
-        'Solid arrows: stacked on, from base to head, labeled with the head\'s own commits. ',
-        'Dashed arrows: fixes, from a PR to an open issue, whose votes flow back to it. ',
-        'Dotted boxes: duplicate clusters. Dashed nodes are folded; click to expand. ',
+        'A solid arrow is labeled with the commits the PR adds to its base; a dashed one gives the issue\'s votes to the PR. ',
         anyOpen ? h('button', {
           type: 'button', class: 'link',
           onclick: () => { state.open.clear(); state.allGroups = false; render(); },
@@ -495,10 +657,7 @@
         s('text', { class: 'muted', x: 14, y: 33 }, short(d.title, 26)),
       ]);
       const label = 'Issue #' + n.number + ': ' + d.title + '. ' + plural(d.votes, 'vote');
-      return clickable(g, label, () => {
-        const row = document.getElementById('issue-' + n.number);
-        if (row) row.scrollIntoView({ block: 'center' });
-      });
+      return clickable(g, label, () => { location.hash = 'issue-' + n.number; });
     }
     g.append(s('text', { x: W / 2, y: H / 2 + 4, 'text-anchor': 'middle' }, short(n.fold.label, 28)));
     return clickable(g, n.fold.label + ': expand', () => { state.open.add(n.fold.id); render(); });
@@ -523,11 +682,12 @@
   }
 
   function overlapView() {
-    if (!V.overlaps.length) return h('p', { class: 'note' }, 'No duplicate clusters.');
-    const mine = state.pr ? V.overlaps.filter((o) => o.members.includes(state.pr)) : [];
-    const o = V.overlaps.find((x) => x.id === state.overlap) || mine[0] || V.overlaps[0];
+    const all = V.overlaps.filter((o) => o.members.some(inTopic));
+    if (!all.length) return h('p', { class: 'note' }, state.topic ? 'No duplicates in this topic.' : 'No duplicate clusters.');
+    const mine = state.pr ? all.filter((o) => o.members.includes(state.pr)) : [];
+    const o = all.find((x) => x.id === state.overlap) || mine[0] || all[0];
     const option = (x) => h('option', { value: x.id, selected: x.id === o.id }, overlapName(x));
-    const others = V.overlaps.filter((x) => !mine.includes(x));
+    const others = all.filter((x) => !mine.includes(x));
     const picker = h('select', { onchange: (e) => { state.overlap = e.target.value; state.region = null; render(); } },
       mine.length ? h('optgroup', { label: 'With #' + state.pr }, mine.map(option)) : null,
       h('optgroup', { label: mine.length ? 'Others' : 'Clusters and the duplicate pairs in them' }, others.map(option)));
@@ -672,7 +832,7 @@
     return null;
   }
   function revealTree(n) {
-    for (const root of V.tree) {
+    for (const root of T()) {
       const path = findPath(root, n);
       if (!path) continue;
       let node = root, key = 'lane-' + root.lane;
@@ -687,16 +847,12 @@
 
   function treeView() {
     const box = h('div', { class: 'scrollbox tree-box', 'data-scroll': 'tree' });
-    for (const root of V.tree) {
-      box.append(h('h3', {}, capital(root.lane) + ' lane: ' + V.lanes[root.lane]));
+    for (const root of T()) {
+      const all = V.lanes[root.lane];
+      box.append(h('h3', {}, capital(root.lane) + ' lane: ' + (state.topic ? L()[root.lane] + ' of ' + all : all)));
       box.append(h('ul', { class: 'tree', role: 'tree', 'aria-label': root.lane + ' lane' }, treeChildren(root, 'lane-' + root.lane)));
     }
-    return [
-      h('p', { class: 'note' },
-        'Every PR once, by lane in review order. A PR sits under the base it is stacked on; one on ',
-        'several bases sits under the one reviewed last. Folds say what they hold; click to expand.'),
-      box,
-    ];
+    return [h('p', { class: 'note' }, 'Folds say what they hold; click one to expand it.'), box];
   }
   function treeChildren(node, key) {
     const open = state.tree.has(key);
@@ -763,7 +919,7 @@
     const mark = (path) => (added.has(path) ? '+' : edited.has(path) ? '~' : '');
     const parts = [];
     if (!d) {
-      parts.push(h('p', { class: 'note' }, 'Select a pull request to mark the end points it adds (+) and edits (~).'));
+      parts.push(h('p', { class: 'note' }, 'Choose a pull request in any tab, or find one above, to mark the end points it adds (+) and edits (~).'));
     } else {
       let text = '#' + state.pr + ' adds ' + plural(added.size, 'end point') + ' and edits ' + edited.size;
       if (d.shared) text += ', and changes ' + plural(d.shared, 'shared file') + ' in no end point';
@@ -809,7 +965,7 @@
   let resized = null;
   window.addEventListener('resize', () => {
     clearTimeout(resized);
-    resized = setTimeout(() => { if (state.view === 'graph') render(); }, 150);
+    resized = setTimeout(() => { if (state.tab === 'graph') render(); }, 150);
   });
   readHash();
 })();

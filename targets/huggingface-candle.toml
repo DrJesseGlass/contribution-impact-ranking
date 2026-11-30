@@ -132,6 +132,214 @@ title = '(?i)^bump\b|\(deps\)'
 match = "all"
 paths = ["candle-book/**", "**/*.md"]
 
+# Topics (M1 step 9): tags people follow, which the report counts first and
+# filters every tab by. Types drive risk and lanes; topics only choose what
+# is shown, so an item can have many. Issues have topics too, and a change
+# also has the topics of the open issues it fixes. Each topic is a list of
+# rules, [[topics.<name>]], and applies when any of them matches; a rule
+# matches when every condition it sets holds:
+#
+#   kind = "change"     only changes (or "issue": only issues)
+#   types = [...]       a change has one of these types
+#   machines = [...]    a change is specific to one of these machines
+#   paths = [...]       a change changes a file matching one of these
+#   title = '<regex>'   the title matches
+#   title_not = '...'   the title doesn't match
+#   labels = [...]      the item has one of these labels
+#   authors = [...]     the item's author is one of these logins
+#   mentions = "<kind>" the title names an end point of that kind, as its
+#                       path ends: "Qwen3 VL", "qwen3-vl" and "qwen3_vl"
+#                       all name models/qwen3_vl, and "whisper-large-v3"
+#                       names models/whisper
+#   mentions_not = [...] names `mentions` passes over: end points named
+#                       for an ordinary word
+#
+# Candle labels almost nothing, so these read types, paths and titles.
+# Titles carry intent that paths can't: a fix, a speedup, a refactor.
+
+[[topics.add-model]]
+types = ["model-add"]
+
+# A request for a model: "Qwen3.5 Support", "Model support: wav2vec2". Not
+# support for a backend, an op or a dtype.
+[[topics.add-model]]
+kind = "issue"
+title = '(?i)model support|support request|wishlist|^add(ing)? support for|\bsupport\s*[?!]*$|^support\b.*\bmodel$'
+title_not = '(?i)onnx|metal|cuda|vulkan|webgpu|wgpu|rocm|nvidia|amd|gpu|kernel|tensor|\bop(s|erator)?\b|backend|linking|pyo3|\bb?f16\b|head dim|memory|\bi32\b|type|quanti|sm_\d+|huge pages|inversion'
+
+[[topics.model-bug]]
+kind = "change"
+types = ["model-change"]
+title = '(?i)\b(fix(es|ed|ing)?|bugs?|wrong|incorrect(ly)?|broken|break(s|ing)?|nan|panic(s|king)?|crash(es)?|errors?|fail(s|ing|ure)?|mismatch|regression|degrades?|doesn.t|does not|cannot|can.t|no way|not work|corrupt\w*)\b'
+
+# Based is a model, but "Red Hat based" and "based on" are the word.
+[[topics.model-bug]]
+mentions = "models"
+mentions_not = ["based"]
+title = '(?i)\b(fix(es|ed|ing)?|bugs?|wrong|incorrect(ly)?|broken|break(s|ing)?|nan|panic(s|king)?|crash(es)?|errors?|fail(s|ing|ure)?|mismatch|regression|degrades?|doesn.t|does not|cannot|can.t|no way|not work|corrupt\w*)\b'
+
+# An issue about a model ("qwen3: causal_mask builds data for one batch
+# element ...") reports a problem with it, unless it asks for support.
+[[topics.model-bug]]
+kind = "issue"
+mentions = "models"
+mentions_not = ["based"]
+title_not = '(?i)\bsupport(s|ed)?\b'
+
+# What models share: loading, generation and sampling, KV caches, MoE.
+[[topics.model-abstraction]]
+title = '(?i)auto.?model|pretrained|\bpipelines?\b|generation|sampling|logits|top-?[pk]\b|min.?p\b|var.?builder|rotary|chat.?template|tokeni[sz]er|\bmoe\b|kv.?cache'
+
+[[topics.model-abstraction]]
+paths = [
+  "candle-transformers/src/generation",
+  "candle-transformers/src/pipelines",
+  "candle-transformers/src/utils.rs",
+  "candle-transformers/src/fused_moe.rs",
+  "candle-transformers/src/quantized_nn.rs",
+  "candle-transformers/src/quantized_var_builder.rs",
+  "candle-nn/src/kv_cache.rs",
+  "candle-nn/src/var_builder.rs",
+  "candle-nn/src/rotary_emb.rs",
+  "candle-nn/src/sampling.rs",
+  "candle-nn/src/moe*",
+]
+
+[[topics.nn-layers]]
+paths = [
+  "candle-nn/src/activation.rs",
+  "candle-nn/src/linear.rs",
+  "candle-nn/src/embedding.rs",
+  "candle-nn/src/rnn.rs",
+  "candle-nn/src/sequential.rs",
+  "candle-nn/src/*_norm.rs",
+  "candle-nn/src/conv.rs",
+  "candle-nn/src/encoding.rs",
+  "candle-nn/src/func.rs",
+  "candle-nn/src/init.rs",
+  "candle-nn/src/attention",
+]
+
+[[topics.nn-layers]]
+title = '(?i)\b(activation|layers?|linear|embedding|gru|lstm|rnn|sequential|layer.?norm|rms.?norm|batch.?norm|group.?norm|attention|glu|tanh|gelu|silu|relu)\b'
+
+# Gradients, backward passes, optimizers, losses and training data.
+[[topics.core-training]]
+types = ["autograd-training", "datasets"]
+
+[[topics.core-training]]
+title = '(?i)backward|backprop|gradients?|\bgrads?\b|autograd|optimizers?\b|\b(adam\w*|sgd)\b|\bloss(es)?\b|training|lr.?schedul|cross.?entropy|\bnll\b'
+
+[[topics.core-training]]
+paths = [
+  "candle-core/src/backprop.rs",
+  "candle-core/src/variable.rs",
+  "candle-nn/src/loss.rs",
+  "candle-nn/src/optim.rs",
+  "candle-nn/src/var_map.rs",
+]
+
+# The tensor and its ops, on the CPU: what most untyped changes are.
+[[topics.tensor-ops]]
+paths = [
+  "candle-core/src/tensor*.rs",
+  "candle-core/src/shape.rs",
+  "candle-core/src/layout.rs",
+  "candle-core/src/strided_index.rs",
+  "candle-core/src/indexer.rs",
+  "candle-core/src/op.rs",
+  "candle-core/src/conv.rs",
+  "candle-core/src/sort.rs",
+  "candle-core/src/cpu",
+  "candle-core/src/cpu_backend",
+  "candle-nn/src/ops.rs",
+]
+
+[[topics.tensor-ops]]
+title = '(?i)\b(tensors?|matmul|gemm|conv\w*|argsort|sort\w*|softmax|upsample\w*|pool(ing)?|flip|index(ing|er)?|slic(e|es|ing)|gather|scatter|concat|reduc\w*|cumsum|broadcast\w*|reshape|transpose|narrow|squeeze|log_sum_exp|where_?cond|masked_fill|contiguous|strided|dtypes?|ops?)\b'
+
+[[topics.onnx]]
+types = ["onnx"]
+
+[[topics.onnx]]
+title = '(?i)onnx'
+
+# Speed and memory on any machine; `cpu-perf` is the CPU kernels' type.
+[[topics.performance]]
+types = ["cpu-perf"]
+
+[[topics.performance]]
+title = '(?i)\b(faster|speed-?ups?|slow(s|er|ly|down)?|perf(ormance)?|optimi[sz](e|ed|es|ation|ations|ing)|latency|throughput|tok/s|bench(mark)?(s|ing)?|launch(es)?|allocation-free|zero-copy|simd|neon|avx\w*|vectori[sz]\w*|fused|fusion|repack\w*|memory usage|mmap|lazy)\b|\d(\.\d+)?x\b'
+
+[[topics.gpu-backends]]
+types = ["backend"]
+
+[[topics.gpu-backends]]
+machines = ["cuda", "metal", "rocm", "wgpu"]
+
+[[topics.gpu-backends]]
+title = '(?i)\b(cuda|metal|vulkan|webgpu|wgpu|rocm|hip|gpus?|mps|cudnn|nccl|flash.?attn|cublas|ptx|nvcc|nvidia|mtl\w*)\b'
+
+# By title: nearly every op change also touches candle-core/src/quantized.
+[[topics.quantization]]
+title = '(?i)quanti[sz]|\bquants?\b|gguf|ggml|\bq[2-8](_?[k0-9])?\b|qmatmul|qtensor|mmvq|dequant|ternary|turboquant|\bint[48]\b|\bf(p)?8|f8e4m3|\bk-?quants?\b|\bbitnet\b|imatrix'
+
+[[topics.quantization]]
+paths = [
+  "candle-transformers/src/quantized_nn.rs",
+  "candle-transformers/src/quantized_var_builder.rs",
+]
+
+# Reading and writing weights: safetensors, GGUF, pickle, npy.
+[[topics.weight-formats]]
+title = '(?i)pickle|safetensors?|checkpoints?|\bpth\b|\bnpy\b|\bnpz\b|gguf|ggml|\bloader\b|mmap'
+
+[[topics.weight-formats]]
+paths = [
+  "candle-core/src/pickle.rs",
+  "candle-core/src/safetensors.rs",
+  "candle-core/src/npy.rs",
+  "candle-core/src/quantized/gguf_file.rs",
+  "candle-core/src/quantized/ggml_file.rs",
+]
+
+# Panics, overflow, unsound APIs, untrusted input.
+[[topics.robustness]]
+title = '(?i)\b(panic(s|king|ing)?|overflow(s|ing)?|underflow|unsound|dos|untrusted|cwe-\d+|out.of.bounds|bounds?|validat(e|es|ion|ing)|reject(s)?|deadlock(s|ing)?|divide.by.zero|alignment|unaligned|infinite recursion|unbounded|crafted|silently|safety|ub|undefined behaviou?r|oom)\b'
+
+# How the code is organized: refactors, moves, renames.
+[[topics.code-structure]]
+title = '(?i)\b(refactor(s|ed|ing)?|extract(s|ed)?|reorgani[sz]\w*|restructur\w*|unif(y|ied|ies)|simplif(y|ies)|mov(e|es|ed|ing)|renam(e|es|ed|ing)|clean.?up|dedup\w*|consolidat\w*|helper crate)\b|^style\b'
+title_not = '(?i)\(deps\)|^bump\b'
+
+[[topics.wasm]]
+machines = ["wasm32"]
+
+[[topics.wasm]]
+title = '(?i)wasm|webassembly'
+
+[[topics.docs]]
+types = ["docs"]
+
+[[topics.docs]]
+title = '(?i)\b(docs?|documentation|typos?|readme|mdbook|book|doc.?comments?)\b'
+
+[[topics.build-and-ci]]
+types = ["infra"]
+title_not = '(?i)^bump\b|\(deps\)'
+
+[[topics.build-and-ci]]
+title = '(?i)\bci\b|workflows?|github actions|\brelease\b|\bbuilds?\b|linking|clippy|msrv|compil(e|es|ing|ation)'
+
+[[topics.dependencies]]
+authors = ["dependabot"]
+
+[[topics.dependencies]]
+labels = ["dependencies"]
+
+[[topics.dependencies]]
+title = '(?i)^bump\b|\(deps\)|\bdeps\b|dependenc(y|ies)'
+
 # Machines: what a change's code is specific to. A change is specific to a
 # machine when it changes a file under `paths`, or a Rust file whose added
 # or removed lines name one of `cfg` (outside `not(...)`) and no other

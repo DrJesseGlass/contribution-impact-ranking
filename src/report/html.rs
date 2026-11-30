@@ -1,18 +1,20 @@
-//! The report as one HTML page: the views (step 8), then a table per lane
-//! in review order, clusters, stacks and the issues votes flow from. The
-//! tables are rendered here and need no script; they are the views' table
-//! equivalent, and every part of a score is in them, for screen readers
-//! too. The views are drawn by a script in the page from data in the page,
-//! so it needs no server or network and opens from disk as well as from
-//! Pages. Text from the source is escaped, and characters past ASCII
-//! become character references, so the page is ASCII.
+//! The report as one HTML page of tabs (M1 step 9): an overview with the
+//! counts per topic, the review order, the work graph, duplicates, stacks,
+//! the reach map, and issues with fixes waiting on merge. A topic filter
+//! applies to every tab. The tables are rendered here and need no script;
+//! they are the views' table equivalent, and every part of a score is in
+//! them, for screen readers too. Without script the tabs are one page,
+//! each a section. The views are drawn by a script in the page from data
+//! in the page, so it needs no server or network and opens from disk as
+//! well as from Pages. Text from the source is escaped, and characters
+//! past ASCII become character references, so the page is ASCII.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::text::{
     describe_also, describe_classes, describe_duplicate, describe_fixes, describe_reach,
-    describe_reasons, describe_shared, describe_stack, how, review_time,
+    describe_reasons, describe_shared, describe_stack, describe_topics, how, review_time,
 };
 use super::{ChangeReport, Report};
 use crate::order::Lane;
@@ -22,7 +24,8 @@ use crate::workgraph::{Overlap, Stack};
 
 use anyhow::Result;
 
-/// Draws the views from `#views-data` into `#views-app`.
+/// Draws the views from `#views-data` into each tab's `#app-*` box, and
+/// runs the tabs, the topic filter and the lane picker.
 const SCRIPT: &str = include_str!("views.js");
 
 /// What each lane is for.
@@ -34,6 +37,18 @@ fn purpose(lane: Lane) -> &'static str {
     }
 }
 
+/// The page's tabs: id and name. Some have a count beside the name, of
+/// what they list (see `html`).
+const TABS: &[(&str, &str)] = &[
+    ("overview", "Overview"),
+    ("review", "Review order"),
+    ("graph", "Work graph"),
+    ("duplicates", "Duplicates"),
+    ("stacks", "Stacks"),
+    ("reach", "Reach map"),
+    ("issues", "Issues"),
+];
+
 pub fn html(report: &Report, views: &Views) -> Result<String> {
     let mut out = String::new();
     let repo = esc(&report.repository);
@@ -43,13 +58,11 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{repo} review order</title>\n<style>\n{STYLE}</style>\n</head>\n<body>\n"
     );
-    let _ = writeln!(
-        out,
-        "<header>\n<h1>{repo}: open pull requests in review order</h1>"
-    );
     let mut facts = format!(
-        "{} pull requests, compared with <code>{}</code> (<code>{}</code>)",
+        "{} pull requests and {} open issues with fixes, compared with <code>{}</code> \
+         (<code>{}</code>)",
         report.changes.len(),
+        report.issues.len(),
         esc(&report.rev),
         esc(report.short_commit())
     );
@@ -60,20 +73,81 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
             synced.strftime("%Y-%m-%d %H:%M")
         );
     }
-    let _ = writeln!(out, "<p>{facts}.</p>");
-    summary(&mut out, report);
-    let _ = writeln!(out, "</header>\n<main>");
     let _ = writeln!(
         out,
-        "<section id=\"views\">\n<h2>Views</h2>\n<noscript><p>The views need script; the \
-         tables below hold the same facts.</p></noscript>\n<div id=\"views-app\" hidden></div>\n\
-         </section>"
+        "<header class=\"masthead\">\n<h1>{repo}: open pull requests in review order</h1>\n\
+         <p>{facts}.</p>\n</header>"
+    );
+    let counts: BTreeMap<&str, usize> = [
+        ("review", report.changes.len()),
+        ("duplicates", report.clusters.len()),
+        ("stacks", report.series.len()),
+        ("issues", report.issues.len()),
+    ]
+    .into();
+    let _ = writeln!(
+        out,
+        "<div class=\"bar\">\n<nav class=\"tabs\" aria-label=\"Report\">"
+    );
+    for (id, name) in TABS {
+        let count = counts
+            .get(id)
+            .map(|n| format!(" <span class=\"count\">{n}</span>"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "<a href=\"#{id}\">{name}{count}</a>");
+    }
+    let _ = writeln!(
+        out,
+        "</nav>\n<div id=\"controls\" hidden></div>\n</div>\n<main>"
+    );
+    overview(&mut out, report);
+    let _ = writeln!(
+        out,
+        "<section id=\"review\" class=\"tab\">\n<h2>Review order</h2>\n<p class=\"intro\">Three \
+         queues, each reviewed from the top. Risk decides the lane; within a lane, more votes \
+         per hour of review come first, and a pull request comes after the ones it is stacked \
+         on.</p>\n<div id=\"lanes\"></div>"
     );
     for lane in Lane::ALL {
         lane_table(&mut out, report, lane);
     }
+    let _ = writeln!(out, "</section>");
+    view(
+        &mut out,
+        "graph",
+        "Work graph",
+        "Pull requests joined by stacks, fixes and duplicates, the largest groups first. Arrows \
+         run from a base to the pull request stacked on it, and dashed ones from a pull request \
+         to an issue it fixes; dotted boxes hold a duplicate cluster. Click a pull request to \
+         select it, and a dashed node to unfold what it holds.",
+    );
+    let _ = writeln!(
+        out,
+        "<section id=\"duplicates\" class=\"tab\">\n<h2>Duplicates</h2>\n<p class=\"intro\">Pull \
+         requests that look like the same work, and the files they change in common: a Venn \
+         diagram for two or three, an UpSet plot for more. Choose a cluster or a pair, then a \
+         region for its files. Usually one of a cluster is kept.</p>\n\
+         <div id=\"app-duplicates\" class=\"app\" hidden></div>"
+    );
     clusters(&mut out, report);
+    let _ = writeln!(out, "</section>");
+    let _ = writeln!(
+        out,
+        "<section id=\"stacks\" class=\"tab\">\n<h2>Stacks</h2>\n<p class=\"intro\">Every pull \
+         request once, by lane in review order, under the one it is stacked on: review the base \
+         first. One stacked on several sits under the one reviewed last.</p>\n\
+         <div id=\"app-stacks\" class=\"app\" hidden></div>"
+    );
     stacks(&mut out, report);
+    let _ = writeln!(out, "</section>");
+    view(
+        &mut out,
+        "reach",
+        "Reach map",
+        "The code's end points (models, examples, backends) by crate and directory, with the \
+         ones the selected pull request adds marked + and edits marked ~. The more it reaches, \
+         the more a review has to check.",
+    );
     issues(&mut out, report);
     let _ = writeln!(
         out,
@@ -82,6 +156,79 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         views.script_json()?
     );
     Ok(out)
+}
+
+/// A tab the script draws.
+fn view(out: &mut String, id: &str, name: &str, intro: &str) {
+    let _ = writeln!(
+        out,
+        "<section id=\"{id}\" class=\"tab\">\n<h2>{name}</h2>\n<p class=\"intro\">{intro}</p>\n\
+         <noscript><p>This view needs script; the review order holds the same facts.</p>\
+         </noscript>\n<div id=\"app-{id}\" class=\"app\" hidden></div>\n</section>"
+    );
+}
+
+/// The topics an element is shown under, for the filter.
+fn topics_attr<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    format!(" data-topics=\"{}\"", esc(&names.join(" ")))
+}
+
+fn change_topics(report: &Report, numbers: &[u64]) -> String {
+    topics_attr(
+        numbers
+            .iter()
+            .filter_map(|n| report.change(*n))
+            .flat_map(|c| c.topics.iter().map(|t| t.name.as_str())),
+    )
+}
+
+fn overview(out: &mut String, report: &Report) {
+    let _ = writeln!(
+        out,
+        "<section id=\"overview\" class=\"tab\">\n<h2>Overview</h2>\n<p class=\"intro\">Choose a \
+         topic to see only its work in every tab, or a tab for one view of the whole backlog. A \
+         pull request chosen in one tab stays chosen in the others.</p>\n\
+         <div class=\"columns\">\n<div>\n<h3>Topics</h3>"
+    );
+    let mut topics: Vec<_> = report.topics.iter().collect();
+    topics.sort_by_key(|t| (std::cmp::Reverse(t.changes), std::cmp::Reverse(t.issues)));
+    let most = topics.iter().map(|t| t.changes).max().unwrap_or(0).max(1);
+    let _ = writeln!(
+        out,
+        "<table class=\"topics\">\n<thead><tr><th scope=\"col\">Topic</th>\
+         <th scope=\"col\">Pull requests</th><th scope=\"col\">Issues</th></tr></thead>\n<tbody>"
+    );
+    for topic in &topics {
+        let name = esc(&topic.name);
+        // A bar is at least a pixel wide, so a topic with one change shows
+        // one; a topic only issues have shows none.
+        let bar = if topic.changes > 0 {
+            format!(
+                "<span class=\"bar-fill\" style=\"width: {}px\"></span>",
+                (240 * topic.changes / most).max(1)
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "<tr><th scope=\"row\"><a href=\"#tab=review&amp;topic={name}\" \
+             data-topic=\"{name}\">{name}</a></th><td>{bar}{}</td><td>{}</td></tr>",
+            topic.changes, topic.issues
+        );
+    }
+    let _ = writeln!(
+        out,
+        "<tr class=\"none\"><th scope=\"row\">no topic</th><td>{}</td><td>{}</td></tr>\n\
+         </tbody>\n</table>\n<p class=\"note\">A pull request can have several topics, and has \
+         those of the issues it fixes; an issue counts under its own and its fixes' topics.</p>\n\
+         </div>\n<div>\n<h3>At a glance</h3>",
+        report.no_topic.changes, report.no_topic.issues
+    );
+    summary(out, report);
+    let _ = writeln!(out, "</div>\n</div>\n{LEGEND}\n</section>");
 }
 
 fn summary(out: &mut String, report: &Report) {
@@ -111,7 +258,12 @@ fn summary(out: &mut String, report: &Report) {
             tier => format!("{} {count}", tier.name()),
         })
         .collect();
-    let edges: usize = report.issues.iter().map(|i| i.fixed_by.len()).sum();
+    // A change can fix several issues.
+    let fixing: BTreeSet<u64> = report
+        .issues
+        .iter()
+        .flat_map(|i| i.fixed_by.iter().map(|(number, _)| *number))
+        .collect();
     let inheriting = report
         .changes
         .iter()
@@ -127,14 +279,15 @@ fn summary(out: &mut String, report: &Report) {
         "<ul class=\"summary\">\n\
          <li>Lanes: {}</li>\n\
          <li>Risk: {}</li>\n\
-         <li><a href=\"#issues\">{edges} fixes edges</a> to {} open issues; {inheriting} pull \
-         requests inherit votes</li>\n\
-         <li><a href=\"#stacks\">{} stacks in {} series</a>; <a href=\"#clusters\">{} duplicate \
+         <li><a href=\"#issues\">{} open issues</a> have a fix waiting on merge, in {} pull \
+         requests; {inheriting} pull requests count an issue's votes</li>\n\
+         <li><a href=\"#stacks\">{} stacks in {} series</a>; <a href=\"#duplicates\">{} duplicate \
          pairs in {} clusters</a>; {} overlapping pairs, among {} pull requests compared</li>\n\
          <li>End points: {}</li>\n</ul>",
         lanes.join(", "),
         tiers.join(", "),
         report.issues.len(),
+        fixing.len(),
         report.stacks.len(),
         report.series.len(),
         report.duplicates.len(),
@@ -150,7 +303,6 @@ fn summary(out: &mut String, report: &Report) {
         }
         let _ = writeln!(out, "</ul>");
     }
-    let _ = writeln!(out, "{LEGEND}");
 }
 
 fn lane_table(out: &mut String, report: &Report, lane: Lane) {
@@ -158,7 +310,8 @@ fn lane_table(out: &mut String, report: &Report, lane: Lane) {
     let name = lane.name();
     let _ = writeln!(
         out,
-        "<section id=\"lane-{name}\">\n<h2>{} lane: {}</h2>\n<p>{}</p>",
+        "<section id=\"lane-{name}\" class=\"lane\">\n<h3>{} lane: \
+         <span class=\"shown\">{}</span></h3>\n<p>{}</p>",
         capitalized(name),
         numbers.len(),
         purpose(lane)
@@ -186,11 +339,12 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let repo = &report.repository;
     let _ = write!(
         out,
-        "<tr id=\"pr-{0}\"><td>{1}</td><td><a href=\"{2}\">#{0}</a> {3}",
+        "<tr id=\"pr-{0}\"{4}><td>{1}</td><td><a href=\"{2}\">#{0}</a> {3}",
         change.number,
         change.rank,
         esc(&change.url),
-        esc(&change.title)
+        esc(&change.title),
+        change_topics(report, &[change.number])
     );
     let mut meta = Vec::new();
     if let Some(author) = &change.author {
@@ -206,7 +360,15 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     } else {
         ""
     };
-    let _ = write!(out, "<small>{draft}{}</small></td>", meta.join(", "));
+    let _ = write!(out, "<small>{draft}{}</small>", meta.join(", "));
+    if !change.topics.is_empty() {
+        let _ = write!(
+            out,
+            "<small class=\"topics\">{}</small>",
+            esc(&describe_topics(&change.topics))
+        );
+    }
+    let _ = write!(out, "</td>");
 
     // Types, machines, and what an addition also changes.
     let _ = write!(out, "<td>");
@@ -361,8 +523,8 @@ fn shared_items(overlap: &Overlap) -> String {
 fn clusters(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
-        "<section id=\"clusters\">\n<h2>Clusters: {}</h2>\n<p>Pull requests that look like \
-         the same work: they share commits, close the same issue, add the same item, make the \
+        "<h3>Clusters: <span class=\"shown\">{}</span></h3>\n<p>Pull requests look like the \
+         same work when they share commits, close the same issue, add the same item, make the \
          same change to a file, or have alike titles over a rarely changed item. Within a \
          lane, a cluster's members are listed together.</p>",
         report.clusters.len()
@@ -370,9 +532,10 @@ fn clusters(out: &mut String, report: &Report) {
     for (i, cluster) in report.clusters.iter().enumerate() {
         let _ = writeln!(
             out,
-            "<h3 id=\"cluster-{0}\">Cluster {0}: {1}</h3>\n<ul>",
+            "<div class=\"entry\"{2}>\n<h4 id=\"cluster-{0}\">Cluster {0}: {1}</h4>\n<ul>",
             i + 1,
-            links(cluster)
+            links(cluster),
+            change_topics(report, cluster)
         );
         for number in cluster {
             let _ = writeln!(out, "<li>{}</li>", member(report, *number));
@@ -390,40 +553,45 @@ fn clusters(out: &mut String, report: &Report) {
                 );
             }
         }
-        let _ = writeln!(out, "</ul>");
+        let _ = writeln!(out, "</ul>\n</div>");
     }
-    let _ = writeln!(out, "</section>");
 }
 
 fn stacks(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
-        "<section id=\"stacks\">\n<h2>Stacks: {} in {} series</h2>\n<p>A pull request \
-         stacked on others holds their commits; its size and risk are of its own commits, \
-         and each lane lists its bases before it.</p>",
-        report.stacks.len(),
-        report.series.len()
+        "<h3>Series: <span class=\"shown\">{}</span></h3>\n<p>{} pull requests are stacked on \
+         others, in these series. One stacked on others holds their commits; its size and risk \
+         are of its own commits, and each lane lists its bases before it.</p>",
+        report.series.len(),
+        report.stacks.len()
     );
     for series in &report.series {
-        let _ = writeln!(out, "<h3>Series {}</h3>\n<ul>", links(series));
+        let _ = writeln!(
+            out,
+            "<div class=\"entry\"{}>\n<h4>Series {}</h4>\n<ul>",
+            change_topics(report, series),
+            links(series)
+        );
         for number in series {
-            let mut text = member(report, *number);
-            if let Some(stack) = report.stack(*number) {
-                let _ = write!(text, ": {}", stacked(stack));
-            }
-            let _ = writeln!(out, "<li>{text}</li>");
+            let more = report
+                .stack(*number)
+                .map(|stack| format!("; {}", stacked(stack)))
+                .unwrap_or_default();
+            let _ = writeln!(out, "<li>{}</li>", member_with(report, *number, &more));
         }
-        let _ = writeln!(out, "</ul>");
+        let _ = writeln!(out, "</ul>\n</div>");
     }
-    let _ = writeln!(out, "</section>");
 }
 
 fn issues(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
-        "<section id=\"issues\">\n<h2>Issues fixed: {}</h2>\n<p>Open issues that a pull \
-         request closes, or says it fixes in its title, body or commits; their votes count \
-         for each pull request that fixes them.</p>",
+        "<section id=\"issues\" class=\"tab\">\n<h2>Issues with fixes waiting on merge: \
+         <span class=\"shown\">{}</span></h2>\n<p class=\"intro\">Open issues that an open pull \
+         request closes, or says it fixes in its title, body or commits. An issue's votes are \
+         its thumbs-up; each pull request that fixes it adds them to its own votes, which moves \
+         it up its lane.</p>",
         report.issues.len()
     );
     if report.issues.is_empty() {
@@ -445,12 +613,13 @@ fn issues(out: &mut String, report: &Report) {
             .collect();
         let _ = writeln!(
             out,
-            "<tr id=\"issue-{0}\"><td><a href=\"{1}\">#{0}</a> {2}</td><td>{3}</td><td>{4}</td></tr>",
+            "<tr id=\"issue-{0}\"{5}><td><a href=\"{1}\">#{0}</a> {2}</td><td>{3}</td><td>{4}</td></tr>",
             issue.number,
             esc(&issue.url),
             esc(&issue.title),
             issue.votes,
-            fixed_by.join(", ")
+            fixed_by.join(", "),
+            topics_attr(report.issue_topics(issue))
         );
     }
     let _ = writeln!(out, "</tbody>\n</table></div>\n</section>");
@@ -458,16 +627,21 @@ fn issues(out: &mut String, report: &Report) {
 
 /// A change in a list: link, title, lane and place.
 fn member(report: &Report, number: u64) -> String {
+    member_with(report, number, "")
+}
+
+/// A change in a list, with `more` after its place.
+fn member_with(report: &Report, number: u64, more: &str) -> String {
     match report.change(number) {
         Some(change) => format!(
-            "{} {} <small>{} lane, {}; {} risk</small>",
+            "{} {} <small>{} lane, {}; {} risk{more}</small>",
             link(number),
             esc(&change.title),
             change.lane.name(),
             change.rank,
             change.risk.tier.name()
         ),
-        None => format!("#{number} (not reported)"),
+        None => format!("#{number} (not reported){more}"),
     }
 }
 
@@ -521,7 +695,7 @@ pub(super) fn esc(text: &str) -> String {
     out
 }
 
-const LEGEND: &str = "<details class=\"legend\"><summary>How to read this report</summary>
+const LEGEND: &str = "<details class=\"legend\" open><summary>How to read this report</summary>
 <dl>
 <dt>Lanes and order</dt><dd>High risk goes to the careful lane and low risk to the fast lane;
 the rest is the standard lane. Within a lane, pull requests go by votes per hour of review,
@@ -560,10 +734,50 @@ const STYLE: &str = ":root {
 * { box-sizing: border-box; }
 body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
   font: 14px/1.45 -apple-system, BlinkMacSystemFont, \"Segoe UI\", Helvetica, Arial, sans-serif; }
-header, main { max-width: 1600px; margin: 0 auto; }
-h1 { font-size: 1.5em; margin: 0 0 8px; }
-h2 { font-size: 1.25em; margin: 32px 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
-h3 { font-size: 1em; margin: 20px 0 4px; }
+.masthead, main, .bar > * { max-width: 1600px; margin-left: auto; margin-right: auto; }
+.masthead p { margin: 0 0 8px; color: var(--muted); }
+h1 { font-size: 1.5em; margin: 0 0 4px; }
+h2 { font-size: 1.25em; margin: 20px 0 4px; }
+h3 { font-size: 1.05em; margin: 20px 0 4px; }
+h4 { font-size: 1em; margin: 16px 0 4px; }
+/* The tabs and controls stay at the top. */
+.bar { position: sticky; top: 0; z-index: 10; background: var(--bg); margin: 0 -16px; padding: 0 16px;
+  border-bottom: 1px solid var(--line); }
+nav.tabs { display: flex; flex-wrap: wrap; gap: 2px; }
+nav.tabs a { padding: 8px 14px 6px; color: var(--fg); text-decoration: none; border-bottom: 3px solid transparent; }
+nav.tabs a:hover { background: var(--head); }
+nav.tabs a[aria-current=\"page\"] { border-bottom-color: var(--link); font-weight: 600; }
+.count { display: inline-block; min-width: 1.8em; padding: 0 6px; border-radius: 10px; font-size: 12px;
+  font-weight: 400; text-align: center; color: var(--muted); background: var(--head); border: 1px solid var(--line); }
+#controls { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center; padding: 8px 0; }
+#controls label { display: inline-flex; gap: 6px; align-items: center; }
+#controls select, #controls input { font: inherit; padding: 3px 6px; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; }
+#controls .status { flex-basis: 100%; }
+#controls .status:empty { display: none; }
+#controls .status p { margin: 2px 0; }
+.filtered b { padding: 0 6px; border-radius: 4px; color: var(--bg); background: var(--link); }
+[id] { scroll-margin-top: 140px; }
+.intro { max-width: 90ch; margin-top: 0; }
+.columns { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 48px; align-items: start; }
+@media (max-width: 900px) { .columns { grid-template-columns: minmax(0, 1fr); } }
+.columns .summary { margin-top: 4px; }
+.columns .note { max-width: 36em; }
+.columns .summary li { margin-bottom: 6px; }
+table.topics { width: auto; min-width: 26em; }
+table.topics th, table.topics td { padding: 3px 8px; }
+table.topics th[scope=\"row\"] { position: static; background: none; }
+table.topics th[scope=\"row\"] { font-weight: 400; }
+table.topics td { white-space: nowrap; }
+table.topics tr.none { color: var(--muted); }
+.bar-fill { display: inline-block; height: 10px; margin-right: 8px; border-radius: 2px; background: var(--link);
+  opacity: 0.55; vertical-align: middle; }
+small.topics { color: var(--link); }
+.lane-picker { display: flex; gap: 4px; margin: 8px 0; }
+.lane-picker button { font: inherit; padding: 6px 14px; cursor: pointer; color: var(--fg); background: var(--head);
+  border: 1px solid var(--line); border-radius: 6px; }
+.lane-picker button[aria-selected=\"true\"] { background: var(--bg); border-color: var(--link); font-weight: 600; }
+.entry { border-top: 1px solid var(--line); }
 a { color: var(--link); }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 small { display: block; color: var(--muted); }
@@ -578,13 +792,13 @@ small.note { margin-top: 2px; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { position: sticky; top: 0; background: var(--head); font-weight: 600; }
-td:nth-child(1) { text-align: right; color: var(--muted); }
-td:nth-child(2) { min-width: 18em; }
-td:nth-child(3) { max-width: 16em; }
-td:nth-child(6) { min-width: 13em; }
-td:nth-child(7) { min-width: 8em; }
-td:nth-child(8) { min-width: 18em; }
-tr:target { outline: 2px solid var(--link); }
+.lane td:nth-child(1) { text-align: right; color: var(--muted); }
+.lane td:nth-child(2) { min-width: 18em; }
+.lane td:nth-child(3) { max-width: 16em; }
+.lane td:nth-child(6) { min-width: 13em; }
+.lane td:nth-child(7) { min-width: 8em; }
+.lane td:nth-child(8) { min-width: 18em; }
+tr:target, tr.chosen { outline: 2px solid var(--link); outline-offset: -2px; }
 .tier { white-space: nowrap; font-weight: 600; }
 .tier b { display: inline-block; min-width: 1.5em; text-align: center; border-radius: 4px;
   color: var(--bg); }
@@ -595,13 +809,7 @@ tr:target { outline: 2px solid var(--link); }
 details summary { cursor: pointer; }
 details ul, .evidence { margin: 4px 0; padding-left: 18px; }
 /* The views. */
-.selection { margin: 8px 0; min-height: 2.9em; }
 small.inline { display: inline; }
-.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); }
-.tabs button { font: inherit; padding: 6px 12px; cursor: pointer; color: var(--fg);
-  background: var(--head); border: 1px solid var(--line); border-bottom: none; border-radius: 6px 6px 0 0; }
-.tabs button[aria-selected=\"true\"] { background: var(--bg); font-weight: 600; position: relative; top: 1px; }
-.panel { padding: 4px 0 8px; }
 .note { color: var(--muted); max-width: 100ch; }
 .scrollbox { overflow: auto; max-height: 78vh; position: relative; }
 button.fold, button.link { font: inherit; color: var(--link); background: none; border: none;

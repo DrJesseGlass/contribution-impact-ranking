@@ -697,3 +697,64 @@ untouched examples" and "... 122 untouched models" folded.
   large backend PRs (#3419, #4110) in a cluster and its pairs.
 
 Writing the report still takes about a second from cached facts.
+
+## Topics and tabs (M1 step 9, 2026-11-29)
+
+Topics are tags people filter the report by, from rules in
+`targets/huggingface-candle.toml`. The rules were written against the whole
+open backlog, 467 PRs and 547 issues, then checked by reading what each
+topic caught and what no topic did.
+
+**Labels can't carry them.** Open items have 11 labels between them (5
+`dependencies`, 5 `help wanted`, 1 `bug`), so topics come from types,
+paths, machines, titles and authors. Titles carry intent paths can't: of
+the 104 PRs with no type, nearly all are named for what they do ("Fix flip
+on non-contiguous tensors", "Reject oversized Long1 in pickle reader").
+
+**Issues need `mentions`.** An issue has no files, and the ones about a
+model name it in any spelling: "qwen3: causal_mask ...", "Qwen3 VL forward
+pass ...", "DeBERTa-v2 models fail to run at F16". Matching the base tree's
+model names against a title's words, alone or up to three run together
+with separators dropped, finds them without a list of spellings. Whole
+words only: `vit` is not in "activation", nor `phi` in "graphics".
+Words also part at dashes, as checkpoints are named: of the 547 open
+issues, that finds the model in 8 more ("Mistral-7b ...",
+"mlx-community/gemma-2-2b-it-4bit ...", "MetaVoice-1B: fix degradation
+..."). Parting at `_` as well would find 21 more, but it also made
+`qwen3_5` (Qwen3.5) name Qwen3, which tagged #3837 a model bug; and at a
+dot it would read "llama.cpp" and "mistral.rs", other projects, as
+models. One model is named for a word: "Based" tagged #1844 ("Red Hat based
+distributions") and #1918 ("based off examples") until the rules passed
+over it with `mentions_not`.
+
+**Model requests are narrow.** "support" in a title is mostly support for
+a backend, an op or a dtype ("WebGPU support", "Support Conv3D"). A request
+for a model ends in "support", or says "model support" or "wishlist", and
+names no backend, op or dtype. Of the 107 issues the report holds, all 10
+it tags this way are model requests (#1177 Model Wishlist, #2609 wav2vec2,
+#2799 Siglip2, #3393 Qwen3.5, ...).
+
+**Paths that every op touches are left out.** Adding a dtype or an op
+touches `candle-core/src/quantized/`, so a path rule for quantization
+caught 111 PRs, among them a string-formatting cleanup; by title it is 79.
+
+**Inherited topics.** A PR has the topics of the issues it fixes. On
+Candle that is mostly a fix whose title doesn't say what it fixes:
+#3474, "fix: update broken candle-examples to rubato 2.0 API", is a
+model-bug through the whisper issue it fixes. It can also mislead: #3406,
+which adds a line to the README's list of libraries, says in its body that
+it fixes #3011, a LayerNorm gradient issue, so it is core-training "(from
+#3011)". The page says where each inherited topic came from.
+
+**Counts.** 17 topics; the largest are `tensor-ops` (188 PRs), then
+`gpu-backends` (140). 19 PRs and 3 issues have none: model changes that
+neither add nor fix (`MistralConfig from json`, `Musicgen forward
+implementation`), example fixes (`fix basics example`), and a few helpers.
+
+**The page.** Seven tabs: overview, review order (one lane at a time),
+work graph, duplicates, stacks, reach map, and issues with fixes waiting on
+merge. Filtered to `core-training`, the review order shows 1, 33 and 17 PRs
+in the fast, standard and careful lanes, the graph 9 groups and "... 33
+independent PRs", duplicates 6 of 36 clusters, and issues 11 of 107.
+`index.html` grows from 1.48 MB to 1.73 MB, 169 KB of it each topic's
+graph and tree.

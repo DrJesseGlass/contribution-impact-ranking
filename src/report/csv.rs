@@ -3,7 +3,7 @@
 //! usual spelling (dashes, quotes, the ellipsis) and is `?` otherwise; the
 //! JSON keeps it exactly.
 
-use super::text::{describe_fixes, describe_reach, describe_reasons};
+use super::text::{describe_fixes, describe_reach, describe_reasons, describe_topics};
 use super::{Report, numbered};
 use crate::order::Lane;
 
@@ -18,6 +18,7 @@ const COLUMNS: &[&str] = &[
     "updated_at",
     "types",
     "machines",
+    "topics",
     "reach",
     "tier",
     "lowered",
@@ -67,6 +68,7 @@ pub fn csv(report: &Report) -> String {
                     change.updated_at.to_string(),
                     names.join(", "),
                     change.machines.join(", "),
+                    describe_topics(&change.topics),
                     describe_reach(change),
                     change.risk.tier.name().to_string(),
                     flag(change.risk.lowered),
