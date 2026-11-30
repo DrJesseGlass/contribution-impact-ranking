@@ -46,7 +46,8 @@ defaults:
 env:
   TARGET: targets/huggingface-candle.toml
   # The snapshot and work clone, as `snapshot` and `report` name them, and
-  # when the last snapshot --full ran.
+  # when the last snapshot --full ran. The cache keeps an entry for this
+  # list of paths only, so changing it starts over, once.
   STATE: |
     data/huggingface-candle.sqlite
     data/huggingface-candle.git
