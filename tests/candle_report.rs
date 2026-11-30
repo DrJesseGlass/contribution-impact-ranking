@@ -872,6 +872,21 @@ fn an_issue_is_not_shown_under_another_issues_topic() {
             .topics
             .contains(&"vulkan-wish".to_string())
     );
+    // Its work graph has the one issue too, though #4110 fixes three.
+    let topic = views
+        .topics
+        .iter()
+        .find(|t| t.name == "vulkan-wish")
+        .unwrap();
+    let issues: Vec<u64> = topic
+        .graph
+        .groups
+        .iter()
+        .flat_map(|g| &g.nodes)
+        .filter(|n| n.issue)
+        .map(|n| n.number)
+        .collect();
+    assert_eq!(issues, [1810]);
     // The topics #4110 has of its own still pass to every issue it fixes.
     let issue = report.issues.iter().find(|i| i.number == 3272).unwrap();
     let passed: Vec<&str> = report

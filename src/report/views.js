@@ -120,6 +120,9 @@
   const topicView = () => (state.topic ? V.topics.find((t) => t.name === state.topic) : null);
   const G = () => (topicView() || V).graph;
   const T = () => (topicView() || V).tree;
+  // PRs a lane holds, of the topic: a lane's tree can hold others, stacked
+  // on its PRs.
+  const L = () => (topicView() || V).lanes;
   const inTopic = (n) => !state.topic || pr(n).topics.includes(state.topic);
   const shows = (el) => !state.topic || el.dataset.topics.split(' ').includes(state.topic);
 
@@ -845,14 +848,11 @@
   function treeView() {
     const box = h('div', { class: 'scrollbox tree-box', 'data-scroll': 'tree' });
     for (const root of T()) {
-      const count = countTree(root);
-      box.append(h('h3', {}, capital(root.lane) + ' lane: ' + (state.topic ? count + ' of ' + V.lanes[root.lane] : count)));
+      const all = V.lanes[root.lane];
+      box.append(h('h3', {}, capital(root.lane) + ' lane: ' + (state.topic ? L()[root.lane] + ' of ' + all : all)));
       box.append(h('ul', { class: 'tree', role: 'tree', 'aria-label': root.lane + ' lane' }, treeChildren(root, 'lane-' + root.lane)));
     }
     return [h('p', { class: 'note' }, 'Folds say what they hold; click one to expand it.'), box];
-  }
-  function countTree(node) {
-    return node.children.reduce((a, c) => a + 1 + countTree(c), 0);
   }
   function treeChildren(node, key) {
     const open = state.tree.has(key);

@@ -20,7 +20,7 @@ use crate::model::{Item, ItemKind};
 use crate::order::Lane;
 #[cfg(test)]
 use crate::report::Tally;
-use crate::report::{ChangeReport, Report, Touched};
+use crate::report::{ChangeReport, IssueReport, Report, Touched};
 use crate::scores::Tier;
 
 /// Nodes the folded work graph shows, about one screen.
@@ -58,6 +58,9 @@ pub struct TopicView {
     pub name: String,
     pub changes: usize,
     pub issues: usize,
+    /// How many of its PRs each lane holds. Not those under the lane's
+    /// root in `tree`: a PR stacked on one in another lane sits there.
+    pub lanes: BTreeMap<Lane, usize>,
     pub graph: Graph,
     pub tree: Vec<TreeNode>,
 }
@@ -112,6 +115,7 @@ impl Views {
                         name: count.name.clone(),
                         changes: count.changes,
                         issues: count.issues,
+                        lanes: lanes_of(scope),
                         graph: graph_of(scope),
                         tree: tree_of(scope),
                     }
@@ -250,6 +254,14 @@ pub struct Issue {
 
 /// How many PRs each lane holds, an empty lane too: the report only has
 /// the lanes some PR is in.
+/// How many of a scope's PRs each lane holds.
+fn lanes_of(scope: Scope) -> BTreeMap<Lane, usize> {
+    Lane::ALL
+        .iter()
+        .map(|&lane| (lane, scope.changes().filter(|c| c.lane == lane).count()))
+        .collect()
+}
+
 fn lanes(report: &Report) -> BTreeMap<Lane, usize> {
     Lane::ALL
         .iter()
@@ -356,6 +368,14 @@ impl<'a> Scope<'a> {
             .iter()
             .filter(move |c| topic.is_none_or(|t| c.has_topic(t)))
     }
+
+    /// Whether `issue` is shown: under the topic as the issues tab and the
+    /// counts have it, not merely fixed by a change that is. A change can
+    /// have the topic from one issue it fixes and not the others.
+    fn issue(&self, issue: &IssueReport) -> bool {
+        self.topic
+            .is_none_or(|t| self.report.issue_topics(issue).contains(t))
+    }
 }
 
 /// A change's votes and place, for choosing what stays shown: the most
@@ -393,7 +413,7 @@ fn graph_of(scope: Scope) -> Graph {
             }
         }
     }
-    for issue in &report.issues {
+    for issue in report.issues.iter().filter(|i| scope.issue(i)) {
         for (number, _) in &issue.fixed_by {
             if scope.change(*number).is_none() {
                 continue;
@@ -1704,6 +1724,40 @@ mod tests {
         assert_eq!(tree_of(scope)[1].children[0].children[0].number, Some(3));
         // Unfiltered, 1 is there and 2 is under it.
         assert_eq!(graph(&report).groups[0].nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_topics_lanes_count_its_prs_where_the_tree_puts_them() {
+        // 2, in the fast lane, is stacked on 1, in the careful lane: the
+        // tree puts it under 1, and it is still a fast lane PR.
+        // 3, careful too, is not in the topic.
+        let mut changes = vec![change(1, 0, 0, Tier::High), change(2, 0, 0, Tier::Low)];
+        changes[0].lane = Lane::Careful;
+        changes[1].lane = Lane::Fast;
+        let mut other = change(3, 1, 0, Tier::High);
+        other.lane = Lane::Careful;
+        for c in &mut changes {
+            c.topics = vec![crate::report::TopicTag {
+                name: "t".into(),
+                from: Vec::new(),
+            }];
+        }
+        changes.push(other);
+        let mut report = report(changes, vec![stack(2, &[1])], Vec::new());
+        report.lanes = [(Lane::Fast, vec![2]), (Lane::Careful, vec![1, 3])].into();
+        let scope = Scope {
+            report: &report,
+            topic: Some("t"),
+        };
+        let tree = tree_of(scope);
+        assert_eq!(tree[0].lane, Some(Lane::Fast));
+        assert!(tree[0].children.is_empty());
+        assert_eq!(tree[2].children[0].children[0].number, Some(2));
+        let lanes = lanes_of(scope);
+        assert_eq!(
+            lanes.into_iter().collect::<Vec<_>>(),
+            [(Lane::Fast, 1), (Lane::Standard, 0), (Lane::Careful, 1)]
+        );
     }
 
     #[test]
