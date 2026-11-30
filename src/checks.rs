@@ -2,10 +2,14 @@
 //! usually shouldn't, each with the evidence to put to its author. They are
 //! what a stage 2 comment on the pull request will say.
 //!
-//! - *Fixes a closed issue:* an issue it fixes is closed, so the change
-//!   may no longer be needed, or should name another issue. Only an issue
-//!   the snapshot has can be known to be closed; `snapshot` fetches the
-//!   closed issues that open changes close.
+//! - *Fixes a closed issue:* an issue it claims to fix is closed, so the
+//!   change may no longer be needed, or should name another issue. A claim
+//!   is a closing reference, or a fixing keyword before the number (see
+//!   [`Finder::claims`](crate::fixes::Finder::claims)): a title that only
+//!   names an issue, "Follow-up to #12", claims nothing. Only an issue the
+//!   snapshot has can be known to be closed. `snapshot` fetches the closed
+//!   issues open changes close, but not those only their text names, which
+//!   may be pull requests: on Candle, one closed issue is missed this way.
 //! - *Duplicates an open change* opened before it (see
 //!   [`workgraph::duplicates`](crate::workgraph::duplicates)). The earlier
 //!   one is not flagged: when it was opened, there was nothing to
@@ -105,7 +109,8 @@ pub fn title(name: &str) -> &'static str {
 pub struct Subject<'a> {
     pub item: &'a Item,
     pub classification: &'a Classification,
-    pub fixes: &'a [Fix],
+    /// The issues it claims to fix.
+    pub claims: &'a [Fix],
     pub size: &'a Size,
 }
 
@@ -130,7 +135,7 @@ impl Checker<'_> {
             return Vec::new();
         }
         [
-            fixes_closed(subject.fixes, self.repo, |n| self.issues.get(&n).copied()),
+            fixes_closed(subject.claims, self.repo, |n| self.issues.get(&n).copied()),
             duplicates(subject.item, self.duplicates, |n| {
                 self.changes.get(&n).copied()
             }),
@@ -168,7 +173,7 @@ pub fn fixes_closed<'a>(
 }
 
 /// The open changes `item` duplicates that were opened before it, by
-/// number.
+/// number. Two opened in the same second go by number.
 pub fn duplicates<'a>(
     item: &Item,
     duplicates: &[Duplicate],
@@ -183,7 +188,8 @@ pub fn duplicates<'a>(
         })
         .filter(|&number| {
             change(number).is_some_and(|other| {
-                other.state == ItemState::Open && other.created_at < item.created_at
+                other.state == ItemState::Open
+                    && (other.created_at, other.number) < (item.created_at, item.number)
             })
         })
         .collect();
@@ -223,9 +229,7 @@ pub fn edits_others(
                 adds.push(endpoint.clone());
                 continue;
             }
-            let within = |path: &str| {
-                classifier.endpoint_of(path) == Some((kind.as_str(), endpoint.as_str()))
-            };
+            let within = |path: &str| classifier.endpoint_in(kind, path) == Some(endpoint.as_str());
             let files: Vec<String> = also
                 .iter()
                 .filter(|path| within(path))
@@ -435,6 +439,15 @@ mod tests {
                 earlier: vec![1, 2]
             })
         );
+        // Opened in the same second, the higher number is the later.
+        let twins = [change(5, 3, &[]), change(6, 3, &[])];
+        let lookup = |n: u64| twins.iter().find(|i| i.number == n);
+        let pairs = [pair(5, 6)];
+        assert_eq!(duplicates(&twins[0], &pairs, lookup), None);
+        assert_eq!(
+            duplicates(&twins[1], &pairs, lookup),
+            Some(Check::Duplicates { earlier: vec![5] })
+        );
     }
 
     #[test]
@@ -494,6 +507,35 @@ mod tests {
         // Editing end points without adding one is no addition.
         let edits = change(1, 1, &[("models/gemma/mod.rs", Modified)]);
         assert_eq!(check(&edits), None);
+    }
+
+    #[test]
+    fn an_allowed_edit_counts_for_every_kind_its_end_point_is_of() {
+        // `models/vit` is an end point of both kinds.
+        let config = Config::parse(
+            r#"
+            [repository]
+            owner = "o"
+            name = "n"
+            [endpoints.models]
+            paths = ["models/*"]
+            [endpoints.vision]
+            paths = ["models/vit"]
+            [[types.model-add]]
+            adds = "models"
+            allow_edits = ["models/vit/a.rs"]
+            "#,
+        )
+        .unwrap();
+        let tree = Tree::from_files(["models/vit/a.rs", "models/llama.rs"]);
+        let classifier = Classifier::new(&config, tree).unwrap();
+        let item = change(
+            1,
+            1,
+            &[("models/qwen.rs", Added), ("models/vit/a.rs", Modified)],
+        );
+        let classification = classifier.classify(&item);
+        assert_eq!(edits_others(&classifier, &item, &classification), None);
     }
 
     #[test]
@@ -560,7 +602,7 @@ mod tests {
         let subject = |item| Subject {
             item,
             classification: &classification,
-            fixes: &[],
+            claims: &[],
             size: &large,
         };
         assert!(checker.check(&subject(&closed)).is_empty());

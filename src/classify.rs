@@ -224,6 +224,12 @@ impl Classifier {
             .collect()
     }
 
+    /// The end point of `kind` that `path` falls in.
+    pub fn endpoint_in<'a>(&'a self, kind: &str, path: &'a str) -> Option<&'a str> {
+        let kind = self.kinds.iter().find(|k| k.name == kind)?;
+        kind.matcher.endpoint_of(path)
+    }
+
     /// The first end point `path` falls in, as (kind, end point).
     pub fn endpoint_of<'a>(&'a self, path: &'a str) -> Option<(&'a str, &'a str)> {
         self.kinds.iter().find_map(|kind| {

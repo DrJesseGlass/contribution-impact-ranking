@@ -103,7 +103,8 @@ pub fn csv(report: &Report) -> String {
                     numbered(&duplicates),
                     report.overlaps_of(*number).count().to_string(),
                     checks.join(", "),
-                    evidence.join("; "),
+                    // Evidence holds "; " itself.
+                    evidence.join(" | "),
                     change.additions.to_string(),
                     change.deletions.to_string(),
                 ],

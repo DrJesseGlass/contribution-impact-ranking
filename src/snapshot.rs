@@ -15,7 +15,8 @@
 //! Either way, issues that open changes close but that closed before the
 //! snapshot tracked them are fetched too: the check for a change that
 //! fixes a closed issue needs to know they are closed. Once stored, they
-//! are tracked like the rest.
+//! are tracked like the rest. One GitHub no longer has is asked for again
+//! on the next run, as nothing records it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +44,8 @@ pub struct Synced {
     /// Items listed that are not open and were never tracked, so neither
     /// fetched nor stored.
     pub skipped: usize,
-    /// Closed issues fetched because an open change closes them.
+    /// Closed issues fetched because an open change closes them. They are
+    /// not counted as added.
     pub closed_fixed: usize,
     /// Open items in the snapshot afterwards.
     pub open: u64,
@@ -139,8 +141,12 @@ fn sync_kind<T: Transport>(
                 .into_iter()
                 .filter(|item| item.kind == ItemKind::Issue);
             for item in issues {
-                tally(&mut synced, &known, &item);
-                synced.closed_fixed += 1;
+                // Open by now, it is new like any other.
+                if item.state == ItemState::Open {
+                    tally(&mut synced, &known, &item);
+                } else {
+                    synced.closed_fixed += 1;
+                }
                 keep.push(item);
             }
         }
@@ -255,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             (synced[1].added, synced[1].closed_fixed, synced[1].open),
-            (2, 1, 1)
+            (1, 1, 1)
         );
         assert_eq!(state(&store, 2168), Some(ItemState::Closed));
         assert_eq!(

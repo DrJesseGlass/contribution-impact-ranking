@@ -309,17 +309,26 @@ fn summary(out: &mut String, report: &Report) {
             format!("<a href=\"#check-{name}\">{}</a> {n}", checks::title(name))
         })
         .collect();
-    let breaking = report
-        .changes
-        .iter()
-        .filter(|c| !c.checks.is_empty())
-        .count();
+    // The tab's badge counts checks broken; a pull request can break
+    // several.
+    let breaking = counted(
+        report
+            .changes
+            .iter()
+            .filter(|c| !c.checks.is_empty())
+            .count(),
+        "pull request",
+    );
+    let broken_all = counted(
+        report.changes.iter().map(|c| c.checks.len()).sum(),
+        "principle check",
+    );
     let _ = writeln!(
         out,
         "<ul class=\"summary\">\n\
          <li>Lanes: {}</li>\n\
          <li>Risk: {}</li>\n\
-         <li><a href=\"#checks\">{breaking} pull requests break a principle check</a>: {}</li>\n\
+         <li><a href=\"#checks\">{broken_all} broken</a> by {breaking}: {}</li>\n\
          <li><a href=\"#issues\">{} open issues</a> ({} problems) have a fix waiting on merge, \
          in {} pull requests; {inheriting} pull requests count an issue's votes</li>\n\
          <li><a href=\"#dependencies\">{} dependencies bumped</a>, {} of them by several pull \
@@ -645,7 +654,7 @@ fn stacks(out: &mut String, report: &Report) {
 }
 
 /// What each check asks, and why.
-fn principle(name: &str) -> &'static str {
+fn principle(report: &Report, name: &str) -> String {
     match name {
         "fixes-closed" => {
             "An issue it says it fixes is closed: it may no longer be needed, or should name the \
@@ -662,12 +671,16 @@ fn principle(name: &str) -> &'static str {
              are a pull request of their own."
         }
         "too-large" => {
-            "It has more effective lines than one review covers: reviewers find fewer defects \
-             past about 400 lines, or an hour, at a time. A stacked pull request counts its own \
-             commits."
+            return format!(
+                "It has more effective lines than one review covers, {:.0} here: reviewers find \
+                 fewer defects past 200 to 400 lines at a time. A stacked pull request counts its \
+                 own commits.",
+                report.one_review
+            );
         }
         _ => "",
     }
+    .to_string()
 }
 
 /// The principle checks: each with the pull requests that break it, in
@@ -697,7 +710,7 @@ fn principles(out: &mut String, report: &Report) {
              </h3>\n<p>{}</p>",
             capitalized(checks::title(name)),
             breaking.len(),
-            principle(name)
+            principle(report, name)
         );
         if !breaking.is_empty() {
             let _ = writeln!(out, "<ul class=\"checked\">");

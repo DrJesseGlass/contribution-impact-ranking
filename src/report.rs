@@ -72,6 +72,8 @@ pub struct Report {
     pub lanes: BTreeMap<Lane, Vec<u64>>,
     /// What couldn't be found out, one line each.
     pub warnings: Vec<String>,
+    /// Effective lines one review covers, for the size check.
+    pub one_review: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -468,10 +470,11 @@ impl Report {
             let change = item.change.as_ref();
             let (bumps, beyond_manifests) = bumps_of(current);
             let size = scorer.size(&own);
+            let claims = finder.claims(item, |number| issues.contains_key(&number));
             let checks = checker.check(&Subject {
                 item,
                 classification: &classification,
-                fixes: &fixes,
+                claims: &claims,
                 size: &size,
             });
             reports.push(ChangeReport {
@@ -616,6 +619,7 @@ impl Report {
             clusters,
             lanes,
             warnings: warnings(gathered, inputs.rev),
+            one_review: scorer.one_review(),
         };
         report.count_topics(topics);
         report

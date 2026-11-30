@@ -11,6 +11,7 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixes::How;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::local::Gathered;
+use contribution_impact_ranking::model::Item;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
@@ -19,6 +20,11 @@ use contribution_impact_ranking::views::Views;
 
 /// The report of every open pull request in the fixtures, and its views.
 fn built() -> (Report, Views) {
+    built_with(|_| {})
+}
+
+/// As [`built`], with the fixture's items changed by `change` first.
+fn built_with(change: impl FnOnce(&mut [Item])) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::load(&root.join("targets/huggingface-candle.toml")).unwrap();
     let listing =
@@ -27,7 +33,8 @@ fn built() -> (Report, Views) {
     let classifier = Classifier::new(&config, tree).unwrap();
     let scorer = Scorer::new(&config).unwrap();
     let topics = Topics::new(&config, &classifier).unwrap();
-    let items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    let mut items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    change(&mut items.items);
     let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
     let gathered = Gathered {
         facts: git.facts,
@@ -192,6 +199,19 @@ fn three_open_fixes_of_a_closed_issue_and_only_the_first_is_no_duplicate() {
 }
 
 #[test]
+fn a_title_that_only_names_a_closed_issue_claims_nothing() {
+    let titled = |title: &'static str| {
+        let (report, _) = built_with(|items| {
+            let item = items.iter_mut().find(|i| i.number == 3666).unwrap();
+            item.title = title.into();
+        });
+        check(&report, 3666, "fixes-closed").is_some()
+    };
+    assert!(!titled("Follow-up to #3582: fused CPU neox RoPE"));
+    assert!(titled("Fix #3582 in the fused CPU neox RoPE"));
+}
+
+#[test]
 fn the_first_of_a_cluster_duplicates_nothing() {
     let report = report();
     let earlier = |number| match check(&report, number, "duplicates") {
@@ -267,6 +287,11 @@ fn every_format_shows_the_checks_with_their_evidence() {
          causal_mask shaped (b, 1, tgt, tgt) from a b-independent buffer &#x2192; wrong output \
          for batch size &gt; 1, closed 2026-07-30 as completed, after this was opened"
     ));
+    // The size check's text says the limit the target sets.
+    let mut limited = built().0;
+    limited.one_review = 250.0;
+    let page = report::html(&limited, &views).unwrap();
+    assert!(page.contains("than one review covers, 250 here: "));
     // The nav counts every check broken.
     assert!(html.contains("<a href=\"#checks\">Checks <span class=\"count\">38</span></a>"));
     // Each row lists its checks.
@@ -287,7 +312,7 @@ fn every_format_shows_the_checks_with_their_evidence() {
     assert!(!row(&html, 3666).contains("class=\"checks\""));
     // The overview counts them.
     assert!(html.contains(
-        "<li><a href=\"#checks\">27 pull requests break a principle check</a>: \
+        "<li><a href=\"#checks\">38 principle checks broken</a> by 27 pull requests: \
          <a href=\"#check-fixes-closed\">fixes a closed issue</a> 3, "
     ));
 
@@ -314,6 +339,11 @@ fn every_format_shows_the_checks_with_their_evidence() {
         "{line}"
     );
     assert_eq!(column("check_evidence"), column("checks") + 1);
+    // Checks are kept apart by a separator their evidence doesn't use.
+    assert!(
+        line.contains(" was opened | duplicates an open pull request: #3610 ("),
+        "{line}"
+    );
 
     // An issue closed before the pull request was opened says so.
     let mut later = report;

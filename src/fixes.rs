@@ -113,6 +113,19 @@ impl Finder {
     /// `is_issue` says the number is an issue of this repository; closing
     /// references from the source always count.
     pub fn fixes(&self, item: &Item, is_issue: impl Fn(u64) -> bool) -> Vec<Fix> {
+        self.found(item, is_issue, true)
+    }
+
+    /// Like [`Finder::fixes`], but only what `item` claims to fix: an
+    /// issue its title names counts only after a fixing keyword, as in its
+    /// body. "Follow-up to #12" names #12 without claiming to fix it.
+    pub fn claims(&self, item: &Item, is_issue: impl Fn(u64) -> bool) -> Vec<Fix> {
+        self.found(item, is_issue, false)
+    }
+
+    /// The issues `item` fixes, any issue its title names counting with
+    /// `bare_titles`.
+    fn found(&self, item: &Item, is_issue: impl Fn(u64) -> bool, bare_titles: bool) -> Vec<Fix> {
         let mut found: BTreeMap<ItemRef, How> = BTreeMap::new();
         let mut add = |issue: ItemRef, how: How| {
             let kept = found.entry(issue).or_insert(how);
@@ -139,7 +152,7 @@ impl Finder {
         }
         for (how, text) in texts {
             let numbers = match how {
-                How::Title => self.references(text).map(|(_, _, n)| n).collect(),
+                How::Title if bare_titles => self.references(text).map(|(_, _, n)| n).collect(),
                 _ => self.fixed_in(text, how == How::Body),
             };
             for number in numbers {
@@ -338,6 +351,25 @@ mod tests {
             .into_iter()
             .map(|(n, _)| n)
             .collect()
+    }
+
+    #[test]
+    fn a_claim_needs_a_keyword_in_the_title_too() {
+        let claimed = |item: &Item| -> Vec<(u64, How)> {
+            Finder::new("o/n")
+                .claims(item, |n| n < 90)
+                .into_iter()
+                .map(|fix| (fix.issue.number, fix.how))
+                .collect()
+        };
+        let follow_up = item("Follow-up to #12: handle the empty case", "", &[], &[]);
+        assert_eq!(fixed(&follow_up), [(12, How::Title)]);
+        assert!(claimed(&follow_up).is_empty());
+        let fix = item("Fix the causal mask (#12)", "", &[], &[]);
+        assert_eq!(claimed(&fix), [(12, How::Title)]);
+        // A claim in the body still counts when the title only names it.
+        let named = item("Follow-up to #12", "Fixes #12.", &[], &[]);
+        assert_eq!(claimed(&named), [(12, How::Body)]);
     }
 
     #[test]
