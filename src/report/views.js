@@ -124,16 +124,21 @@
   // on its PRs.
   const L = () => (topicView() || V).lanes;
   const inTopic = (n) => !state.topic || pr(n).topics.includes(state.topic);
-  const shows = (el) => !state.topic || el.dataset.topics.split(' ').includes(state.topic);
+  const has = (topics) => !state.topic || topics.split(' ').includes(state.topic);
+  const shows = (el) => has(el.dataset.topics);
+  // An entry counts as one, and a problem as its issues of the topic.
+  const weight = (el) => {
+    const issues = el.querySelectorAll('[data-issue-topics]');
+    return issues.length ? [...issues].filter((p) => has(p.dataset.issueTopics)).length : 1;
+  };
 
   function filter() {
     for (const el of tagged) el.hidden = !shows(el);
     for (const c of counted) {
       const where = c.closest('nav') ? document.getElementById(c.parentNode.hash.slice(1)) : c.closest('section');
-      // An entry can count for several: a problem, for its issues.
       const n = [...where.querySelectorAll('[data-topics]')]
         .filter((el) => !el.hidden)
-        .reduce((sum, el) => sum + Number(el.dataset.weight || 1), 0);
+        .reduce((sum, el) => sum + weight(el), 0);
       c.textContent = state.topic && !c.closest('nav') ? n + ' of ' + c.dataset.total : String(n);
     }
   }

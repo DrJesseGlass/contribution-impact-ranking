@@ -547,12 +547,17 @@ impl WorkClone {
         rev: &str,
         files: &mut [FileFacts],
     ) -> Result<()> {
+        // Paths that can't be asked for by name are passed over, as Rust
+        // files are, rather than failing the change's facts.
+        let readable = |path: &str| !path.contains(['\n', '\u{fffd}']);
         let manifests: Vec<usize> = files
             .iter()
             .enumerate()
             .filter(|(_, file)| {
                 let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-                name == "Cargo.toml" && !file.path.contains(['\n', '\u{fffd}'])
+                name == "Cargo.toml"
+                    && readable(&file.path)
+                    && file.old_path.as_deref().is_none_or(readable)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1559,6 +1564,63 @@ pub fn gone() {}
         }
         let tree = tree_at(&root, &head).unwrap();
         assert!(tree.entries().any(|path| path == "caf\u{fffd}.txt"));
+    }
+
+    #[test]
+    fn a_manifest_moved_from_a_path_holding_a_newline_keeps_the_facts() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", "a\n");
+        let first = commit(&root, "first");
+        // A crate in `new\nline/`, moved to `crate/`: built directly, as
+        // macOS won't create such a directory.
+        let manifest = git_with_input(
+            &root,
+            &["hash-object", "-w", "--stdin"],
+            b"[package]\nname = \"x\"\n[dependencies]\nrand = \"0.8\"\n",
+        );
+        let sub = git_with_input(
+            &root,
+            &["mktree", "-z"],
+            format!("100644 blob {manifest}\tCargo.toml\0").as_bytes(),
+        );
+        let tree = |name: &[u8]| {
+            let mut listing = git(&root, &["ls-tree", "-z", &first]).into_bytes();
+            listing.extend_from_slice(format!("040000 tree {sub}\t").as_bytes());
+            listing.extend_from_slice(name);
+            listing.push(0);
+            git_with_input(&root, &["mktree", "-z"], &listing)
+        };
+        let base = git(
+            &root,
+            &[
+                "commit-tree",
+                &tree(b"new\nline"),
+                "-p",
+                &first,
+                "-m",
+                "base",
+            ],
+        );
+        let head = git(
+            &root,
+            &["commit-tree", &tree(b"crate"), "-p", &base, "-m", "move"],
+        );
+        git(&root, &["update-ref", "refs/heads/main", &base]);
+        git(&root, &["update-ref", "refs/heads/pr", &head]);
+
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &base).unwrap().unwrap();
+        let file = facts
+            .files
+            .iter()
+            .find(|f| f.path == "crate/Cargo.toml")
+            .unwrap();
+        assert_eq!(file.old_path.as_deref(), Some("new\nline/Cargo.toml"));
+        assert!(file.bumps.is_empty());
     }
 
     #[test]

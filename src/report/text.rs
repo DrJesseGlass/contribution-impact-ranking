@@ -176,16 +176,27 @@ pub fn text(report: &Report) -> String {
     line(
         &mut out,
         &format!(
-            "problems: {} issues are {} problems; {several} pull requests solve more than one",
+            "problems: {} issue{} in {} problem{}; {several} pull request{} {} more than one",
             report.issues.len(),
-            report.problems.len()
+            plural(report.issues.len()),
+            report.problems.len(),
+            plural(report.problems.len()),
+            plural(several),
+            if several == 1 { "solves" } else { "solve" }
         ),
     );
     let conflicting: Vec<String> = report
         .bumped
         .iter()
         .filter(|b| b.changes.len() > 1)
-        .map(|b| format!("{} ({})", b.name, numbered(&b.changes)))
+        .map(|b| {
+            let conflict = match b.conflicts.len() {
+                0 => "no conflict".to_string(),
+                1 => "conflict in 1 manifest".to_string(),
+                n => format!("conflict in {n} manifests"),
+            };
+            format!("{} ({}; {conflict})", b.name, numbered(&b.changes))
+        })
         .collect();
     if !conflicting.is_empty() {
         line(

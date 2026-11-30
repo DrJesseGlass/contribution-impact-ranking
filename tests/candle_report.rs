@@ -75,7 +75,7 @@ fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
 /// The problem that holds issue `number` in the HTML: its `<tbody>`.
 fn problem_of(html: &str, number: u64) -> &str {
     let at = html
-        .find(&format!("<p id=\"issue-{number}\">"))
+        .find(&format!("<p id=\"issue-{number}\" "))
         .unwrap_or_else(|| panic!("no issue #{number}"));
     let start = html[..at].rfind("<tbody class=\"problem\"").unwrap();
     let end = at + html[at..].find("</tbody>").unwrap();
@@ -1006,7 +1006,20 @@ fn issues_that_are_one_problem_are_grouped() {
         .collect();
     assert!(in_order.windows(2).all(|w| w[0] >= w[1]), "{in_order:?}");
     let shown = problem_of(&html, 3272);
-    assert!(shown.contains("data-weight=\"3\""));
+    // Each issue says its topics, so that a problem counts as its issues
+    // of the topic chosen.
+    for number in [1810, 3272, 3985] {
+        let issue = report.issues.iter().find(|i| i.number == number).unwrap();
+        let topics: Vec<&str> = report.issue_topics(issue).into_iter().collect();
+        assert!(
+            shown.contains(&format!(
+                "<p id=\"issue-{number}\" data-issue-topics=\"{}\">",
+                topics.join(" ")
+            )),
+            "#{number}"
+        );
+    }
+    assert!(!shown.contains("data-weight"));
     assert!(shown.contains("their titles name \"vulkan\""));
     assert!(shown.contains("fixes 3 issues of this one problem"));
     // More thumbs-up move a problem up: #3515, with 50, comes first.
@@ -1023,9 +1036,24 @@ fn issues_that_are_one_problem_are_grouped() {
             .unwrap()
             .starts_with("3515\"")
     );
+    // A fix of two problems that fixes several issues of one says both.
+    let wgpu = report.issues.iter_mut().find(|i| i.number == 344).unwrap();
+    wgpu.fixed_by
+        .push((4110, contribution_impact_ranking::fixes::How::Body));
+    let html = report::html(&report, &views).unwrap();
+    let vulkan = problem_of(&html, 1810);
+    let fix = &vulkan[vulkan.find("#pr-4110").unwrap()..];
+    let note = &fix[..fix.find("</small>").unwrap()];
+    assert!(
+        note.ends_with(
+            "solves 2 problems: this one and <a href=\"#issue-344\">#344</a>; fixes 3 issues of \
+             this one problem"
+        ),
+        "{note}"
+    );
     let text = report::text(&report);
     assert!(text.contains(&format!(
-        "problems: {} issues are {} problems; 0 pull requests solve more than one",
+        "problems: {} issues in {} problems; 1 pull request solves more than one",
         report.issues.len(),
         report.problems.len()
     )));
@@ -1072,12 +1100,53 @@ fn bumps_of_the_same_dependency_are_one_group() {
         report.change(4137).unwrap().beyond_manifests
     )));
     assert!(row_of(4036).contains("2 to 3 <small>in 2 manifests; main has 2</small>"));
+    // Both bump it in the same two manifests, so they conflict.
+    assert_eq!(
+        report.bumped[0].conflicts,
+        [
+            "candle-examples/Cargo.toml",
+            "candle-wasm-examples/chat-template/Cargo.toml"
+        ]
+    );
+    assert!(entry.contains(
+        "<p class=\"note\">They conflict: more than one bumps it in \
+         <code>candle-examples/Cargo.toml</code>, \
+         <code>candle-wasm-examples/chat-template/Cargo.toml</code>.</p>"
+    ));
     // Each part of the tab counts its own.
     assert!(html.contains("Bumped by several pull requests: <span class=\"shown\">"));
     let text = report::text(&report);
     assert!(
-        text.contains("bumped by several: minijinja (#4036, #4137)"),
+        text.contains("bumped by several: minijinja (#4036, #4137; conflict in 2 manifests)"),
         "{text}"
     );
     assert!(report::csv(&report).contains("minijinja 2 to 3 in 2 manifests (main has 2)"));
+}
+
+#[test]
+fn bumps_in_different_manifests_are_said_not_to_conflict() {
+    let (mut report, views) = views();
+    report.bumped[0].conflicts.clear();
+    let html = report::html(&report, &views).unwrap();
+    let entry = part(&html, "<h4 id=\"dep-minijinja\">minijinja</h4>");
+    assert!(
+        entry.contains("<p class=\"note\">No conflict: each bumps it in a different manifest.</p>")
+    );
+    assert!(report::text(&report).contains("minijinja (#4036, #4137; no conflict)"));
+}
+
+#[test]
+fn one_issue_is_one_problem() {
+    let (mut report, views) = views();
+    report.issues.retain(|i| i.number == 344);
+    report.issues[0].problem = 0;
+    report.problems = vec![contribution_impact_ranking::problems::Problem {
+        issues: vec![344],
+        words: Vec::new(),
+    }];
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains(
+        "<p>In all, 1 issue is 1 problem, which 1 pull request fixes; 0 solve more than one \
+         problem.</p>"
+    ));
 }

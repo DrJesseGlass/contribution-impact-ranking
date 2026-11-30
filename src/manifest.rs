@@ -22,12 +22,16 @@ pub struct Bump {
     pub now: Option<String>,
 }
 
+/// A dependency's crate and the version required of it.
+type Requirement = (String, String);
+
 /// Each dependency `text` requires a version of, by the table it is listed
-/// in and the crate's name: `("dependencies", "rand")`,
-/// `("workspace.dependencies", "half")`. A dependency on a path, a git
-/// repository or the workspace's version has none. `None` if `text` isn't
-/// TOML.
-pub fn requirements(text: &str) -> Option<BTreeMap<(String, String), String>> {
+/// in and its key there, with its crate's name, which `package` gives when
+/// the key renames it: `("dependencies", "rand")` is `("rand", "0.9")`,
+/// and `("dependencies", "rand08")` can be `("rand", "0.8")`. A dependency
+/// on a path, a git repository or the workspace's version has none. `None`
+/// if `text` isn't TOML.
+pub fn requirements(text: &str) -> Option<BTreeMap<(String, String), Requirement>> {
     let manifest: toml::Table = text.parse().ok()?;
     let mut out = BTreeMap::new();
     let mut read = |table: Option<&toml::Value>, at: String| {
@@ -46,7 +50,10 @@ pub fn requirements(text: &str) -> Option<BTreeMap<(String, String), String>> {
                 _ => (key.as_str(), None),
             };
             if let Some(version) = version {
-                out.insert((at.clone(), name.to_string()), version.to_string());
+                out.insert(
+                    (at.clone(), key.clone()),
+                    (name.to_string(), version.to_string()),
+                );
             }
         }
     };
@@ -79,20 +86,19 @@ pub fn bumps(before: &str, after: &str, now: Option<&str>) -> Option<Vec<Bump>> 
     let now = now.and_then(requirements).unwrap_or_default();
     let mut bumps: Vec<Bump> = after
         .iter()
-        .filter_map(|(key, to)| {
-            let from = before.get(key).filter(|from| *from != to)?;
+        .filter_map(|(key, (name, to))| {
+            let (_, from) = before
+                .get(key)
+                .filter(|(was, from)| was == name && from != to)?;
             Some(Bump {
-                name: key.1.clone(),
+                name: name.clone(),
                 from: from.clone(),
                 to: to.clone(),
                 now: now
                     .get(key)
-                    .or_else(|| {
-                        now.iter()
-                            .find(|((_, name), _)| *name == key.1)
-                            .map(|(_, version)| version)
-                    })
-                    .cloned(),
+                    .filter(|(listed, _)| listed == name)
+                    .or_else(|| now.values().find(|(listed, _)| listed == name))
+                    .map(|(_, version)| version.clone()),
             })
         })
         .collect();
@@ -129,20 +135,22 @@ mod tests {
             "#,
         )
         .unwrap();
-        let found: Vec<(&str, &str, &str)> = found
+        let found: Vec<(&str, &str, &str, &str)> = found
             .iter()
-            .map(|((at, name), version)| (at.as_str(), name.as_str(), version.as_str()))
+            .map(|((at, key), (name, version))| {
+                (at.as_str(), key.as_str(), name.as_str(), version.as_str())
+            })
             .collect();
         assert_eq!(
             found,
             [
-                ("dependencies", "candle-core", "0.9"),
-                ("dependencies", "half", "2.5"),
-                ("dependencies", "rand", "0.9"),
-                ("dependencies", "serde", "1"),
-                ("dev-dependencies", "criterion", "0.5"),
-                ("target.cfg(unix).dependencies", "libc", "0.2"),
-                ("workspace.dependencies", "cudarc", "0.19.8"),
+                ("dependencies", "core", "candle-core", "0.9"),
+                ("dependencies", "half", "half", "2.5"),
+                ("dependencies", "rand", "rand", "0.9"),
+                ("dependencies", "serde", "serde", "1"),
+                ("dev-dependencies", "criterion", "criterion", "0.5"),
+                ("target.cfg(unix).dependencies", "libc", "libc", "0.2"),
+                ("workspace.dependencies", "cudarc", "cudarc", "0.19.8"),
             ]
         );
         assert!(requirements("[dependencies\nrand = 1").is_none());
@@ -170,5 +178,36 @@ mod tests {
         assert_eq!(bumps(before, after, None).unwrap()[0].now, None);
         assert_eq!(bumps(before, before, None).unwrap(), []);
         assert!(bumps(before, "not toml [", None).is_none());
+    }
+
+    #[test]
+    fn a_crate_listed_twice_under_two_keys_has_each_bump() {
+        // rand 0.8 under its own name, and 0.9 renamed: bumping the first
+        // is a bump, though the renamed key sorts after it.
+        let before = "[dependencies]\nrand = \"0.8\"\n\
+                      rand09 = { package = \"rand\", version = \"0.9\" }\n";
+        let after = "[dependencies]\nrand = \"0.8.5\"\n\
+                     rand09 = { package = \"rand\", version = \"0.9\" }\n";
+        let found = bumps(before, after, Some(before)).unwrap();
+        assert_eq!(
+            found,
+            [Bump {
+                name: "rand".into(),
+                from: "0.8".into(),
+                to: "0.8.5".into(),
+                now: Some("0.8".into()),
+            }]
+        );
+        // Main's version is the crate's, not another's under its key.
+        let now = "[dependencies]\nrand = { package = \"fastrand\", version = \"2\" }\n\
+                   rand09 = { package = \"rand\", version = \"0.9\" }\n";
+        assert_eq!(
+            bumps(before, after, Some(now)).unwrap()[0].now.as_deref(),
+            Some("0.9")
+        );
+        // A key that comes to name another crate is no bump of either.
+        let moved = "[dependencies]\nrand = { package = \"fastrand\", version = \"2\" }\n\
+                     rand09 = { package = \"rand\", version = \"0.9\" }\n";
+        assert_eq!(bumps(before, moved, None).unwrap(), []);
     }
 }

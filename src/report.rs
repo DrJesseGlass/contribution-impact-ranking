@@ -127,13 +127,16 @@ pub struct BumpReport {
     pub manifests: Vec<String>,
 }
 
-/// The changes that bump one dependency: two or more conflict, as each
-/// changes the same lines.
+/// The changes that bump one dependency. Two that bump it in the same
+/// manifest conflict, as each changes the same line; in different
+/// manifests they don't, though the versions may need to agree.
 #[derive(Debug, Serialize)]
 pub struct Bumped {
     pub name: String,
     /// In review order: by lane, then place.
     pub changes: Vec<u64>,
+    /// The manifests that more than one of them bumps it in.
+    pub conflicts: Vec<String>,
 }
 
 impl ChangeReport {
@@ -282,14 +285,36 @@ fn bumped(changes: &[ChangeReport]) -> Vec<Bumped> {
         .into_iter()
         .map(|(name, mut changes)| {
             changes.sort_by_key(|c| (c.lane, c.rank));
+            let manifests = changes.iter().map(|c| {
+                c.bumps
+                    .iter()
+                    .filter(|b| b.name == name)
+                    .flat_map(|b| b.manifests.iter().map(String::as_str))
+                    .collect::<BTreeSet<&str>>()
+            });
             Bumped {
                 name: name.to_string(),
                 changes: changes.iter().map(|c| c.number).collect(),
+                conflicts: shared(manifests),
             }
         })
         .collect();
     bumped.sort_by_key(|b| std::cmp::Reverse(b.changes.len()));
     bumped
+}
+
+/// The manifests in more than one of `each`.
+fn shared<'a>(each: impl IntoIterator<Item = BTreeSet<&'a str>>) -> Vec<String> {
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for manifests in each {
+        for manifest in manifests {
+            *seen.entry(manifest).or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(manifest, _)| manifest.to_string())
+        .collect()
 }
 
 /// The changes whose facts a report needs: every open one, since edges
@@ -726,4 +751,25 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
 pub fn numbered(numbers: &[u64]) -> String {
     let all: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
     all.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bumps_conflict_only_in_a_manifest_they_share() {
+        let set =
+            |manifests: &[&'static str]| manifests.iter().copied().collect::<BTreeSet<&str>>();
+        // Two bumps of rand in different manifests can both merge.
+        assert!(shared([set(&["Cargo.toml"]), set(&["candle-nn/Cargo.toml"])]).is_empty());
+        assert_eq!(
+            shared([
+                set(&["a/Cargo.toml", "b/Cargo.toml"]),
+                set(&["b/Cargo.toml"]),
+                set(&["c/Cargo.toml"]),
+            ]),
+            ["b/Cargo.toml"]
+        );
+    }
 }

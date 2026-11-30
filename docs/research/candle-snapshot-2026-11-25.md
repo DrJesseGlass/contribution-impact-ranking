@@ -783,16 +783,18 @@ puts them side by side.
 
 **Dependency bumps.** 15 open PRs change a dependency's required version
 in a Cargo manifest, 23 dependencies in all; 5 are Dependabot's. Six
-dependencies are bumped by more than one PR, and each such pair conflicts:
+dependencies are bumped by more than one PR. Four of those pairs conflict,
+bumping it in the same manifest; rand's and web-sys's are in different
+manifests, so both of each pair can merge:
 
-| Dependency | PRs | Main now |
-|---|---|---|
-| minijinja | #4036 (Dependabot, manifests only), #4137 (2 more files) | 2: both still needed |
-| cudarc | #3083 (0.16.3 to 0.17.3), #3895 (0.19.8 to 0.19.9) | 0.19.10: past both |
-| getrandom | #2857, #3379 (0.2 to 0.3) | 0.2; 0.3 already in `candle-wasm-tests` |
-| rand | #4166 (Dependabot, 0.9.0 to 0.10.4), #2838 (0.8.5 to 0.9.0) | 0.9.0 in one manifest, 0.9.2 in another |
-| rubato | #2838 (0.15.0 to 0.16.1), #3474 (1 to 2) | 5: past both |
-| web-sys | #4085 (Dependabot, =0.3.104 to =0.3.107), #3379 (0.3.70 to 0.3.74) | as before: both still needed |
+| Dependency | PRs | Conflict in | Main now |
+|---|---|---|---|
+| minijinja | #4036 (Dependabot, manifests only), #4137 (2 more files) | `candle-examples`, `chat-template` | 2: both still needed |
+| cudarc | #3083 (0.16.3 to 0.17.3), #3895 (0.19.8 to 0.19.9) | the workspace's | 0.19.10: past both |
+| getrandom | #2857, #3379 (0.2 to 0.3) | `candle-wasm-examples/bert` | 0.2; 0.3 already in `candle-wasm-tests` |
+| rubato | #2838 (0.15.0 to 0.16.1), #3474 (1 to 2) | `candle-examples` | 5: past both |
+| rand | #4166 (Dependabot, 0.9.0 to 0.10.4), #2838 (0.8.5 to 0.9.0) | none | 0.9.0 in one manifest, 0.9.2 in another |
+| web-sys | #4085 (Dependabot, =0.3.104 to =0.3.107), #3379 (0.3.70 to 0.3.74) | none | as before: both still needed |
 
 #2838, "Refresh cargo dependencies", bumps 14 dependencies, and main has
 since caught up with or passed 12 of them; of the others, main requires

@@ -6,7 +6,9 @@
 //! word that is rare among the open issues' titles: "Vulkan support" and
 //! "Vulkan accelerator backend" share `vulkan`, which three titles of 547
 //! hold. A common word ("cuda", "support") only says two issues are in the
-//! same area, and a fix can close issues that are not one problem.
+//! same area, and a fix can close issues that are not one problem. Among
+//! few titles counts can't tell a common word from a rare one, so the
+//! words any issue's title might use ("the", "fails", "error") never are.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +18,15 @@ use serde::Serialize;
 const RARE_ONE_IN: usize = 100;
 /// ...or at most this many, among few titles.
 const RARE_AT_LEAST: usize = 3;
+
+/// Words any issue's title might use, whatever it is about: never rare.
+const COMMON: &[&str] = &[
+    "a", "add", "an", "and", "are", "as", "at", "be", "bug", "but", "by", "can", "cannot", "crash",
+    "crashes", "doesn", "does", "don", "error", "errors", "fail", "failed", "fails", "failure",
+    "feature", "fix", "for", "from", "how", "if", "in", "into", "is", "issue", "it", "its", "new",
+    "no", "not", "of", "on", "or", "panic", "panics", "request", "support", "t", "the", "to",
+    "use", "using", "when", "with", "without", "work", "working", "works", "wrong",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
@@ -58,6 +69,7 @@ pub fn group<'a>(
         .map(|(_, title, _)| {
             words(title)
                 .into_iter()
+                .filter(|word| !COMMON.contains(&word.as_str()))
                 .filter(|word| held.get(word).is_none_or(|&n| n <= rare))
                 .collect()
         })
@@ -194,6 +206,18 @@ mod tests {
         ];
         let titles = issues.iter().map(|(_, title, _)| *title);
         assert_eq!(group(&issues, titles).len(), 1);
+        // Among few titles, words any title might use are still common:
+        // one fix of two different failures solves two problems.
+        let issues = [
+            (1, "Slice fails on the empty tensor", vec![7]),
+            (2, "Matmul fails on f16", vec![7]),
+        ];
+        let others: Vec<String> = (0..18).map(|i| format!("thing {i}")).collect();
+        let titles = issues
+            .iter()
+            .map(|(_, title, _)| *title)
+            .chain(others.iter().map(String::as_str));
+        assert_eq!(group(&issues, titles).len(), 2);
         assert_eq!(
             words("arg_sort_last_dim, 2 of F16"),
             ["arg", "dim", "f16", "last", "of", "sort"]

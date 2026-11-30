@@ -363,24 +363,30 @@ decided in Rust, where they are tested.
 #1810, #3272 and #3985 all ask for Vulkan, and #4110 fixes the three. Issues
 are one problem when a PR fixes both and their titles share a word that at
 most one title in a hundred holds (at least three, among few titles):
-`vulkan`, or `maxpool`. A word every area uses (`cuda`, `support`) only says
+`vulkan`, or `maxpool`. Words any title might use ("the", "fails",
+"error") never count, since among few titles counts can't tell them
+from rare ones. A word every area uses (`cuda`, `support`) only says
 two issues are near each other, and one PR can close issues that are not
 one problem: #3615 fixes a missing slice step and a shape check, two. So
 "fixes 3 issues of this one problem" and "solves 2 problems" say what a
-PR is worth, and the issues tab counts issues, each problem weighing as
-many as it holds. A problem's fixes are listed smallest first, by effective
+PR is worth, and the issues tab counts issues: each problem counts as
+its issues of the topic chosen, so the counts agree with the overview's. A problem's fixes are listed smallest first, by effective
 size; when some lines count for less than source, the raw `+322 -232` and
 the classes come along, since "0 lines" alone would hide a vendored kernel
 update.
 
-**Dependency bumps conflict.** Two PRs that change the same requirement
-change the same line, so one is merged and the others rebased or closed.
+**Dependency bumps can conflict.** Two PRs that bump a dependency in the
+same manifest change the same line, so one is merged and the others
+rebased or closed; in different manifests both can merge, though the
+manifests may then ask for different versions. Each group says which:
+#4166 and #2838 bump rand in different manifests, so they don't conflict.
 Bumps come from the manifests themselves, a `Cargo.toml` at the merge base
 and at the head, so a person's bump counts as Dependabot's does: #4036
 (Dependabot) and #4137 both take minijinja from 2 to 3, and #4137 changes
 two files besides the manifests, the code the new version needs. Main's
 requirement now says whether a bump is still needed ("main has 0.19.10,
-past this already").
+past this already"), in the bump's direction: a downgrade is past only
+when main is older still.
 
 **Ellipsis is how each view stays readable.** Candle has 467 open PRs, and
 most have no edges at all. Every view collapses what is uninteresting into a

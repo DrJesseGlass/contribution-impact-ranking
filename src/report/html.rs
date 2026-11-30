@@ -175,9 +175,19 @@ fn view(out: &mut String, id: &str, name: &str, intro: &str) {
 
 /// The topics an element is shown under, for the filter.
 fn topics_attr<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    tags("data-topics", names)
+}
+
+/// ` data-topics="a b"`: topic names as an attribute, each once.
+fn tags<'a>(attribute: &str, names: impl IntoIterator<Item = &'a str>) -> String {
     let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
     let names: Vec<&str> = names.into_iter().collect();
-    format!(" data-topics=\"{}\"", esc(&names.join(" ")))
+    format!(" {attribute}=\"{}\"", esc(&names.join(" ")))
+}
+
+/// `1 issue`, `3 issues`.
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", plural(n))
 }
 
 fn change_topics(report: &Report, numbers: &[u64]) -> String {
@@ -612,15 +622,19 @@ fn issues(out: &mut String, report: &Report) {
          the left, and the pull requests that fix it on the right, the smallest first. Issues \
          that share a fix and name the same thing are one problem. An issue's thumbs-up are \
          added to the votes of each pull request that fixes it, so a fix for a wanted issue \
-         comes earlier in its lane.</p>\n<p>{} issue{} are {} problem{}, which {} pull \
-         request{} fix; {several} of them solve more than one problem.</p>",
+         comes earlier in its lane.</p>\n<p>In all, {} {} {}, which {} {}; {several} {} more \
+         than one problem.</p>",
         report.issues.len(),
-        report.issues.len(),
-        plural(report.issues.len()),
-        report.problems.len(),
-        plural(report.problems.len()),
-        fixing.len(),
-        plural(fixing.len())
+        counted(report.issues.len(), "issue"),
+        if report.issues.len() == 1 {
+            "is"
+        } else {
+            "are"
+        },
+        counted(report.problems.len(), "problem"),
+        counted(fixing.len(), "pull request"),
+        if fixing.len() == 1 { "fixes" } else { "fix" },
+        if several == 1 { "solves" } else { "solve" },
     );
     if report.issues.is_empty() {
         let _ = writeln!(out, "</section>");
@@ -658,8 +672,7 @@ fn issues(out: &mut String, report: &Report) {
         let topics = topics_attr(issues.iter().flat_map(|i| report.issue_topics(i)));
         let _ = writeln!(
             out,
-            "<tbody class=\"problem\"{topics} data-weight=\"{}\">\n<tr><td class=\"issue\">",
-            issues.len()
+            "<tbody class=\"problem\"{topics}>\n<tr><td class=\"issue\">"
         );
         for issue in &issues {
             let votes = match issue.votes {
@@ -667,12 +680,14 @@ fn issues(out: &mut String, report: &Report) {
                 1 => "1 thumbs-up".to_string(),
                 n => format!("{n} thumbs-up"),
             };
+            // A problem counts as its issues of the topic chosen.
             let _ = writeln!(
                 out,
-                "<p id=\"issue-{0}\"><a href=\"{1}\">#{0}</a> {2} <small>{votes}</small></p>",
+                "<p id=\"issue-{0}\"{3}><a href=\"{1}\">#{0}</a> {2} <small>{votes}</small></p>",
                 issue.number,
                 esc(&issue.url),
-                esc(&issue.title)
+                esc(&issue.title),
+                tags("data-issue-topics", report.issue_topics(issue))
             );
         }
         if issues.len() > 1 {
@@ -725,7 +740,8 @@ fn issues(out: &mut String, report: &Report) {
                     solves.len(),
                     others.join(", ")
                 ));
-            } else if here > 1 {
+            }
+            if here > 1 {
                 notes.push(format!("fixes {here} issues of this one problem"));
             }
             let _ = writeln!(
@@ -786,10 +802,11 @@ fn dependencies(out: &mut String, report: &Report) {
         "<section id=\"dependencies\" class=\"tab\">\n<h2>Dependency bumps: \
          <span class=\"shown\">{}</span></h2>\n<p class=\"intro\">Open pull requests that \
          require another version of a dependency in a Cargo manifest, Dependabot's or anyone's. \
-         Pull requests that bump the same dependency conflict, as each changes the same lines: \
-         one is merged, and the rest are rebased or closed. One that changes more than the \
-         manifests usually carries the code changes the new version needs. Main's version says \
-         whether a bump is still needed.</p>",
+         Pull requests that bump a dependency in the same manifest conflict, as each changes \
+         the same line: one is merged, and the rest are rebased or closed. In different \
+         manifests they can all merge, though the manifests may then ask for different \
+         versions. One that changes more than the manifests usually carries the code changes \
+         the new version needs. Main's version says whether a bump is still needed.</p>",
         report.bumped.len()
     );
     let _ = writeln!(
@@ -805,6 +822,20 @@ fn dependencies(out: &mut String, report: &Report) {
             change_topics(report, &bumped.changes),
             esc(&bumped.name)
         );
+        let note = if bumped.conflicts.is_empty() {
+            "No conflict: each bumps it in a different manifest.".to_string()
+        } else {
+            let manifests: Vec<String> = bumped
+                .conflicts
+                .iter()
+                .map(|m| format!("<code>{}</code>", esc(m)))
+                .collect();
+            format!(
+                "They conflict: more than one bumps it in {}.",
+                manifests.join(", ")
+            )
+        };
+        let _ = writeln!(out, "<p class=\"note\">{note}</p>");
         bump_table(out, report, bumped, false);
         let _ = writeln!(out, "</div>");
     }
@@ -826,15 +857,17 @@ fn dependencies(out: &mut String, report: &Report) {
 }
 
 /// What main's version `now` says of a bump: nothing when the bump is
-/// still to do.
+/// still to do. Past it is beyond `to` in the bump's direction: newer for
+/// an upgrade, older for a downgrade.
 fn describe_now(bump: &BumpReport, now: &str) -> &'static str {
-    if now == bump.from {
+    let read = |requirement: &str| version(requirement).ok_or_else(|| requirement.to_string());
+    let (now, from, to) = (read(now), read(&bump.from), read(&bump.to));
+    if now == from {
         ""
-    } else if now == bump.to {
+    } else if now == to {
         ", so has this already"
-    } else if version(now)
-        .zip(version(&bump.to))
-        .is_some_and(|(now, to)| now > to)
+    } else if let (Ok(now), Ok(from), Ok(to)) = (now, from, to)
+        && ((to > from && now > to) || (to < from && now < to))
     {
         ", past this already"
     } else {
@@ -850,14 +883,20 @@ fn is_downgrade(bump: &BumpReport) -> bool {
         .is_some_and(|(to, from)| to < from)
 }
 
-/// A requirement's version as numbers, without its operator: `=0.3.104`
-/// is `[0, 3, 104]`. `None` for anything else, such as `>=1, <2`.
+/// A requirement's version as numbers, without its operator or trailing
+/// zeros, so `3`, `3.0` and `^3` are one version and compare as if padded:
+/// `=0.3.104` is `[0, 3, 104]`. `None` for anything else, such as
+/// `>=1, <2`.
 fn version(requirement: &str) -> Option<Vec<u64>> {
-    requirement
+    let mut parts: Vec<u64> = requirement
         .trim_start_matches(['=', '^', '~', ' '])
         .split('.')
         .map(|part| part.parse().ok())
-        .collect()
+        .collect::<Option<_>>()?;
+    while parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
 }
 
 fn bump_head(out: &mut String, named: bool) {
@@ -1250,6 +1289,26 @@ mod tests {
         );
         assert_eq!(describe_now(&bump("1", "2"), "1.5"), ", changed since");
         assert_eq!(describe_now(&bump("1", "2"), ">=1, <3"), ", changed since");
+        // A downgrade is past when main is older still; newer, it is
+        // further away, not done.
+        assert_eq!(
+            describe_now(&bump("0.6.0", "0.5.4"), "0.6.1"),
+            ", changed since"
+        );
+        assert_eq!(
+            describe_now(&bump("0.6.0", "0.5.4"), "0.5.0"),
+            ", past this already"
+        );
+        // The same version written another way.
+        assert_eq!(describe_now(&bump("2", "3"), "^3"), ", so has this already");
+        assert_eq!(
+            describe_now(&bump("2", "3"), "3.0"),
+            ", so has this already"
+        );
+        assert_eq!(describe_now(&bump("2", "3"), "=2"), "");
+        assert_eq!(describe_now(&bump("1", "2"), ">=1, <3"), ", changed since");
+        assert_eq!(version("3.0.0"), Some(vec![3]));
+        assert_eq!(version("0"), Some(vec![]));
         assert!(is_downgrade(&bump("0.6.0", "0.5.4")));
         assert!(!is_downgrade(&bump("0.5.4", "0.6.0")));
         assert!(!is_downgrade(&bump("1", ">=1, <3")));
