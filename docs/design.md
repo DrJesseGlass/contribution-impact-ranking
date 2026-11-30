@@ -217,11 +217,17 @@ Topics are rules in the target config, like types: a topic applies when any
 of its rules matches, and a rule's conditions must all hold. Conditions:
 `kind` (`change` or `issue`), `types` and `machines` (a PR has one of
 them), `paths` (a PR changes a matching file), `title` and `title_not`
-(regular expressions), `labels`, `authors`, and `mentions` (the title names
-an end point of a kind as its path ends, written in any of the usual ways:
-"Qwen3 VL", "qwen3-vl" and "qwen3_vl" all name `models/qwen3_vl`). That is
-how an issue about one model is found without labels: "qwen3: causal_mask
-..." is a model bug. Words in titles carry intent, which paths can't: a
+(regular expressions), `labels` and `authors` (in any case), and
+`mentions` (the title names an end point of a kind as its path ends,
+written in any of the usual ways: "Qwen3 VL", "qwen3-vl" and "qwen3_vl" all
+name `models/qwen3_vl`, and "whisper-large-v3" names `models/whisper`.
+Words part at dashes, as checkpoints are named, but not at `_`, which joins
+an identifier (`qwen3_5` is Qwen3.5, and `clip_grad_norm` is no CLIP), nor
+at a dot ("llama.cpp", another project, names nothing)).
+`mentions_not` passes over end points named for an ordinary word: Candle
+has a model called Based, but titles say "Red Hat based". That is how an
+issue about one model is found without labels: "qwen3: causal_mask ..." is
+a model bug. Words in titles carry intent, which paths can't: a
 fix, a refactor, a speedup.
 
 **A PR has the topics of the open issues it fixes**, as it has their votes,

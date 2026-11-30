@@ -717,6 +717,15 @@ pass ...", "DeBERTa-v2 models fail to run at F16". Matching the base tree's
 model names against a title's words, alone or up to three run together
 with separators dropped, finds them without a list of spellings. Whole
 words only: `vit` is not in "activation", nor `phi` in "graphics".
+Words also part at dashes, as checkpoints are named: of the 547 open
+issues, that finds the model in 8 more ("Mistral-7b ...",
+"mlx-community/gemma-2-2b-it-4bit ...", "MetaVoice-1B: fix degradation
+..."). Parting at `_` as well would find 21 more, but it also made
+`qwen3_5` (Qwen3.5) name Qwen3, which tagged #3837 a model bug; and at a
+dot it would read "llama.cpp" and "mistral.rs", other projects, as
+models. One model is named for a word: "Based" tagged #1844 ("Red Hat based
+distributions") and #1918 ("based off examples") until the rules passed
+over it with `mentions_not`.
 
 **Model requests are narrow.** "support" in a title is mostly support for
 a backend, an op or a dtype ("WebGPU support", "Support Conv3D"). A request

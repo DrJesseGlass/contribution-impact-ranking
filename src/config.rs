@@ -256,6 +256,10 @@ pub struct TopicRule {
     /// `qwen3_vl` for `models/qwen3_vl`, written `Qwen3 VL`, `qwen3-vl` or
     /// `qwen3_vl`.
     pub mentions: Option<String>,
+    /// Names `mentions` passes over: end points named for an ordinary word,
+    /// such as `based`, which titles mostly use as the word.
+    #[serde(default)]
+    pub mentions_not: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -355,6 +359,13 @@ impl Config {
         for (name, rules) in &self.types {
             if rules.is_empty() {
                 problems.push(problem(format!("types.{name}"), "has no rules"));
+            }
+            if self.topics.is_empty() && !is_topic_name(name) {
+                problems.push(problem(
+                    format!("types.{name}"),
+                    "is not a topic name, and with no topics each type is one: lowercase \
+                     letters, digits and dashes, or add topics",
+                ));
             }
             for (i, rule) in rules.iter().enumerate() {
                 self.check_rule(&format!("types.{name}[{i}]"), rule, anywhere, &mut problems);
@@ -494,6 +505,12 @@ impl Config {
             problems.push(problem(
                 format!("{at}.mentions"),
                 format!("`{kind}` is not an end point kind"),
+            ));
+        }
+        if !rule.mentions_not.is_empty() && rule.mentions.is_none() {
+            problems.push(problem(
+                format!("{at}.mentions_not"),
+                "only holds with `mentions`",
             ));
         }
         let changes_only =
@@ -1003,6 +1020,9 @@ mod tests {
             [[topics.b]]
             kind = \"change\"
             title_not = \"wip\"
+            [[topics.b]]
+            title = \"x\"
+            mentions_not = [\"based\"]
             [[topics.Bad_name]]
             title = \"x\"
             [topics]
@@ -1021,11 +1041,25 @@ mod tests {
                 "topics.a[1].mentions",
                 "topics.b[0].kind",
                 "topics.b[1]",
+                "topics.b[2].mentions_not",
                 "topics.c",
             ]
         );
         assert_eq!(problems[2].message, "`doc` is not a type");
         assert_eq!(problems[6].message, "`model` is not an end point kind");
+    }
+
+    #[test]
+    fn without_topics_each_type_must_be_a_topic_name() {
+        let types = "[endpoints.models]\npaths = [\"models/*\"]\n\
+                     [[types.\"Model Add\"]]\ntitle = \"x\"\n[[types.docs]]\ntitle = \"y\"";
+        let problems = check(&format!("{HEADER}\n{types}")).unwrap_err();
+        assert_eq!(locations(&problems), ["types.Model Add"]);
+        // With topics of their own, types are named as the config likes.
+        check(&format!(
+            "{HEADER}\n{types}\n[[topics.docs]]\ntypes = [\"docs\"]"
+        ))
+        .unwrap();
     }
 
     #[test]

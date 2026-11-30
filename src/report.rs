@@ -473,13 +473,15 @@ impl Report {
         self.no_topic = no_topic;
     }
 
-    /// The topics an issue is shown under: its own and those of the
-    /// reported changes that fix it.
+    /// The topics an issue is shown under: its own and those the reported
+    /// changes that fix it have of their own, not those a change has from
+    /// another issue it fixes.
     pub fn issue_topics<'a>(&'a self, issue: &'a IssueReport) -> BTreeSet<&'a str> {
         let mut all: BTreeSet<&str> = issue.topics.iter().map(String::as_str).collect();
         for (number, _) in &issue.fixed_by {
             if let Some(change) = self.change(*number) {
-                all.extend(change.topics.iter().map(|t| t.name.as_str()));
+                let own = change.topics.iter().filter(|t| t.from.is_empty());
+                all.extend(own.map(|t| t.name.as_str()));
             }
         }
         all

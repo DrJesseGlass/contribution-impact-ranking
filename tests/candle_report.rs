@@ -12,7 +12,7 @@ use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
-use contribution_impact_ranking::report::{self, Inputs, Report};
+use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::topics::Topics;
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
@@ -757,7 +757,13 @@ fn filtered_to_core_training_every_tab_shows_only_its_work() {
 
 #[test]
 fn the_page_opens_on_the_overview_with_the_topics_first() {
-    let (report, views) = views();
+    let (mut report, views) = views();
+    // A topic only issues have: no bar beside its 0.
+    report.topics.push(TopicCount {
+        name: "wishes".into(),
+        changes: 0,
+        issues: 2,
+    });
     let html = report::html(&report, &views).unwrap();
     // Tabs, in order, each a section of the page.
     let nav = &html[html.find("<nav class=\"tabs\"").unwrap()..html.find("</nav>").unwrap()];
@@ -798,7 +804,8 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
             n[..n.find('<').unwrap()].parse().unwrap()
         })
         .collect();
-    assert_eq!(counts.len(), report.topics.len());
+    assert_eq!(counts.len(), report.topics.len() - 1);
+    assert!(overview.contains("data-topic=\"wishes\">wishes</a></th><td>0</td><td>2</td>"));
     assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
     assert!(
         overview.contains(
@@ -809,6 +816,74 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
         "<tr class=\"none\"><th scope=\"row\">no topic</th><td>{}</td>",
         report.no_topic.changes
     )));
-    // Issues are those with fixes waiting on merge, said so.
+    // Issues are those with fixes waiting on merge, said so, and counted
+    // with the pull requests that fix them: #4110 fixes three.
     assert!(html.contains("<h2>Issues with fixes waiting on merge: "));
+    let fixing: std::collections::BTreeSet<u64> = report
+        .issues
+        .iter()
+        .flat_map(|i| i.fixed_by.iter().map(|(n, _)| *n))
+        .collect();
+    let edges: usize = report.issues.iter().map(|i| i.fixed_by.len()).sum();
+    assert!(fixing.len() < edges);
+    assert!(overview.contains(&format!(
+        "{} open issues</a> have a fix waiting on merge, in {} pull requests;",
+        report.issues.len(),
+        fixing.len()
+    )));
+    // Reported pull requests can be closed: they are not said to be open.
+    assert!(html.contains(&format!(
+        "{} pull requests and {} open issues with fixes",
+        report.changes.len(),
+        report.issues.len()
+    )));
+}
+
+#[test]
+fn an_issue_is_not_shown_under_another_issues_topic() {
+    // #4110 fixes #1810 ("Vulkan support"), #3272 and #3985. A topic only
+    // #1810 has passes to #4110, and from it to no other issue.
+    let (report, views) = built_with(
+        &[],
+        "[[topics.vulkan-wish]]\nkind = \"issue\"\ntitle = '^Vulkan support$'\n",
+    );
+    let tag = report
+        .change(4110)
+        .unwrap()
+        .topics
+        .iter()
+        .find(|t| t.name == "vulkan-wish")
+        .unwrap();
+    assert_eq!(tag.from, [1810]);
+    let shown = |number: u64| {
+        let issue = report.issues.iter().find(|i| i.number == number).unwrap();
+        report.issue_topics(issue).contains("vulkan-wish")
+    };
+    assert!(shown(1810));
+    assert!(!shown(3272) && !shown(3985));
+    let count = report
+        .topics
+        .iter()
+        .find(|t| t.name == "vulkan-wish")
+        .unwrap();
+    assert_eq!((count.changes, count.issues), (1, 1));
+    assert!(
+        !views.issues[&3272]
+            .topics
+            .contains(&"vulkan-wish".to_string())
+    );
+    // The topics #4110 has of its own still pass to every issue it fixes.
+    let issue = report.issues.iter().find(|i| i.number == 3272).unwrap();
+    let passed: Vec<&str> = report
+        .change(4110)
+        .unwrap()
+        .topics
+        .iter()
+        .filter(|t| t.from.is_empty() && !issue.topics.contains(&t.name))
+        .map(|t| t.name.as_str())
+        .collect();
+    assert!(!passed.is_empty());
+    for topic in passed {
+        assert!(report.issue_topics(issue).contains(topic), "{topic}");
+    }
 }

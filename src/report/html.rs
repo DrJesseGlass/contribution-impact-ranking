@@ -9,7 +9,7 @@
 //! well as from Pages. Text from the source is escaped, and characters
 //! past ASCII become character references, so the page is ASCII.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::text::{
@@ -24,7 +24,8 @@ use crate::workgraph::{Overlap, Stack};
 
 use anyhow::Result;
 
-/// Draws the views from `#views-data` into `#views-app`.
+/// Draws the views from `#views-data` into each tab's `#app-*` box, and
+/// runs the tabs, the topic filter and the lane picker.
 const SCRIPT: &str = include_str!("views.js");
 
 /// What each lane is for.
@@ -36,7 +37,8 @@ fn purpose(lane: Lane) -> &'static str {
     }
 }
 
-/// The page's tabs: id, name, and what the count beside it counts.
+/// The page's tabs: id and name. Some have a count beside the name, of
+/// what they list (see `html`).
 const TABS: &[(&str, &str)] = &[
     ("overview", "Overview"),
     ("review", "Review order"),
@@ -57,7 +59,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
          <title>{repo} review order</title>\n<style>\n{STYLE}</style>\n</head>\n<body>\n"
     );
     let mut facts = format!(
-        "{} open pull requests and {} open issues with fixes, compared with <code>{}</code> \
+        "{} pull requests and {} open issues with fixes, compared with <code>{}</code> \
          (<code>{}</code>)",
         report.changes.len(),
         report.issues.len(),
@@ -200,14 +202,21 @@ fn overview(out: &mut String, report: &Report) {
     );
     for topic in &topics {
         let name = esc(&topic.name);
+        // A bar is at least a pixel wide, so a topic with one change shows
+        // one; a topic only issues have shows none.
+        let bar = if topic.changes > 0 {
+            format!(
+                "<span class=\"bar-fill\" style=\"width: {}px\"></span>",
+                (240 * topic.changes / most).max(1)
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
             "<tr><th scope=\"row\"><a href=\"#tab=review&amp;topic={name}\" \
-             data-topic=\"{name}\">{name}</a></th><td><span class=\"bar-fill\" \
-             style=\"width: {}px\"></span>{}</td><td>{}</td></tr>",
-            (240 * topic.changes / most).max(1),
-            topic.changes,
-            topic.issues
+             data-topic=\"{name}\">{name}</a></th><td>{bar}{}</td><td>{}</td></tr>",
+            topic.changes, topic.issues
         );
     }
     let _ = writeln!(
@@ -249,7 +258,12 @@ fn summary(out: &mut String, report: &Report) {
             tier => format!("{} {count}", tier.name()),
         })
         .collect();
-    let edges: usize = report.issues.iter().map(|i| i.fixed_by.len()).sum();
+    // A change can fix several issues.
+    let fixing: BTreeSet<u64> = report
+        .issues
+        .iter()
+        .flat_map(|i| i.fixed_by.iter().map(|(number, _)| *number))
+        .collect();
     let inheriting = report
         .changes
         .iter()
@@ -265,7 +279,7 @@ fn summary(out: &mut String, report: &Report) {
         "<ul class=\"summary\">\n\
          <li>Lanes: {}</li>\n\
          <li>Risk: {}</li>\n\
-         <li><a href=\"#issues\">{} open issues</a> have a fix waiting on merge, in {edges} pull \
+         <li><a href=\"#issues\">{} open issues</a> have a fix waiting on merge, in {} pull \
          requests; {inheriting} pull requests count an issue's votes</li>\n\
          <li><a href=\"#stacks\">{} stacks in {} series</a>; <a href=\"#duplicates\">{} duplicate \
          pairs in {} clusters</a>; {} overlapping pairs, among {} pull requests compared</li>\n\
@@ -273,6 +287,7 @@ fn summary(out: &mut String, report: &Report) {
         lanes.join(", "),
         tiers.join(", "),
         report.issues.len(),
+        fixing.len(),
         report.stacks.len(),
         report.series.len(),
         report.duplicates.len(),

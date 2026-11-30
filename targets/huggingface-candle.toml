@@ -149,7 +149,10 @@ paths = ["candle-book/**", "**/*.md"]
 #   authors = [...]     the item's author is one of these logins
 #   mentions = "<kind>" the title names an end point of that kind, as its
 #                       path ends: "Qwen3 VL", "qwen3-vl" and "qwen3_vl"
-#                       all name models/qwen3_vl
+#                       all name models/qwen3_vl, and "whisper-large-v3"
+#                       names models/whisper
+#   mentions_not = [...] names `mentions` passes over: end points named
+#                       for an ordinary word
 #
 # Candle labels almost nothing, so these read types, paths and titles.
 # Titles carry intent that paths can't: a fix, a speedup, a refactor.
@@ -169,8 +172,10 @@ kind = "change"
 types = ["model-change"]
 title = '(?i)\b(fix(es|ed|ing)?|bugs?|wrong|incorrect(ly)?|broken|break(s|ing)?|nan|panic(s|king)?|crash(es)?|errors?|fail(s|ing|ure)?|mismatch|regression|degrades?|doesn.t|does not|cannot|can.t|no way|not work|corrupt\w*)\b'
 
+# Based is a model, but "Red Hat based" and "based on" are the word.
 [[topics.model-bug]]
 mentions = "models"
+mentions_not = ["based"]
 title = '(?i)\b(fix(es|ed|ing)?|bugs?|wrong|incorrect(ly)?|broken|break(s|ing)?|nan|panic(s|king)?|crash(es)?|errors?|fail(s|ing|ure)?|mismatch|regression|degrades?|doesn.t|does not|cannot|can.t|no way|not work|corrupt\w*)\b'
 
 # An issue about a model ("qwen3: causal_mask builds data for one batch
@@ -178,6 +183,7 @@ title = '(?i)\b(fix(es|ed|ing)?|bugs?|wrong|incorrect(ly)?|broken|break(s|ing)?|
 [[topics.model-bug]]
 kind = "issue"
 mentions = "models"
+mentions_not = ["based"]
 title_not = '(?i)\bsupport(s|ed)?\b'
 
 # What models share: loading, generation and sampling, KV caches, MoE.

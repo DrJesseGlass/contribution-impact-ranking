@@ -29,10 +29,13 @@ struct Rule {
     paths: Vec<GlobMatcher>,
     title: Option<Regex>,
     title_not: Option<Regex>,
+    /// Lowercase, as are `authors`: labels and logins are compared in any
+    /// case.
     labels: Vec<String>,
-    /// Lowercase: logins are compared in any case.
     authors: Vec<String>,
     mentions: Option<String>,
+    /// As [`folded`].
+    mentions_not: BTreeSet<String>,
 }
 
 /// The words a title runs together, joined, that `mentions` looks for: a
@@ -107,16 +110,21 @@ impl Topics {
                     .any(|file| config::matches_within(&rule.paths, &file.path)))
             && rule.title.as_ref().is_none_or(|re| re.is_match(title))
             && rule.title_not.as_ref().is_none_or(|re| !re.is_match(title))
-            && (rule.labels.is_empty() || item.labels.iter().any(|l| rule.labels.contains(l)))
+            && (rule.labels.is_empty()
+                || item
+                    .labels
+                    .iter()
+                    .any(|l| rule.labels.contains(&l.to_lowercase())))
             && (rule.authors.is_empty()
                 || item
                     .author
                     .as_ref()
                     .is_some_and(|a| rule.authors.contains(&a.to_ascii_lowercase())))
-            && rule
-                .mentions
-                .as_ref()
-                .is_none_or(|kind| self.names.get(kind).is_some_and(|n| mentions(title, n)))
+            && rule.mentions.as_ref().is_none_or(|kind| {
+                self.names
+                    .get(kind)
+                    .is_some_and(|names| mentions(title, names, &rule.mentions_not))
+            })
     }
 }
 
@@ -135,13 +143,14 @@ impl Rule {
             paths: config::globs(&rule.paths)?,
             title: regex(&rule.title)?,
             title_not: regex(&rule.title_not)?,
-            labels: rule.labels.clone(),
+            labels: rule.labels.iter().map(|l| l.to_lowercase()).collect(),
             authors: rule
                 .authors
                 .iter()
                 .map(|a| a.to_ascii_lowercase())
                 .collect(),
             mentions: rule.mentions.clone(),
+            mentions_not: rule.mentions_not.iter().map(|n| folded(n)).collect(),
         })
     }
 }
@@ -168,17 +177,29 @@ fn folded(word: &str) -> String {
         .collect()
 }
 
-/// Whether `title` names one of `names`: a word of it, or up to [`JOINED`]
-/// words in a row run together, is one, whole.
-fn mentions(title: &str, names: &BTreeSet<String>) -> bool {
-    let words: Vec<String> = title
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-        .map(|word| folded(word.trim_matches(|c| matches!(c, '.' | '_' | '-'))))
-        .filter(|word| !word.is_empty())
-        .collect();
-    (0..words.len()).any(|i| {
-        (i + 1..=(i + JOINED).min(words.len())).any(|end| names.contains(&words[i..end].concat()))
-    })
+/// Whether `title` names one of `names` other than those in `not`: a word
+/// of it is one, whole, or up to [`JOINED`] parts of words in a row run
+/// together are. Words part at `-`, as checkpoints are named, so
+/// "whisper-large-v3" names `whisper`. Not at `_`, which joins an
+/// identifier: `qwen3_5` is Qwen3.5 and `clip_grad_norm` is no CLIP. Nor at
+/// a dot: "llama.cpp", another project, doesn't name `llama`.
+fn mentions(title: &str, names: &BTreeSet<String>, not: &BTreeSet<String>) -> bool {
+    let named = |word: &str| names.contains(word) && !not.contains(word);
+    let mut parts: Vec<String> = Vec::new();
+    for word in title.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        let word = word.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+        if named(&folded(word)) {
+            return true;
+        }
+        parts.extend(
+            word.split('-')
+                .map(|part| folded(part.trim_matches('.')))
+                .filter(|part| !part.is_empty()),
+        );
+    }
+    (0..parts.len())
+        .any(|i| (i + 1..=(i + JOINED).min(parts.len())).any(|end| named(&parts[i..end].concat())))
 }
 
 #[cfg(test)]
@@ -277,9 +298,22 @@ mod tests {
 
     #[test]
     fn a_title_names_a_model_however_it_is_written() {
-        let names: BTreeSet<String> = ["llama", "qwen3vl", "quantizedqwen3moe", "t5"]
-            .map(String::from)
-            .into();
+        let names: BTreeSet<String> = [
+            "llama",
+            "qwen3vl",
+            "quantizedqwen3moe",
+            "t5",
+            "whisper",
+            "gemma2",
+            "clip",
+            "stellaenv5",
+            "based",
+            "bert",
+            "a1b2c3d4",
+        ]
+        .map(String::from)
+        .into();
+        let none = BTreeSet::new();
         for title in [
             "qwen3_vl: no way to reset the KV cache",
             "Qwen3 VL forward pass",
@@ -287,14 +321,40 @@ mod tests {
             "add quantized qwen3 moe module",
             "[Tracking] FLUX T5 XXL model produces NaN",
             "\u{2060}fix(llama): rope\u{2060}",
+            // Inside a compound: a checkpoint's name, a path.
+            "whisper-large-v3 timestamps are wrong",
+            "mlx-community/gemma-2-2b-it-4bit infer error",
+            "stella_en_v5 load fails",
+            // A name of more parts than are run together, written whole.
+            "a1-b2-c3-d4 is slow",
         ] {
-            assert!(mentions(title, &names), "{title}");
+            assert!(mentions(title, &names, &none), "{title}");
         }
-        // Whole words only: `t5` is not in `rt5` or `t5x`, nor `llama` in
-        // `llamas`.
-        for title in ["rt5 and t5x", "llamas", "qwen3 and the vl crate below it"] {
-            assert!(!mentions(title, &names), "{title}");
+        // Whole words or parts only: `t5` is not in `rt5` or `t5x`, nor
+        // `llama` in `llamas`; a dot doesn't part a word, so `llama.cpp` is
+        // another project.
+        for title in [
+            "rt5 and t5x",
+            "llamas",
+            "qwen3 and the vl crate below it",
+            "Quantized much slower than llama.cpp",
+            "clip_grad_norm is missing",
+        ] {
+            assert!(!mentions(title, &names, &none), "{title}");
         }
+        // `qwen3_5` is Qwen3.5, not Qwen3; "Qwen3-8B" is Qwen3.
+        let qwen3: BTreeSet<String> = ["qwen3".to_string()].into();
+        assert!(!mentions(
+            "qwen3_5: partial rotary is missing",
+            &qwen3,
+            &none
+        ));
+        assert!(mentions("Qwen/Qwen3-8B gives NaN", &qwen3, &none));
+        // `based` is a model, but titles mostly mean the word.
+        let not: BTreeSet<String> = ["based".to_string()].into();
+        assert!(mentions("Red Hat based distributions", &names, &none));
+        assert!(!mentions("Red Hat based distributions", &names, &not));
+        assert!(mentions("a BERT-based model fails", &names, &not));
         assert_eq!(
             name_of("models/quantized_qwen3_moe.rs"),
             "quantizedqwen3moe"
@@ -329,8 +389,20 @@ mod tests {
         assert_eq!(t.of(&bump, &[], &[]), ["deps"]);
         bump.author = None;
         assert!(t.of(&bump, &[], &[]).is_empty());
-        bump.labels = vec!["dependencies".into()];
+        bump.labels = vec!["Dependencies".into()];
         assert_eq!(t.of(&bump, &[], &[]), ["deps"]);
+        // `mentions_not`: a name in it is no mention.
+        let config = CONFIG.replace(
+            "[[topics.model-bug]]\n        mentions = \"models\"",
+            "[[topics.model-bug]]\n        mentions = \"models\"\n        mentions_not = [\"Llama\"]",
+        );
+        assert_ne!(config, CONFIG);
+        let t = topics(&config);
+        assert!(
+            t.of(&item(ItemKind::Issue, "llama NaN", &[]), &[], &[])
+                .is_empty()
+        );
+        assert_eq!(t.of(&bug, &[], &[]), ["model-bug"]);
     }
 
     #[test]
