@@ -3,11 +3,11 @@
 #
 # The snapshot and the work clone of pull request heads are kept between
 # runs in the Actions cache, so a run fetches only what changed; with an
-# empty cache it starts over, which costs about 50 GraphQL points of the
-# 1,000 an hour GITHUB_TOKEN has. The report is kept as an artifact of each
-# run, and is deployed to GitHub Pages when the repository variable PAGES
-# is "true": the repository is private until it is public, and a free plan
-# serves Pages only from a public one.
+# empty cache it starts over, which costs about 50 GraphQL points (the first
+# run's GITHUB_TOKEN had 4,964 left after it). The report is kept as an
+# artifact of each run, and is deployed from main to GitHub Pages when the
+# repository variable PAGES is "true": the repository is private until it is
+# public, and a free plan serves Pages only from a public one.
 #
 # A change to this file runs it on its pull request, without deploying.
 
@@ -15,10 +15,8 @@ name: Report
 
 on:
   schedule:
-    # Daily at 05:23 UTC, off the hour, when fewer workflows start; Sunday's
-    # run re-fetches every open item (snapshot --full).
-    - cron: "23 5 * * 1-6"
-    - cron: "23 5 * * 0"
+    # Daily at 05:23 UTC, off the hour, when fewer workflows start.
+    - cron: "23 5 * * *"
   workflow_dispatch:
     inputs:
       full:
@@ -32,17 +30,28 @@ on:
 permissions:
   contents: read
 
-# One run at a time, so two never save over each other's snapshot.
+# One run at a time, so two never save over each other's snapshot. GitHub
+# keeps one run waiting and cancels any older one, which is why the weekly
+# --full goes by date rather than by which run it is.
 concurrency:
   group: report-${{ github.ref }}
   cancel-in-progress: false
 
+# With pipefail: a command piped into tee fails its step. A run step with
+# no shell set runs in `bash -e` alone, where it wouldn't.
+defaults:
+  run:
+    shell: bash
+
 env:
   TARGET: targets/huggingface-candle.toml
-  # The snapshot and work clone, as `snapshot` and `report` name them.
+  # The snapshot and work clone, as `snapshot` and `report` name them, and
+  # when the last snapshot --full ran.
   STATE: |
     data/huggingface-candle.sqlite
     data/huggingface-candle.git
+    data/huggingface-candle.full
+  FULL_AT: data/huggingface-candle.full
   OUT: data/huggingface-candle-report
   CARGO_TERM_COLOR: never
 
@@ -87,15 +96,17 @@ jobs:
       - name: Check the config
         run: ./target/release/contribution-impact-ranking check-config "$TARGET" --repo candle --rev origin/main
 
+      # Re-fetches every open item (--full) when asked, and when the last
+      # time was a week ago or more, or isn't known.
       - name: Snapshot
         id: snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SCHEDULE: ${{ github.event.schedule }}
           FULL: ${{ inputs.full }}
         run: |
           full=()
-          if [ "$SCHEDULE" = "23 5 * * 0" ] || [ "$FULL" = "true" ]; then
+          if [ "$FULL" = "true" ] || [ ! -f "$FULL_AT" ] \
+            || [ $(( $(date +%s) - $(cat "$FULL_AT") )) -ge $(( 7 * 86400 )) ]; then
             full=(--full)
           fi
           {
@@ -103,6 +114,9 @@ jobs:
             ./target/release/contribution-impact-ranking snapshot --target "$TARGET" "${full[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ ${#full[@]} -gt 0 ]; then
+            date +%s > "$FULL_AT"
+          fi
 
       # Fetches the heads the work clone lacks, and caches their facts in
       # the snapshot.
@@ -130,8 +144,9 @@ jobs:
           path: ${{ env.OUT }}
           retention-days: 14
 
+      # Only main's report is published, not one run by hand on a branch.
       - name: Upload the page
-        if: ${{ github.event_name != 'pull_request' && vars.PAGES == 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ${{ env.OUT }}
@@ -139,7 +154,7 @@ jobs:
 
   deploy:
     needs: report
-    if: ${{ github.event_name != 'pull_request' && vars.PAGES == 'true' }}
+    if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
