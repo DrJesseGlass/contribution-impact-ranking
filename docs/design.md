@@ -518,8 +518,11 @@ HTTP endpoint; in Rust that is an `axum` service, deployable as a container or
 via `cargo-lambda`.
 
 **Gotcha:** GitHub disables scheduled workflows in public repositories after
-60 days without repository activity. Committing each snapshot keeps the
-workflow alive and gives a history of the backlog.
+60 days without repository activity. The snapshot and the work clone (77 MB
+on Candle) are kept in the Actions cache rather than committed: binary and
+daily, they would grow the repository without bound. Committing the day's
+counts instead keeps the workflow alive and gives a history of the backlog
+(M3 step 4).
 
 ## LLM use (optional, last)
 
@@ -651,6 +654,20 @@ they are not tests.
 | 10 (done) | Issues with fixes waiting on merge, and dependency bumps. Each issue on the left and the PRs that fix it on the right, with their size, in two shaded columns; issues that are one problem grouped, and how many each PR solves; votes worded plainly. A dependabot tab: each dependency bump with the other PRs that bump the same dependency | #3515 shows its three fixes with their sizes; #4036 (dependabot, minijinja 2 to 3) and #4137 (minijinja 3 with the code changes it needs) are one group, #4137 doing more. Measured 2026-11-29 on 467 open PRs: 107 issues are 103 problems, which 115 PRs fix, 2 of them solving two problems; 13 issues have more than one fix; 15 PRs bump 23 dependencies, 6 of them bumped by several PRs; `index.html` is 1.78 MB, 58 KB of it the issues tab and 14 KB the dependencies tab |
 | 11 (done) | Principle checks per PR, shown in the report: too large for one review, duplicates an open PR, fixes an issue already closed, adds an end point and edits others. These become the stage 2 comment | Each check fires on a fixture that breaks it (#3458 for stray edits) and on none that doesn't. Measured 2026-11-30 on 488 open PRs: 158 break a check, 202 checks in all; 8 fix a closed issue, 6 issues that `snapshot` now fetches (#3503 closes #920, closed two years before it was opened); 59 duplicate an open PR opened before them; 23 add an end point and edit others; 112 are over 400 effective lines. The checks tab is 58 KB of `index.html`'s 1.99 MB |
 
+### M3 steps
+
+Each step is one PR. The workflow runs the commands a local run does;
+nothing in the tool knows it runs in Actions. The repository is private
+until it is public, and a free plan serves Pages only from a public one, so
+deploying waits on a repository variable.
+
+| Step | Scope | Done when |
+|---|---|---|
+| 1 (done) | `.github/workflows/report.yml`: daily and by hand, it builds the tool, clones Candle, checks the config, brings the snapshot up to date (with `--full` on Sundays) and writes the report. The snapshot and the work clone are kept between runs in the Actions cache; each run's report is kept as an artifact for 14 days, and deployed to Pages when the repository variable `PAGES` is `true`. A change to the workflow runs it on its pull request, without deploying | A run from an empty cache and a run from a warm one both write the report, the same as a local run's. Measured 2026-11-30 from a fresh clone of Candle, as a first run starts: `snapshot` took 2 minutes for 46 points of the 1,000 an hour `GITHUB_TOKEN` has, and `report` 28 s, fetching 472 heads; warm, 5 s for 2 points and half a second. The cached state is 77 MB, 71 MB of it the work clone |
+| 2 | Projects v2 sync: `sync-project` puts each open PR on a board on the owner's account, with the fields Type, Risk tier, Value, Cluster, Stack, Machines, Lane, place and Checks. Items are added with `addProjectV2ItemById`, a field is written only when it changed, and the items of PRs that closed are archived. The workflow runs it after `report`, with a token that has the `project` scope, since `GITHUB_TOKEN` can't write to projects | Every open Candle PR is on the board with its fields, and a second run with nothing changed writes nothing. A first sync sets thousands of fields; whether GitHub's limits on mutations let one run do it is to be measured |
+| 3 | Readable without us: the page opens on what to do, the next reviews in each lane, the PRs to ask to split and those that may close (duplicates of earlier work, fixes of closed issues); every term (lane, effective lines, reach, tier) explained where it first appears; each PR's row has a link of its own, which its board item points to | Someone who hasn't seen the project, given only the page, says what to review next in each lane, which PRs to ask their authors about, and why a PR they pick ranks where it does |
+| 4 | Public: the repository public and Pages on, and the schedule kept alive by a commit of each day's counts (open PRs and issues, each lane, each check), which is also the backlog's history | The page is served at its public URL and updated daily, the board updates daily for a week without intervention, and the link goes to Candle's maintainers |
+
 ### M4: Hugging Face repositories
 
 Open backlog on 2026-11-25 (GraphQL `totalCount`):
@@ -726,8 +743,9 @@ Candle's shape:
   (leaves out impact), `change-impact-ranking`.
 - **License.** Decided: dual MIT / Apache-2.0, matching Candle and most of
   the Rust ecosystem.
-- **When to show Candle's maintainers.** After M1 produces a report worth
-  reading, ask what they would want from stage 2.
+- **When to show Candle's maintainers.** Planned: once the page is public
+  and reads without us (M3 steps 3 and 4), then ask what they would want
+  from stage 2.
 - **Benchmark block format.** TOML as above; YAML; or parse `llama-bench`
   style tables directly.
 - **Choosing the PR to keep in a duplicate pair.** Rule only, or rule plus a
@@ -744,6 +762,16 @@ Candle's shape:
   text, which may be PRs: on Candle 7, one a closed issue (#3028).
 - **Demand decay.** Half-life for thumbs-up on old issues. Needs when each
   thumbs-up was given, which the snapshot doesn't fetch yet.
+- **A composite rank.** Within a lane, review order is value per hour of
+  review. A product of weighted factors would let each target tune it, as
+  `votes^a * reach^b / hours^c` with the exponents in the target's TOML,
+  each factor shown beside the result (principle 2). In a product, a
+  constant multiplier on a factor changes no order, so the weights must be
+  exponents, or factors of the form `1 + a * log(x)`. Principle 1 is the
+  trade-off: reach is risk as well as value, so a product with reach in it
+  is the blended number it rules out, unless the tier keeps setting the
+  lane. Maintainers' feedback after M3 says which factors matter, and M2
+  makes reach count functions.
 - **Graph layout in the browser or in Rust.** elkjs in the browser allows
   expanding ellipses in place. Layout in Rust would give static SVG that
   works without JavaScript and in PR comments, but refolding would mean

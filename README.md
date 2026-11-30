@@ -52,6 +52,11 @@ cargo run --release -- report --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main
 ```
 
+Milestone 3 puts the report in front of Candle's maintainers. A scheduled
+workflow (`.github/workflows/report.yml`, M3 step 1) runs `snapshot` and
+`report` daily, keeping the snapshot between runs in the Actions cache,
+and will deploy the page to GitHub Pages once the repository is public.
+
 ## Documents
 
 | Document | Contents |
