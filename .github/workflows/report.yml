@@ -29,6 +29,8 @@ on:
 
 permissions:
   contents: read
+  # The board's sync asks Pages for the page's URL.
+  pages: read
 
 # One run at a time, so two never save over each other's snapshot. GitHub
 # keeps one run waiting and cancels any older one, which is why the weekly
@@ -172,6 +174,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.PROJECT_TOKEN }}
           PROJECT: ${{ vars.PROJECT }}
           PAGES: ${{ vars.PAGES }}
+          PAGES_TOKEN: ${{ github.token }}
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
         run: |
           # Unset, or not given to a fork's pull request.
@@ -183,11 +186,15 @@ jobs:
           if [ "$ON_MAIN" != "true" ]; then
             dry=(--dry-run)
           fi
-          # Each item links to its row of the page Pages serves.
+          # Each item links to its row of the page, at the URL Pages serves
+          # it from: a custom domain's, or a user site's at the root.
           page=()
           if [ "$PAGES" = "true" ]; then
-            owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-            page=(--page "https://$owner.github.io/${GITHUB_REPOSITORY#*/}/")
+            if url=$(GH_TOKEN="$PAGES_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url) && [ -n "$url" ]; then
+              page=(--page "$url")
+            else
+              echo "::warning::Pages gave no URL for the page; the board's items keep the links they have"
+            fi
           fi
           {
             echo '```'

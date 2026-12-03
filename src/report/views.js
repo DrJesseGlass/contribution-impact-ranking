@@ -190,6 +190,8 @@
       if ((item && !shows(item)) || (issue && !has(issue.dataset.issueTopics))) setTopic(null, false);
       const row = /^pr-(\d+)$/.exec(hash);
       if (row && pr(row[1])) choose(Number(row[1]));
+      // A term of a glossary the reader closed: open it, or it has no box.
+      for (let d = target.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;
       writeHash();
       render();
       if (target === tab) window.scrollTo(0, 0);
@@ -213,11 +215,13 @@
   }
   // Shows a part of the page; a row in its table's box, the box below the
   // bar with its header showing, and the row in the middle of it, or, if
-  // it is too tall for that, just below the header.
+  // it is too tall for that, just below the header. Anything else is in
+  // the middle of the window, or, if too tall, just below the bar.
   function showRow(target) {
     const box = target.closest('.scroll');
     if (!box) {
-      target.scrollIntoView({ block: 'center' });
+      const room = window.innerHeight - parseFloat(getComputedStyle(target).scrollMarginTop || 0);
+      target.scrollIntoView({ block: target.offsetHeight > room ? 'start' : 'center' });
       return;
     }
     box.scrollIntoView({ block: 'start' });

@@ -451,6 +451,9 @@ pub(super) fn describe_reasons(risk: &Risk) -> Vec<String> {
             Reason::OnlyAdds(kind) => format!("only adds {kind}"),
             Reason::OnlyTypes(names) => format!("only {}", names.join(" and ")),
             Reason::Contained => "edits at most one end point".into(),
+            Reason::SharedSource => "edits shared source".into(),
+            Reason::Several(edits) => format!("edits {edits} end points"),
+            Reason::RunsOn(kind) => format!("edits one of the {kind}, which other code runs on"),
         })
         .collect()
 }

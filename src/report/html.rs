@@ -743,17 +743,6 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let reasons = describe_reasons(risk);
     if !reasons.is_empty() {
         let _ = write!(out, ": {}", esc(&reasons.join("; ")));
-    } else if risk.tier == Tier::Medium {
-        // Neither high nor low: what keeps it from low.
-        let _ = write!(
-            out,
-            ": {}",
-            if risk.shared_source > 0.0 {
-                "edits shared source"
-            } else {
-                "edits more than one end point"
-            }
-        );
     }
     let _ = write!(out, "<small>{}</small></td>", esc(&describe_shared(risk)));
 
@@ -775,6 +764,19 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let _ = writeln!(out, "</td></tr>");
 }
 
+/// Votes per hour: whole from 10, one decimal from 0.1, and below that
+/// two significant figures, so that a rate is never shown as 0.
+fn rate(per_hour: f64) -> String {
+    if per_hour >= 9.95 {
+        format!("{per_hour:.0}")
+    } else if per_hour >= 0.095 {
+        format!("{per_hour:.1}")
+    } else {
+        let decimals = (1 - per_hour.log10().floor() as i32).max(1) as usize;
+        format!("{per_hour:.decimals$}")
+    }
+}
+
 /// Why a change is at its place in its lane: its votes over its review
 /// time, and the rules that move it, after its bases and with its
 /// duplicates.
@@ -784,14 +786,10 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
         0 => format!("no votes, {time}"),
         n => {
             let per_hour = n as f64 / change.size.hours.max(order::MIN_HOURS);
-            let per_hour = if per_hour < 9.95 {
-                format!("{per_hour:.1}")
-            } else {
-                format!("{per_hour:.0}")
-            };
             format!(
-                "{} over {time}, {per_hour} an hour",
-                counted(n as usize, "vote")
+                "{} over {time}, {} an hour",
+                counted(n as usize, "vote"),
+                rate(per_hour)
             )
         }
     }];
@@ -1569,12 +1567,22 @@ fn glossary(out: &mut String, report: &Report) {
             rules.small
         )
     };
-    let depended_on = if rules.depended_on.is_empty() {
-        String::new()
+    // What keeps an edit of one end point from low, and what is shared.
+    let (contained, medium, shared) = if rules.depended_on.is_empty() {
+        (
+            "edits at most one end point and no shared source".to_string(),
+            "it edits shared source, or more than one end point".to_string(),
+            "source in no end point, or in a careful file".to_string(),
+        )
     } else {
-        format!(
-            ", in an end point other code runs on ({})",
-            listed(&rules.depended_on)
+        let runs_on = listed(&rules.depended_on);
+        (
+            format!(
+                "edits at most one end point, not one of the {runs_on}, which other code runs \
+                 on, and no shared source"
+            ),
+            format!("it edits shared source, more than one end point, or one of the {runs_on}"),
+            format!("source in no end point, in one of the {runs_on}, or in a careful file"),
         )
     };
     let terms = [
@@ -1617,10 +1625,8 @@ fn glossary(out: &mut String, report: &Report) {
                 "H, M or L, shown as a letter as well as a color. High when it changes {careful}, \
                  or edits at least {:.0}% of a kind's end points, and three or more; lowered to \
                  medium when it has tests and at most {} lines of shared source. Low when it only \
-                 adds end points{low_types}, or edits at most one end point and no shared source. \
-                 Otherwise medium: it edits shared source, or more than one end point. Shared \
-                 source is code other code depends on: source in no end point{depended_on}, or in \
-                 a careful file.",
+                 adds end points{low_types}, or {contained}. Otherwise medium: {medium}, as each \
+                 row says. Shared source is code other code depends on: {shared}.",
                 rules.wide * 100.0,
                 rules.small
             ),
@@ -1860,6 +1866,20 @@ mod tests {
             esc("<b>\"x\" & 'y'</b> \u{2014} \u{2060}caf\u{e9}\u{7}"),
             "&lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt; &#x2014; &#x2060;caf&#xe9;&#xfffd;"
         );
+    }
+
+    #[test]
+    fn a_small_rate_of_votes_is_not_shown_as_none() {
+        for (per_hour, shown) in [
+            (39.4, "39"),
+            (9.96, "10"),
+            (3.66, "3.7"),
+            (0.1, "0.1"),
+            (0.022, "0.022"),
+            (0.0012, "0.0012"),
+        ] {
+            assert_eq!(rate(per_hour), shown, "{per_hour}");
+        }
     }
 
     #[test]

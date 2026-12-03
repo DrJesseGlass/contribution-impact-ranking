@@ -159,16 +159,16 @@ impl Classifier {
         })
     }
 
-    /// The machines a change's code is specific to, by name, judged from
-    /// what the local clone says about it: a file under a machine's paths,
-    /// or a file whose changed lines name that machine's cfg predicates and
-    /// no other machine's. A file naming several machines selects between
-    /// them, like device selection or a SIMD dispatch, and is for all.
     /// Every type's name, in the config's order.
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
         self.types.iter().map(|(name, _)| name.as_str())
     }
 
+    /// The machines a change's code is specific to, by name, judged from
+    /// what the local clone says about it: a file under a machine's paths,
+    /// or a file whose changed lines name that machine's cfg predicates and
+    /// no other machine's. A file naming several machines selects between
+    /// them, like device selection or a SIMD dispatch, and is for all.
     pub fn machines(&self, facts: &Facts) -> Vec<String> {
         let mut found: BTreeSet<usize> = BTreeSet::new();
         for file in &facts.files {

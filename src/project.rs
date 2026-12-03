@@ -260,16 +260,38 @@ pub struct Wanted {
     pub values: BTreeMap<&'static str, Value>,
 }
 
-/// Each open pull request of `report`, as its item should be.
+/// The page `sync-project --page` names: an http or https URL with a
+/// host, so that no item links to a path of GitHub's own.
+pub fn page_url(page: &str) -> Result<String, String> {
+    let page = page.trim();
+    let host = page
+        .strip_prefix("https://")
+        .or_else(|| page.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return Err(format!("not the page's http or https URL: {page:?}"));
+    }
+    Ok(page.to_string())
+}
+
 /// The link to row `number` of the page at `page`, the URL of its
-/// directory or of its file.
+/// directory or of its file, with any query it has.
 pub fn row_link(page: &str, number: u64) -> String {
     let page = page.trim();
-    if page.ends_with(".html") {
-        format!("{page}#pr-{number}")
+    let page = page.split_once('#').map_or(page, |(page, _)| page);
+    let (path, query) = page.split_once('?').unwrap_or((page, ""));
+    let path = if path.ends_with(".html") {
+        path.to_string()
     } else {
-        format!("{}/#pr-{number}", page.trim_end_matches('/'))
-    }
+        format!("{}/", path.trim_end_matches('/'))
+    };
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    format!("{path}{query}#pr-{number}")
 }
 
 /// What the board should hold for each open pull request of `report`; with

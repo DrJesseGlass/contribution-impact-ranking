@@ -198,7 +198,7 @@ enum Command {
         /// The report's page, as Pages serves it: each item's Report field
         /// links to its pull request's row. Without it, the field is left
         /// as it is.
-        #[arg(long)]
+        #[arg(long, value_parser = project::page_url)]
         page: Option<String>,
         /// Archive most of the board's items if the report says so. Without
         /// it, a sync that would archive more than half the open items, and

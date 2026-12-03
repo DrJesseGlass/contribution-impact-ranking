@@ -193,10 +193,15 @@ fn tiers_keep_the_parts_that_set_them() {
     );
     assert_eq!(risk(3666).reasons, [Reason::Contained]);
     // Moving the Gemma models into one module edits each it moves.
-    assert!(risk(3325).reasons.is_empty());
+    assert_eq!(risk(3325).reasons, [Reason::Several(4)]);
     // The stray gemma4 edits are a second end point edited.
-    assert!(risk(3458).reasons.is_empty());
+    assert_eq!(risk(3458).reasons, [Reason::Several(2)]);
     assert_eq!(risk(3458).shared_source, 0.0);
+    // A backend is an end point other code runs on.
+    assert_eq!(
+        risk(3664).reasons,
+        [Reason::SharedSource, Reason::RunsOn("backends".into())]
+    );
     // DeepSeek V3 adds kernels to every backend.
     assert!(risk(2745).reasons.contains(&Reason::Wide {
         kind: "backends".into(),

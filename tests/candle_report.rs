@@ -1350,22 +1350,25 @@ fn each_row_links_to_itself_and_says_why_it_is_at_its_place() {
     assert!(row(&html, 3379).contains("<small>39 votes over "));
     assert!(row(&html, 3379).contains(&format!(", {per_hour} an hour")));
     // A medium pull request says why it isn't low.
-    for change in report
-        .changes
-        .iter()
-        .filter(|c| c.risk.tier == Tier::Medium && c.risk.reasons.is_empty())
-    {
-        let why = if change.risk.shared_source > 0.0 {
-            ": edits shared source"
-        } else {
-            ": edits more than one end point"
-        };
+    for (number, why) in [
+        (3458, "edits 2 end points"),
+        (
+            3664,
+            "edits shared source; edits one of the backends, which other code runs on",
+        ),
+    ] {
         assert!(
-            row(&html, change.number).contains(why),
-            "#{}",
-            change.number
+            row(&html, number).contains(&format!("<b>M</b> medium</span>: {why}<small>")),
+            "#{number}"
         );
     }
+    assert!(
+        report
+            .changes
+            .iter()
+            .filter(|c| c.risk.tier == Tier::Medium)
+            .all(|c| !c.risk.reasons.is_empty())
+    );
     // #3668 comes after those of its bases in its lane.
     let head = report.change(3668).unwrap();
     let bases: Vec<u64> = [3664, 3665, 3666, 3667]
@@ -1454,7 +1457,12 @@ fn the_glossary_states_the_targets_rules() {
     assert!(glossary.contains("has only the types docs and infra and at most 50 lines"));
     assert!(glossary.contains("the low-risk changes of type cpu-perf, which are never batched"));
     assert!(glossary.contains("edits at least 10% of a kind&#39;s end points"));
-    assert!(glossary.contains("in an end point other code runs on (backends)"));
+    assert!(glossary.contains(
+        "or edits at most one end point, not one of the backends, which other code runs on, \
+         and no shared source. Otherwise medium: it edits shared source, more than one end \
+         point, or one of the backends, as each row says. Shared source is code other code \
+         depends on: source in no end point, in one of the backends, or in a careful file."
+    ));
     for name in ["model-add", "model-change", "op-kernel", "cpu-perf", "docs"] {
         assert!(glossary.contains(name), "{name}");
     }

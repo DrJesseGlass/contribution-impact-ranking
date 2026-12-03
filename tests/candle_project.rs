@@ -98,9 +98,36 @@ fn each_pull_request_holds_its_lane_place_and_evidence() {
         "https://someone.github.io/ranking/#pr-7"
     );
     assert_eq!(
-        project::row_link("file:///tmp/report/index.html", 7),
-        "file:///tmp/report/index.html#pr-7"
+        project::row_link("https://someone.example/ranking/index.html", 7),
+        "https://someone.example/ranking/index.html#pr-7"
     );
+    // A query is kept, and a fragment replaced.
+    assert_eq!(
+        project::row_link("https://someone.example/ranking/?v=2#tab=checks", 7),
+        "https://someone.example/ranking/?v=2#pr-7"
+    );
+    assert_eq!(
+        project::row_link("https://someone.example/ranking/index.html?v=2", 7),
+        "https://someone.example/ranking/index.html?v=2#pr-7"
+    );
+    // --page takes only a web page's URL: never an empty one, which would
+    // link to GitHub's own paths.
+    for page in [
+        "https://someone.github.io/ranking/",
+        " http://localhost:8765 ",
+    ] {
+        assert_eq!(project::page_url(page), Ok(page.trim().to_string()));
+    }
+    for page in [
+        "",
+        "  ",
+        "https://",
+        "https:///ranking",
+        "someone.github.io/ranking",
+        "file:///tmp/index.html",
+    ] {
+        assert!(project::page_url(page).is_err(), "{page:?}");
+    }
     // #3458 adds Qwen3-Embedding and edits Gemma 4.
     let stray = values(&wanted, 3458);
     assert_eq!(stray[TYPES], text("model-add"));
