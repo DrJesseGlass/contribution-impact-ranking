@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod model;
 pub mod order;
 pub mod problems;
+pub mod project;
 pub mod repo;
 pub mod report;
 pub mod scores;

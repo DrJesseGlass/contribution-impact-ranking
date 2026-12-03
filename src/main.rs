@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -10,6 +11,7 @@ use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::local;
 use contribution_impact_ranking::model::{Item, ItemKind};
 use contribution_impact_ranking::order::Lane;
+use contribution_impact_ranking::project::{self, BoardRef, Sync};
 use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
@@ -160,6 +162,45 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Put every open pull request on a GitHub project board, with its lane,
+    /// place, risk tier, votes, review hours, types, topics, checks,
+    /// cluster, stack and machines as fields.
+    ///
+    /// Builds the report like `report`. Creates the fields the board lacks,
+    /// adds the pull requests it lacks, writes only fields whose value
+    /// changed, and archives the items of pull requests no longer open;
+    /// other items and fields are left alone. Needs a token with the
+    /// project scope, read like record-fixtures: `gh auth refresh -s
+    /// project` adds it to the GitHub CLI's.
+    SyncProject {
+        /// The target's TOML file.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The board's URL, e.g. https://github.com/users/<login>/projects/<number>.
+        #[arg(long)]
+        project: BoardRef,
+        /// Read the board and say what would change, without changing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Stop sending changes after this many minutes; the next sync
+        /// carries on. A first sync of a large backlog takes most of an hour.
+        #[arg(long)]
+        minutes: Option<u64>,
+        /// Archive most of the board's items if the report says so. Without
+        /// it, a sync that would archive more than half the open items, and
+        /// more than 10, is refused: the report is more likely broken.
+        #[arg(long)]
+        allow_archive: bool,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -197,6 +238,27 @@ fn main() -> Result<ExitCode> {
             db,
             out,
         } => write_report(&target, &repo, &rev, db, out),
+        Command::SyncProject {
+            target,
+            repo,
+            rev,
+            db,
+            project,
+            dry_run,
+            minutes,
+            allow_archive,
+        } => sync_project(
+            &target,
+            &repo,
+            &rev,
+            db,
+            project,
+            SyncRun {
+                dry_run,
+                minutes,
+                allow_archive,
+            },
+        ),
     }
 }
 
@@ -465,6 +527,78 @@ fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> 
         }
     }
     print_usage(&github);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How `sync-project` goes about it.
+struct SyncRun {
+    dry_run: bool,
+    minutes: Option<u64>,
+    allow_archive: bool,
+}
+
+fn sync_project(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    board: BoardRef,
+    run: SyncRun,
+) -> Result<ExitCode> {
+    let report = build_report(target, repo_path, rev, db, &[])?.report;
+    let wanted = project::wanted(&report);
+    let url = format!(
+        "https://github.com/{}/{}/projects/{}",
+        if board.organization { "orgs" } else { "users" },
+        board.login,
+        board.number
+    );
+    let mut sync = Sync::new(Http::new(github::token()?), board, &report.repository);
+    if let Some(minutes) = run.minutes {
+        sync = sync.with_budget(Duration::from_secs(minutes * 60));
+    }
+    let mut read = sync.read()?;
+    let managed = read.items.iter().filter(|i| i.number.is_some()).count();
+    println!(
+        "{url} ({:?}): {} items, {managed} of them {} pull requests; {} open in the report",
+        read.title,
+        read.items.len(),
+        report.repository,
+        wanted.len()
+    );
+    let plan = project::plan(&read, &wanted)?;
+    if !run.allow_archive {
+        plan.check_archive(&read)?;
+    }
+    if run.dry_run {
+        println!("would {}", plan.describe());
+    } else if !plan.is_empty() {
+        println!("{}", plan.describe());
+        let applied = sync.apply(&mut read, &plan)?;
+        println!(
+            "created {} fields, added {}, brought back {}, wrote {} fields, archived {}",
+            applied.created, applied.added, applied.unarchived, applied.written, applied.archived
+        );
+        if applied.missing > 0 {
+            eprintln!(
+                "warning: GitHub no longer has {} of the pull requests to add",
+                applied.missing
+            );
+        }
+        if applied.stopped {
+            println!(
+                "stopped after {} minutes; the next sync carries on",
+                run.minutes.unwrap_or_default()
+            );
+        }
+    } else {
+        println!("nothing to change");
+    }
+    let (cost, remaining, requests) = sync.usage();
+    let remaining = remaining.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    println!(
+        "GitHub GraphQL: {requests} requests; reads cost {cost} points, {remaining} left this hour"
+    );
     Ok(ExitCode::SUCCESS)
 }
 
