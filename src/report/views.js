@@ -29,6 +29,8 @@
   // A problem's issues, each shown only under its own topics.
   const issueTagged = [...document.querySelectorAll('[data-issue-topics]')];
   const counted = [...document.querySelectorAll('nav.tabs .count, .shown')];
+  const firstOnly = [...document.querySelectorAll('[data-first]')];
+  const tallies = [...document.querySelectorAll('.tally')];
   for (const c of counted) c.dataset.total = c.textContent;
   const state = {
     tab: 'overview',
@@ -137,6 +139,26 @@
   function filter() {
     for (const el of tagged) el.hidden = !shows(el);
     for (const el of issueTagged) el.hidden = !has(el.dataset.issueTopics);
+    // The overview's lists hold the first few of each topic: they show
+    // the first few the filter leaves, and their counts are the topic's.
+    for (const list of firstOnly) {
+      const first = Number(list.dataset.first);
+      let left = first;
+      for (const li of list.querySelectorAll('li[data-topics]')) {
+        if (li.hidden) continue;
+        if (left > 0) left--;
+        else li.hidden = true;
+      }
+      list.querySelector('li.empty').hidden = left < first;
+    }
+    for (const t of tallies) {
+      const of = {};
+      for (const pair of t.dataset.byTopic.split(' ').filter(Boolean)) {
+        const at = pair.lastIndexOf('=');
+        of[pair.slice(0, at)] = pair.slice(at + 1);
+      }
+      t.textContent = state.topic ? of[state.topic] || '0' : t.dataset.all;
+    }
     for (const c of counted) {
       const where = c.closest('nav') ? document.getElementById(c.parentNode.hash.slice(1)) : c.closest('section');
       const n = [...where.querySelectorAll('[data-topics]')]
@@ -171,7 +193,7 @@
       writeHash();
       render();
       if (target === tab) window.scrollTo(0, 0);
-      else target.scrollIntoView({ block: 'center' });
+      else showRow(target);
       return;
     }
     const params = new URLSearchParams(hash);
@@ -185,6 +207,24 @@
     if (n && pr(n)) choose(n);
     writeHash();
     render();
+    // A link to a row of the review order, as the address bar holds it.
+    const row = state.tab === 'review' && state.pr && document.getElementById('pr-' + state.pr);
+    if (row && !row.hidden) showRow(row);
+  }
+  // Shows a part of the page; a row in its table's box, the box below the
+  // bar with its header showing, and the row in the middle of it, or, if
+  // it is too tall for that, just below the header.
+  function showRow(target) {
+    const box = target.closest('.scroll');
+    if (!box) {
+      target.scrollIntoView({ block: 'center' });
+      return;
+    }
+    box.scrollIntoView({ block: 'start' });
+    const head = box.querySelector('thead');
+    const below = head ? head.offsetHeight : 0;
+    const at = target.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    box.scrollTop += at - Math.max(below, (box.clientHeight - target.offsetHeight) / 2);
   }
   // The tab is always written with the rest: #pr=N alone is a step 8
   // link, to the work graph.

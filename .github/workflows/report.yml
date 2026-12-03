@@ -171,6 +171,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.PROJECT_TOKEN }}
           PROJECT: ${{ vars.PROJECT }}
+          PAGES: ${{ vars.PAGES }}
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
         run: |
           # Unset, or not given to a fork's pull request.
@@ -182,9 +183,15 @@ jobs:
           if [ "$ON_MAIN" != "true" ]; then
             dry=(--dry-run)
           fi
+          # Each item links to its row of the page Pages serves.
+          page=()
+          if [ "$PAGES" = "true" ]; then
+            owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+            page=(--page "https://$owner.github.io/${GITHUB_REPOSITORY#*/}/")
+          fi
           {
             echo '```'
-            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" --minutes 30 "${dry[@]}"
+            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" --minutes 30 "${page[@]}" "${dry[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

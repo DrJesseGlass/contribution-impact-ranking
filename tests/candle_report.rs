@@ -13,7 +13,7 @@ use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
-use contribution_impact_ranking::scores::Scorer;
+use contribution_impact_ranking::scores::{Scorer, Tier};
 use contribution_impact_ranking::topics::Topics;
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
 
@@ -772,7 +772,7 @@ fn filtered_to_core_training_every_tab_shows_only_its_work() {
 }
 
 #[test]
-fn the_page_opens_on_the_overview_with_the_topics_first() {
+fn the_page_opens_on_what_to_do_then_the_topics() {
     let (mut report, views) = views();
     // A topic only issues have: no bar beside its 0.
     report.topics.push(TopicCount {
@@ -810,10 +810,18 @@ fn the_page_opens_on_the_overview_with_the_topics_first() {
         assert!(found > at, "{tab}");
         at = found;
     }
-    // The overview counts the topics, the largest first, and links each
-    // to its review order; what has no topic is counted last.
+    // The overview opens on what to do, then counts the topics, the
+    // largest first, and links each to its review order; what has no topic
+    // is counted last.
     let overview = &html[html.find("<section id=\"overview\"").unwrap()
         ..html.find("<section id=\"review\"").unwrap()];
+    assert!(overview.starts_with(
+        "<section id=\"overview\" class=\"tab\">\n<h2>Overview</h2>\n<div class=\"todo\">\n\
+         <h3>What to do</h3>"
+    ));
+    assert!(
+        overview.find("<h3>Topics</h3>").unwrap() > overview.find("<h4>May close</h4>").unwrap()
+    );
     let counts: Vec<usize> = overview
         .split("style=\"width: ")
         .skip(1)
@@ -1152,4 +1160,306 @@ fn one_issue_is_one_problem() {
         "<p>In all, 1 issue is 1 problem, which 1 pull request fixes; 0 solve more than one \
          problem.</p>"
     ));
+}
+
+/// The pull requests a list under "What to do" holds, after `heading`, each
+/// with whether it is hidden until the topic filter shows it.
+fn todo_list(html: &str, heading: &str) -> Vec<(u64, bool)> {
+    let at = html.find(heading).unwrap_or_else(|| panic!("no {heading}"));
+    let start = at + html[at..].find("<ul class=\"todo-list\"").unwrap();
+    let end = start + html[start..].find("</ul>").unwrap();
+    html[start..end]
+        .split("<li")
+        .skip(1)
+        .filter(|li| !li.starts_with(" class=\"empty\""))
+        .map(|li| {
+            let n = &li[li.find("href=\"#pr-").unwrap() + 10..];
+            let n: u64 = n[..n.find('"').unwrap()].parse().unwrap();
+            (n, li[..li.find('>').unwrap()].ends_with(" hidden"))
+        })
+        .collect()
+}
+
+/// Of `held`, which must keep the order of `all`, the first `first` are
+/// shown and the rest hidden, and it holds the first `first` of every topic.
+fn holds_the_first_of_each_topic(report: &Report, all: &[u64], held: &[(u64, bool)], first: usize) {
+    let shown: Vec<u64> = held.iter().filter(|(_, h)| !h).map(|(n, _)| *n).collect();
+    assert_eq!(shown, all.iter().copied().take(first).collect::<Vec<_>>());
+    let numbers: Vec<u64> = held.iter().map(|(n, _)| *n).collect();
+    let mut place = all.iter().map(|n| numbers.iter().position(|m| m == n));
+    let mut last = None;
+    for at in place.by_ref().flatten() {
+        assert!(Some(at) > last || last.is_none(), "out of order");
+        last = Some(at);
+    }
+    for topic in &report.topics {
+        let of_topic = all.iter().filter(|n| {
+            report
+                .change(**n)
+                .unwrap()
+                .topics
+                .iter()
+                .any(|t| t.name == topic.name)
+        });
+        for n in of_topic.take(first) {
+            assert!(numbers.contains(n), "#{n} of {}", topic.name);
+        }
+    }
+}
+
+/// The changes that break any of `checks`, in review order.
+fn breaking(report: &Report, checks: &[&str]) -> Vec<u64> {
+    let mut changes: Vec<_> = report
+        .changes
+        .iter()
+        .filter(|c| c.checks.iter().any(|k| checks.contains(&k.name())))
+        .collect();
+    changes.sort_by_key(|c| (c.lane, c.rank));
+    changes.iter().map(|c| c.number).collect()
+}
+
+#[test]
+fn what_to_do_names_the_next_reviews_and_whom_to_ask() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    let todo =
+        &html[html.find("<div class=\"todo\">").unwrap()..html.find("<h3>Topics</h3>").unwrap()];
+    // The terms the lists use are explained before them, and linked to the
+    // glossary, where each has an id.
+    let lists = todo.find("<h4>Review next</h4>").unwrap();
+    for term in [
+        "term-lane",
+        "term-tier",
+        "term-reach",
+        "term-votes",
+        "term-effective-lines",
+    ] {
+        assert!(
+            todo.find(&format!("<a href=\"#{term}\">")).unwrap() < lists,
+            "{term}"
+        );
+    }
+    for term in [
+        "lane",
+        "reach",
+        "effective-lines",
+        "tier",
+        "types",
+        "checks",
+        "votes",
+        "work-graph",
+    ] {
+        assert!(html.contains(&format!("<dt id=\"term-{term}\">")), "{term}");
+    }
+    // The glossary follows the lists, and comes before the topics.
+    let glossary = todo.find("<details id=\"glossary\"").unwrap();
+    assert!(glossary > todo.find("<h4>May close</h4>").unwrap());
+    assert!(todo.contains(&format!(" at {:.0} an hour.", report.lines_per_hour)));
+    // Each lane's next three, in its order, with their size and votes.
+    for lane in Lane::ALL {
+        let name = lane.name();
+        let heading = format!("<h5>{}{} lane", name[..1].to_uppercase(), &name[1..]);
+        let held = todo_list(todo, &heading);
+        holds_the_first_of_each_topic(&report, &report.lanes[&lane], &held, 3);
+    }
+    let first = report.lanes[&Lane::Careful][0];
+    let change = report.change(first).unwrap();
+    assert!(todo.contains(&format!(
+        "<small>place 1; {} effective line{}, about ",
+        change.size.effective.round(),
+        if change.size.effective.round() == 1.0 {
+            ""
+        } else {
+            "s"
+        }
+    )));
+    // Whom to ask to split their work, and what may close, in review order.
+    let split = breaking(&report, &["too-large", "edits-others"]);
+    holds_the_first_of_each_topic(&report, &split, &todo_list(todo, "<h4>Ask the authors"), 5);
+    assert!(todo.contains(&format!(
+        "<span class=\"tally\" data-all=\"{}\"",
+        split.len()
+    )));
+    let close = breaking(&report, &["duplicates", "fixes-closed"]);
+    assert!(!close.is_empty());
+    holds_the_first_of_each_topic(&report, &close, &todo_list(todo, "<h4>May close</h4>"), 5);
+    // #3458 is too large, and adds Qwen3-Embedding and edits Gemma 4.
+    if split.iter().take(5).any(|n| *n == 3458) {
+        assert!(todo.contains("adds "));
+    }
+}
+
+#[test]
+fn a_tally_counts_each_topic() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    let close = breaking(&report, &["duplicates", "fixes-closed"]);
+    let at = html.find("<h4>May close</h4>").unwrap();
+    let tally = &html[at + html[at..].find("data-by-topic=\"").unwrap() + 15..];
+    let tally = &tally[..tally.find('"').unwrap()];
+    for pair in tally.split(' ') {
+        let (topic, count) = pair.rsplit_once('=').unwrap();
+        let of_topic = close
+            .iter()
+            .filter(|n| {
+                report
+                    .change(**n)
+                    .unwrap()
+                    .topics
+                    .iter()
+                    .any(|t| t.name == topic)
+            })
+            .count();
+        assert_eq!(count.parse::<usize>().unwrap(), of_topic, "{topic}");
+    }
+}
+
+#[test]
+fn each_row_links_to_itself_and_says_why_it_is_at_its_place() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    // The columns say what they hold.
+    for (name, gloss) in [
+        ("Place", "in the lane, and why"),
+        ("Reach", "end points +added ~edited"),
+        ("Size", "effective lines"),
+        ("Risk", "tier H, M or L, and why"),
+    ] {
+        assert!(html.contains(&format!(
+            "<th scope=\"col\">{name}<small>{gloss}</small></th>"
+        )));
+    }
+    for change in &report.changes {
+        let row = row(&html, change.number);
+        assert!(
+            row.contains(&format!(
+                "<td><a class=\"place\" href=\"#pr-{0}\" title=\"A link to this row\">{1}</a><small>",
+                change.number, change.rank
+            )),
+            "#{}",
+            change.number
+        );
+    }
+    // #3379 has its own 2 votes and #344's 37, a number per hour of review.
+    let per_hour = 39.0 / report.change(3379).unwrap().size.hours;
+    let per_hour = if per_hour < 9.95 {
+        format!("{per_hour:.1}")
+    } else {
+        format!("{per_hour:.0}")
+    };
+    assert!(row(&html, 3379).contains("<small>39 votes over "));
+    assert!(row(&html, 3379).contains(&format!(", {per_hour} an hour")));
+    // A medium pull request says why it isn't low.
+    for change in report
+        .changes
+        .iter()
+        .filter(|c| c.risk.tier == Tier::Medium && c.risk.reasons.is_empty())
+    {
+        let why = if change.risk.shared_source > 0.0 {
+            ": edits shared source"
+        } else {
+            ": edits more than one end point"
+        };
+        assert!(
+            row(&html, change.number).contains(why),
+            "#{}",
+            change.number
+        );
+    }
+    // #3668 comes after those of its bases in its lane.
+    let head = report.change(3668).unwrap();
+    let bases: Vec<u64> = [3664, 3665, 3666, 3667]
+        .into_iter()
+        .filter(|n| report.change(*n).unwrap().lane == head.lane)
+        .collect();
+    assert!(!bases.is_empty());
+    let after: Vec<String> = bases.iter().map(|n| link(*n)).collect();
+    assert!(row(&html, 3668).contains(&format!(
+        "; after {}, its base{}",
+        after.join(", "),
+        if bases.len() == 1 { "" } else { "s" }
+    )));
+    // The fused backward passes follow the first of them in their lane.
+    let fused = [3526, 3613, 3724, 3823, 4059];
+    let lane = report.change(4059).unwrap().lane;
+    let first = fused
+        .into_iter()
+        .filter(|n| report.change(*n).unwrap().lane == lane)
+        .min_by_key(|n| report.change(*n).unwrap().rank)
+        .unwrap();
+    for n in fused
+        .into_iter()
+        .filter(|n| report.change(*n).unwrap().lane == lane)
+    {
+        let says = format!("follows {}, first in the lane of its ", link(first));
+        assert_eq!(row(&html, n).contains(&says), n != first, "#{n}");
+    }
+}
+
+#[test]
+fn adding_an_end_point_and_editing_others_is_a_reason_to_split() {
+    // #3458 is too large, and adds Qwen3-Embedding and edits Gemma 4: as
+    // only the second, it is still one to ask about.
+    let (mut report, views) = views();
+    let stray = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3458)
+        .unwrap();
+    stray.checks.retain(|c| c.name() != "too-large");
+    assert!(!stray.checks.is_empty());
+    let html = report::html(&report, &views).unwrap();
+    let split = breaking(&report, &["too-large", "edits-others"]);
+    assert!(split.contains(&3458));
+    let held = todo_list(&html, "<h4>Ask the authors");
+    holds_the_first_of_each_topic(&report, &split, &held, 5);
+    assert!(html.contains(&format!(
+        "<span class=\"tally\" data-all=\"{}\"",
+        split.len()
+    )));
+}
+
+#[test]
+fn a_base_first_in_its_cluster_is_said_once() {
+    // #3668 and a base of it in one cluster: the base is first, and said as
+    // its base, not again as its cluster's first.
+    let (mut report, views) = views();
+    let lane = report.change(3668).unwrap().lane;
+    let base = [3664, 3665, 3666, 3667]
+        .into_iter()
+        .find(|n| report.change(*n).unwrap().lane == lane)
+        .unwrap();
+    report.clusters.push(vec![base, 3668]);
+    let cluster = report.clusters.len() - 1;
+    for change in report.changes.iter_mut() {
+        if change.number == base || change.number == 3668 {
+            change.cluster = Some(cluster);
+        }
+    }
+    let html = report::html(&report, &views).unwrap();
+    let row = row(&html, 3668);
+    assert!(row.contains(&link(base)), "{row}");
+    assert!(!row.contains("first in the lane of its"), "{row}");
+}
+
+#[test]
+fn the_glossary_states_the_targets_rules() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    let glossary = &html[html.find("<details id=\"glossary\"").unwrap()..];
+    let glossary = &glossary[..glossary.find("</details>").unwrap()];
+    // Candle's careful files, low-risk types and the type never batched.
+    assert!(glossary.contains("candle-core/src/backprop.rs"));
+    assert!(glossary.contains("candle-core/src/*_backend/device.rs)"));
+    assert!(glossary.contains("has only the types docs and infra and at most 50 lines"));
+    assert!(glossary.contains("the low-risk changes of type cpu-perf, which are never batched"));
+    assert!(glossary.contains("edits at least 10% of a kind&#39;s end points"));
+    assert!(glossary.contains("in an end point other code runs on (backends)"));
+    for name in ["model-add", "model-change", "op-kernel", "cpu-perf", "docs"] {
+        assert!(glossary.contains(name), "{name}");
+    }
+    assert!(glossary.contains(&format!(
+        "Review time assumes {:.0} effective lines an hour",
+        report.lines_per_hour
+    )));
 }

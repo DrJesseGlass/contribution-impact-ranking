@@ -489,7 +489,7 @@ pub(super) fn review_time(size: &Size) -> String {
 }
 
 /// `51 min`, `2.4 h`, `113 h`.
-fn describe_hours(hours: f64) -> String {
+pub(super) fn describe_hours(hours: f64) -> String {
     let minutes = hours * 60.0;
     if minutes < 59.5 {
         format!("{} min", minutes.round().max(1.0))

@@ -117,6 +117,8 @@ pub struct Scorer {
     lines_per_hour: f64,
     one_review: f64,
     careful: Vec<GlobMatcher>,
+    /// The careful files' patterns, as the config gives them.
+    careful_patterns: Vec<String>,
     /// The tests class's paths: a change to any file there has tests,
     /// whatever class weighs it.
     tests: Vec<GlobMatcher>,
@@ -189,6 +191,7 @@ impl Scorer {
             lines_per_hour: config.size.lines_per_hour,
             one_review: config.size.one_review,
             careful: config::globs(&config.risk.careful)?,
+            careful_patterns: config.risk.careful.clone(),
             tests: match &config.size.tests {
                 Some(class) => config::globs(&class.paths)?,
                 None => Vec::new(),
@@ -203,6 +206,33 @@ impl Scorer {
     /// Effective lines one review covers (`[size] one_review`).
     pub fn one_review(&self) -> f64 {
         self.one_review
+    }
+
+    /// The careful files' patterns (`[risk] careful`).
+    pub fn careful(&self) -> &[String] {
+        &self.careful_patterns
+    }
+
+    /// The share of a kind's end points, and how many lines of shared
+    /// source, that make a change high risk and keep it so
+    /// (`[risk] wide` and `small`).
+    pub fn wide_and_small(&self) -> (f64, u64) {
+        (self.wide, self.small)
+    }
+
+    /// The types that alone make a change low risk (`[risk] low_types`).
+    pub fn low_types(&self) -> impl Iterator<Item = &str> {
+        self.low_types.iter().map(String::as_str)
+    }
+
+    /// The end point kinds other code runs on (`[risk] depended_on`).
+    pub fn depended_on(&self) -> impl Iterator<Item = &str> {
+        self.depended_on.iter().map(String::as_str)
+    }
+
+    /// Effective lines an hour of review covers (`[size] lines_per_hour`).
+    pub fn lines_per_hour(&self) -> f64 {
+        self.lines_per_hour
     }
 
     /// The class of `path` and its weight: of the classes it is in, the one

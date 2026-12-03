@@ -136,6 +136,22 @@ pub const CHECKS: &str = "Checks";
 pub const CLUSTER: &str = "Cluster";
 pub const STACK: &str = "Stack";
 pub const MACHINES: &str = "Machines";
+pub const REPORT: &str = "Report";
+
+/// The link to a pull request's row of the report's page, written when the
+/// sync is given the page.
+pub const LINK: Spec = Spec {
+    name: REPORT,
+    kind: Kind::Text,
+};
+
+/// The fields a sync of these values writes: every one of [`FIELDS`], and
+/// [`LINK`] when they hold a page to link to. Without a page, a board's
+/// Report field is left as it is.
+fn written(wanted: &[Wanted]) -> Vec<&'static Spec> {
+    let link = wanted.iter().any(|w| w.values.contains_key(REPORT));
+    FIELDS.iter().chain(link.then_some(&LINK)).collect()
+}
 
 /// Every field the sync writes, in the order it creates them.
 pub const FIELDS: &[Spec] = &[
@@ -245,7 +261,20 @@ pub struct Wanted {
 }
 
 /// Each open pull request of `report`, as its item should be.
-pub fn wanted(report: &Report) -> Vec<Wanted> {
+/// The link to row `number` of the page at `page`, the URL of its
+/// directory or of its file.
+pub fn row_link(page: &str, number: u64) -> String {
+    let page = page.trim();
+    if page.ends_with(".html") {
+        format!("{page}#pr-{number}")
+    } else {
+        format!("{}/#pr-{number}", page.trim_end_matches('/'))
+    }
+}
+
+/// What the board should hold for each open pull request of `report`; with
+/// `page`, the report's page, each links to its row.
+pub fn wanted(report: &Report, page: Option<&str>) -> Vec<Wanted> {
     let stacks: HashMap<u64, &[u64]> = report
         .stacks
         .iter()
@@ -302,6 +331,9 @@ pub fn wanted(report: &Report) -> Vec<Wanted> {
                 HOURS,
                 Value::Number((change.size.hours * 10.0).round() / 10.0),
             );
+            if let Some(page) = page {
+                values.insert(REPORT, Value::Text(row_link(page, change.number)));
+            }
             Wanted {
                 number: change.number,
                 values,
@@ -415,7 +447,8 @@ impl Plan {
 /// exists with another type, or a single select lacks an option.
 pub fn plan(board: &Board, wanted: &[Wanted]) -> Result<Plan> {
     let mut plan = Plan::default();
-    for spec in FIELDS {
+    let specs = written(wanted);
+    for spec in &specs {
         let Some(field) = board.fields.get(spec.name) else {
             plan.create.push(spec.name);
             continue;
@@ -458,7 +491,7 @@ pub fn plan(board: &Board, wanted: &[Wanted]) -> Result<Plan> {
         if item.archived {
             plan.unarchive.push(want.number);
         }
-        for spec in FIELDS {
+        for spec in &specs {
             let have = item.values.get(spec.name);
             match want.values.get(spec.name) {
                 Some(value) if have.is_some_and(|have| have.same(value)) => {}
@@ -638,6 +671,7 @@ impl<T: Transport> Sync<T> {
         for &name in &plan.create {
             let spec = FIELDS
                 .iter()
+                .chain([&LINK])
                 .find(|s| s.name == name)
                 .context("unknown field")?;
             let (name, field) = self.create_field(&board.id, spec)?;
