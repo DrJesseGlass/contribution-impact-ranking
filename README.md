@@ -56,6 +56,10 @@ Milestone 3 puts the report in front of Candle's maintainers. A scheduled
 workflow (`.github/workflows/report.yml`, M3 step 1) runs `snapshot` and
 `report` daily, keeping the snapshot between runs in the Actions cache,
 and will deploy the page to GitHub Pages once the repository is public.
+`sync-project` (step 2) puts every open PR on a GitHub project board, with
+its lane, place, risk tier, votes, review hours, types, topics, checks,
+cluster, stack and machines as fields to group, sort and filter by, writing
+only what changed since the last run.
 
 ## Documents
 

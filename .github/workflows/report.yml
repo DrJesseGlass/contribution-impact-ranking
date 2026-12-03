@@ -60,6 +60,8 @@ jobs:
   report:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      page: ${{ steps.page.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,15 +149,39 @@ jobs:
 
       # Only main's report is published, not one run by hand on a branch.
       - name: Upload the page
+        id: page
         if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ${{ env.OUT }}
           retention-days: 1
 
+      # Puts every open pull request on the board the repository variable
+      # PROJECT names (its URL), with the secret PROJECT_TOKEN, which has the
+      # project scope that GITHUB_TOKEN lacks. Off main, it only says what it
+      # would change. Last, so that a failure here doesn't keep the page
+      # from being deployed.
+      - name: Sync the board
+        if: ${{ vars.PROJECT != '' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PROJECT: ${{ vars.PROJECT }}
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          dry=()
+          if [ "$ON_MAIN" != "true" ]; then
+            dry=(--dry-run)
+          fi
+          {
+            echo '```'
+            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" "${dry[@]}"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   deploy:
     needs: report
-    if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
+    # Once the page is uploaded, even if the board's sync after it failed.
+    if: ${{ !cancelled() && needs.report.outputs.page == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
