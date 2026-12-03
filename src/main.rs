@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -190,6 +191,15 @@ enum Command {
         /// Read the board and say what would change, without changing it.
         #[arg(long)]
         dry_run: bool,
+        /// Stop sending changes after this many minutes; the next sync
+        /// carries on. A first sync of a large backlog takes most of an hour.
+        #[arg(long)]
+        minutes: Option<u64>,
+        /// Archive most of the board's items if the report says so. Without
+        /// it, a sync that would archive more than half the open items, and
+        /// more than 10, is refused: the report is more likely broken.
+        #[arg(long)]
+        allow_archive: bool,
     },
 }
 
@@ -235,7 +245,20 @@ fn main() -> Result<ExitCode> {
             db,
             project,
             dry_run,
-        } => sync_project(&target, &repo, &rev, db, project, dry_run),
+            minutes,
+            allow_archive,
+        } => sync_project(
+            &target,
+            &repo,
+            &rev,
+            db,
+            project,
+            SyncRun {
+                dry_run,
+                minutes,
+                allow_archive,
+            },
+        ),
     }
 }
 
@@ -507,13 +530,20 @@ fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
+/// How `sync-project` goes about it.
+struct SyncRun {
+    dry_run: bool,
+    minutes: Option<u64>,
+    allow_archive: bool,
+}
+
 fn sync_project(
     target: &Path,
     repo_path: &Path,
     rev: &str,
     db: Option<PathBuf>,
     board: BoardRef,
-    dry_run: bool,
+    run: SyncRun,
 ) -> Result<ExitCode> {
     let report = build_report(target, repo_path, rev, db, &[])?.report;
     let wanted = project::wanted(&report);
@@ -523,7 +553,10 @@ fn sync_project(
         board.login,
         board.number
     );
-    let sync = Sync::new(Http::new(github::token()?), board, &report.repository);
+    let mut sync = Sync::new(Http::new(github::token()?), board, &report.repository);
+    if let Some(minutes) = run.minutes {
+        sync = sync.with_budget(Duration::from_secs(minutes * 60));
+    }
     let mut read = sync.read()?;
     let managed = read.items.iter().filter(|i| i.number.is_some()).count();
     println!(
@@ -534,7 +567,10 @@ fn sync_project(
         wanted.len()
     );
     let plan = project::plan(&read, &wanted)?;
-    if dry_run {
+    if !run.allow_archive {
+        plan.check_archive(&read)?;
+    }
+    if run.dry_run {
         println!("would {}", plan.describe());
     } else if !plan.is_empty() {
         println!("{}", plan.describe());
@@ -547,6 +583,12 @@ fn sync_project(
             eprintln!(
                 "warning: GitHub no longer has {} of the pull requests to add",
                 applied.missing
+            );
+        }
+        if applied.stopped {
+            println!(
+                "stopped after {} minutes; the next sync carries on",
+                run.minutes.unwrap_or_default()
             );
         }
     } else {

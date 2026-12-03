@@ -161,20 +161,30 @@ jobs:
       # project scope that GITHUB_TOKEN lacks. Off main, it only says what it
       # would change. Last, so that a failure here doesn't keep the page
       # from being deployed.
+      # A first sync of Candle's backlog takes 45 minutes, more than is left
+      # of the job's hour after a cold build: it stops sending changes after
+      # 30, and the next day's run carries on. The step's timeout is in case
+      # one request hangs past that.
       - name: Sync the board
         if: ${{ vars.PROJECT != '' }}
+        timeout-minutes: 40
         env:
           GITHUB_TOKEN: ${{ secrets.PROJECT_TOKEN }}
           PROJECT: ${{ vars.PROJECT }}
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
         run: |
+          # Unset, or not given to a fork's pull request.
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::warning::PROJECT names a board, but the secret PROJECT_TOKEN is not set here; not syncing it"
+            exit 0
+          fi
           dry=()
           if [ "$ON_MAIN" != "true" ]; then
             dry=(--dry-run)
           fi
           {
             echo '```'
-            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" "${dry[@]}"
+            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" --minutes 30 "${dry[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

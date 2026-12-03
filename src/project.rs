@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as Json, json};
@@ -29,6 +30,9 @@ use crate::checks;
 use crate::github::Transport;
 use crate::report::{Report, numbered};
 
+/// Archiving more than this many items, and more than half the board, needs
+/// to be allowed.
+const MASS_ARCHIVE: usize = 10;
 /// How many items a page of the board reads.
 const ITEM_PAGE: usize = 100;
 /// How many pull requests' ids one query looks up.
@@ -54,8 +58,18 @@ impl FromStr for BoardRef {
     type Err = anyhow::Error;
 
     fn from_str(url: &str) -> Result<Self> {
-        let path = url.trim().trim_end_matches('/');
-        let path = path.strip_prefix("https://github.com/").unwrap_or(path);
+        // As a browser copies it: with a scheme, a query or a fragment.
+        let path = url.trim();
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let path = path.trim_end_matches('/');
+        let path = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| path.strip_prefix(scheme))
+            .unwrap_or(path);
+        let path = ["www.github.com/", "github.com/"]
+            .iter()
+            .find_map(|host| path.strip_prefix(host))
+            .unwrap_or(path);
         let parts: Vec<&str> = path.split('/').collect();
         let bad = || {
             format!(
@@ -359,6 +373,21 @@ impl Plan {
             && self.archive.is_empty()
     }
 
+    /// Refuses to archive most of `board`'s items at once, unless that is
+    /// few: a report with few or no open pull requests is more likely
+    /// broken (an empty snapshot, a renamed repository) than true.
+    pub fn check_archive(&self, board: &Board) -> Result<()> {
+        let open = managed(board).values().filter(|i| !i.archived).count();
+        let archive = self.archive.len();
+        if archive > MASS_ARCHIVE && archive * 2 > open {
+            bail!(
+                "the sync would archive {archive} of the board's {open} open items: \
+                 check that the snapshot is up to date, or allow it"
+            );
+        }
+        Ok(())
+    }
+
     /// One line: what it creates, adds, writes and archives.
     pub fn describe(&self) -> String {
         if self.is_empty() {
@@ -414,16 +443,7 @@ pub fn plan(board: &Board, wanted: &[Wanted]) -> Result<Plan> {
             }
         }
     }
-    // An item not archived wins over an archived one of the same number.
-    let mut items: HashMap<u64, &BoardItem> = HashMap::new();
-    for item in &board.items {
-        if let Some(number) = item.number {
-            let kept = items.entry(number).or_insert(item);
-            if kept.archived && !item.archived {
-                *kept = item;
-            }
-        }
-    }
+    let items = managed(board);
     for want in wanted {
         let Some(item) = items.get(&want.number) else {
             plan.add.push(want.number);
@@ -466,6 +486,22 @@ pub fn plan(board: &Board, wanted: &[Wanted]) -> Result<Plan> {
     Ok(plan)
 }
 
+/// The item holding each pull request of the target repository: the first
+/// one not archived, or else the first. `plan` and `apply` both go by it, so
+/// a board holding a pull request twice is compared and written alike.
+fn managed(board: &Board) -> HashMap<u64, &BoardItem> {
+    let mut items: HashMap<u64, &BoardItem> = HashMap::new();
+    for item in &board.items {
+        if let Some(number) = item.number {
+            let kept = items.entry(number).or_insert(item);
+            if kept.archived && !item.archived {
+                *kept = item;
+            }
+        }
+    }
+    items
+}
+
 /// What a sync did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -476,6 +512,8 @@ pub struct Applied {
     pub archived: usize,
     /// Pull requests GitHub no longer has, so not added.
     pub missing: usize,
+    /// It stopped at its time budget; the next sync carries on.
+    pub stopped: bool,
 }
 
 /// Reads and writes one board.
@@ -487,6 +525,9 @@ pub struct Sync<T> {
     cost: Cell<u64>,
     remaining: Cell<Option<u64>>,
     requests: Cell<usize>,
+    /// When to stop sending mutations.
+    deadline: Option<Instant>,
+    stopped: Cell<bool>,
 }
 
 impl<T: Transport> Sync<T> {
@@ -498,7 +539,17 @@ impl<T: Transport> Sync<T> {
             cost: Cell::new(0),
             remaining: Cell::new(None),
             requests: Cell::new(0),
+            deadline: None,
+            stopped: Cell::new(false),
         }
+    }
+
+    /// Stops sending mutations once `budget` has passed. What is left is
+    /// done by the next sync, which plans from the board as it then is: a
+    /// first sync of Candle's backlog takes 45 minutes.
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.deadline = Some(Instant::now() + budget);
+        self
     }
 
     /// GraphQL points the reads cost, what the last read said is left, and
@@ -553,6 +604,9 @@ impl<T: Transport> Sync<T> {
                     .and_then(Json::as_str)
                     .unwrap_or_default()
                     .to_string();
+                if more(project.get("fields")) {
+                    bail!("the board has more than 100 fields, and the sync reads 100");
+                }
                 // A field type the query doesn't select comes back empty.
                 for node in nodes(project.get("fields")).filter(|n| n.get("id").is_some()) {
                     let (name, field) = parse_field(node)?;
@@ -576,8 +630,9 @@ impl<T: Transport> Sync<T> {
         Ok(board)
     }
 
-    /// Makes `board` hold what `plan` says, updating it to match. Prints
-    /// progress for long runs.
+    /// Carries out `plan` on the board, until the time budget runs out.
+    /// The fields it creates are added to `board`; its items are left as
+    /// they were read. Prints progress for long runs.
     pub fn apply(&self, board: &mut Board, plan: &Plan) -> Result<Applied> {
         let mut applied = Applied::default();
         for &name in &plan.create {
@@ -589,17 +644,10 @@ impl<T: Transport> Sync<T> {
             board.fields.insert(name, field);
             applied.created += 1;
         }
-        let mut ids: HashMap<u64, String> = board
-            .items
-            .iter()
-            .filter_map(|item| Some((item.number?, item)))
-            .fold(HashMap::new(), |mut ids, (number, item)| {
-                // An item not archived wins, as in `plan`.
-                if !item.archived || !ids.contains_key(&number) {
-                    ids.insert(number, item.id.clone());
-                }
-                ids
-            });
+        let mut ids: HashMap<u64, String> = managed(board)
+            .into_iter()
+            .map(|(number, item)| (number, item.id.clone()))
+            .collect();
 
         // Add the pull requests the board lacks.
         let contents = self.pull_request_ids(&plan.add)?;
@@ -623,7 +671,11 @@ impl<T: Transport> Sync<T> {
             .collect();
         for (numbers, results) in self.run(&adds, "adding")? {
             for (number, result) in numbers.into_iter().zip(results) {
-                let item = result.get("item").context("added no item")?;
+                // Gone since its id was looked up.
+                let Some(item) = result.get("item").filter(|i| !i.is_null()) else {
+                    applied.missing += 1;
+                    continue;
+                };
                 ids.insert(number, string(item, "id")?);
                 // Adding a pull request the board holds archived returns
                 // that item.
@@ -654,7 +706,7 @@ impl<T: Transport> Sync<T> {
                 )
             })
             .collect();
-        applied.unarchived = self.run(&unarchives, "bringing back")?.len_items();
+        applied.unarchived = self.run(&unarchives, "bringing back")?.done();
 
         let mut writes = Vec::new();
         for write in &plan.write {
@@ -698,7 +750,7 @@ impl<T: Transport> Sync<T> {
             };
             writes.push((write.number, op));
         }
-        applied.written = self.run(&writes, "writing")?.len_items();
+        applied.written = self.run(&writes, "writing")?.done();
 
         let archives: Vec<(u64, Op)> = plan
             .archive
@@ -711,7 +763,8 @@ impl<T: Transport> Sync<T> {
                 )
             })
             .collect();
-        applied.archived = self.run(&archives, "archiving")?.len_items();
+        applied.archived = self.run(&archives, "archiving")?.done();
+        applied.stopped = self.stopped.get();
         Ok(applied)
     }
 
@@ -775,12 +828,21 @@ impl<T: Transport> Sync<T> {
         Ok(ids)
     }
 
-    /// Sends `ops` in batches; each batch's numbers with their results.
+    /// Sends `ops` in batches until the time budget runs out; each batch's
+    /// numbers with their results, null for one that failed (a deleted
+    /// item, say).
     fn run(&self, ops: &[(u64, Op)], doing: &str) -> Result<Batches> {
         let mut done = Vec::new();
         let mut sent = 0;
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         for batch in ops.chunks(WRITE_BATCH) {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.stopped.set(true);
+                break;
+            }
             let only: Vec<Op> = batch.iter().map(|(_, op)| op.clone()).collect();
             let (query, variables) = mutation(&only);
             let data = self
@@ -807,8 +869,13 @@ impl<T: Transport> Sync<T> {
 struct Batches(Vec<(Vec<u64>, Vec<Json>)>);
 
 impl Batches {
-    fn len_items(&self) -> usize {
-        self.0.iter().map(|(numbers, _)| numbers.len()).sum()
+    /// How many mutations returned a result.
+    fn done(&self) -> usize {
+        self.0
+            .iter()
+            .flat_map(|(_, results)| results)
+            .filter(|r| !r.is_null())
+            .count()
     }
 }
 
@@ -875,6 +942,7 @@ fn board_query(owner: &str) -> String {
       id
       title
       fields(first: 100) {{
+        pageInfo {{ hasNextPage }}
         nodes {{
           ... on ProjectV2FieldCommon {{ id name dataType }}
           ... on ProjectV2SingleSelectField {{ options {{ id name }} }}
@@ -889,6 +957,7 @@ fn board_query(owner: &str) -> String {
             ... on PullRequest {{ number repository {{ nameWithOwner }} }}
           }}
           fieldValues(first: 50) {{
+            pageInfo {{ hasNextPage }}
             nodes {{
               ... on ProjectV2ItemFieldTextValue {{ text field {{ ... on ProjectV2FieldCommon {{ name }} }} }}
               ... on ProjectV2ItemFieldNumberValue {{ number field {{ ... on ProjectV2FieldCommon {{ name }} }} }}
@@ -937,7 +1006,24 @@ fn parse_field(node: &Json) -> Result<(String, Field)> {
     ))
 }
 
+/// Whether a connection has a page after this one.
+fn more(connection: Option<&Json>) -> bool {
+    connection
+        .and_then(|c| c.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Json::as_bool)
+        == Some(true)
+}
+
 fn parse_item(node: &Json, repo: &str) -> Result<BoardItem> {
+    // Values past the first page would read as empty, and be written on
+    // every sync.
+    if more(node.get("fieldValues")) {
+        bail!(
+            "item {} has more than 50 field values, and the sync reads 50",
+            string(node, "id")?
+        );
+    }
     let content = node.get("content").filter(|c| !c.is_null());
     let number = content
         .filter(|c| {
@@ -999,9 +1085,22 @@ mod tests {
             .unwrap();
         assert!(view.organization);
         assert_eq!((view.login.as_str(), view.number), ("acme", 12));
+        // As browsers copy it, and as people type it.
+        for copied in [
+            "https://github.com/users/someone/projects/3?pane=info",
+            "https://github.com/users/someone/projects/3/views/1?filterQuery=lane%3Afast#top",
+            "https://github.com/users/someone/projects/3#top",
+            "http://github.com/users/someone/projects/3",
+            "https://www.github.com/users/someone/projects/3/",
+            "github.com/users/someone/projects/3",
+            "users/someone/projects/3",
+        ] {
+            assert_eq!(copied.parse::<BoardRef>().unwrap(), user, "{copied}");
+        }
         for bad in [
             "https://github.com/someone/repo",
             "https://github.com/users/someone/projects/x",
+            "https://example.com/users/someone/projects/3",
             "users//projects/3",
         ] {
             assert!(bad.parse::<BoardRef>().is_err(), "{bad}");
@@ -1163,6 +1262,179 @@ mod tests {
             .remove("careful");
         let err = plan(&board, &[]).unwrap_err().to_string();
         assert!(err.contains("lacks the options careful"), "{err}");
+    }
+
+    #[test]
+    fn archiving_most_of_a_board_is_refused() {
+        // 30 open items, and one archived.
+        let board = Board {
+            fields: fields(),
+            items: (1..=30)
+                .map(|n| item(n, false, &[]))
+                .chain([item(31, true, &[])])
+                .collect(),
+            ..Board::default()
+        };
+        let open = |last: u64| (1..=last).map(|n| want(n, &[])).collect::<Vec<_>>();
+        // A report with nothing open, as a broken snapshot gives.
+        let empty = plan(&board, &[]).unwrap();
+        assert_eq!(empty.archive.len(), 30);
+        let err = empty.check_archive(&board).unwrap_err().to_string();
+        assert!(
+            err.contains("would archive 30 of the board's 30 open items"),
+            "{err}"
+        );
+        // 16 of 30 is more than half; 15 is not.
+        let check = |last| plan(&board, &open(last)).unwrap().check_archive(&board);
+        assert!(check(14).is_err());
+        assert!(check(15).is_ok());
+        // A board of 10 may be emptied.
+        let small = Board {
+            fields: fields(),
+            items: (1..=10).map(|n| item(n, false, &[])).collect(),
+            ..Board::default()
+        };
+        plan(&small, &[]).unwrap().check_archive(&small).unwrap();
+    }
+
+    #[test]
+    fn a_pull_request_held_twice_is_written_where_it_was_compared() {
+        let mut board = Board {
+            id: "board".into(),
+            fields: fields(),
+            items: vec![
+                BoardItem {
+                    id: "first".into(),
+                    ..item(1, false, &[(LANE, choice("fast"))])
+                },
+                BoardItem {
+                    id: "second".into(),
+                    ..item(1, false, &[(LANE, choice("careful"))])
+                },
+            ],
+            ..Board::default()
+        };
+        // Compared with the first, which is fast, so written to it.
+        let plan = plan(&board, &[want(1, &[(LANE, choice("careful"))])]).unwrap();
+        assert_eq!(plan.write.len(), 1);
+        let canned = Canned::new([json!({ "m0": {} })]);
+        let board_ref: BoardRef = "https://github.com/users/me/projects/1".parse().unwrap();
+        Sync::new(&canned, board_ref, "o/r")
+            .apply(&mut board, &plan)
+            .unwrap();
+        assert_eq!(canned.asked.borrow()[0].1["a0"]["itemId"], "first");
+    }
+
+    #[test]
+    fn a_mutation_that_fails_is_not_counted() {
+        let mut board = Board {
+            id: "board".into(),
+            fields: fields(),
+            items: vec![item(1, false, &[]), item(2, false, &[])],
+            ..Board::default()
+        };
+        let lane = |number| Write {
+            number,
+            field: LANE,
+            value: Some(choice("fast")),
+        };
+        let plan = Plan {
+            add: vec![3, 4],
+            write: vec![lane(1), lane(2)],
+            ..Plan::default()
+        };
+        let canned = Canned::new([
+            json!({ "repository": { "n3": { "id": "PR_3" }, "n4": { "id": "PR_4" } } }),
+            // #4 was deleted after its id was looked up.
+            json!({ "m0": { "item": { "id": "item-3", "isArchived": false } }, "m1": null }),
+            // Item 1 was deleted by hand after the board was read.
+            json!({ "m0": null, "m1": { "clientMutationId": null } }),
+        ]);
+        let board_ref: BoardRef = "https://github.com/users/me/projects/1".parse().unwrap();
+        let applied = Sync::new(&canned, board_ref, "o/r")
+            .apply(&mut board, &plan)
+            .unwrap();
+        assert_eq!(
+            applied,
+            Applied {
+                added: 1,
+                written: 1,
+                missing: 1,
+                ..Applied::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_sync_stops_at_its_budget_and_not_before() {
+        let board = Board {
+            id: "board".into(),
+            fields: fields(),
+            items: vec![item(1, false, &[]), item(2, false, &[])],
+            ..Board::default()
+        };
+        let plan = Plan {
+            write: vec![Write {
+                number: 1,
+                field: LANE,
+                value: Some(choice("fast")),
+            }],
+            archive: vec![2],
+            ..Plan::default()
+        };
+        let board_ref: BoardRef = "https://github.com/users/me/projects/1".parse().unwrap();
+        // Spent: nothing is sent (an empty Canned fails any request).
+        let canned = Canned::default();
+        let applied = Sync::new(&canned, board_ref.clone(), "o/r")
+            .with_budget(Duration::ZERO)
+            .apply(&mut board.clone(), &plan)
+            .unwrap();
+        assert_eq!(
+            applied,
+            Applied {
+                stopped: true,
+                ..Applied::default()
+            }
+        );
+        // Plenty left: all of it is.
+        let canned = Canned::new([json!({ "m0": {} }), json!({ "m0": {} })]);
+        let applied = Sync::new(&canned, board_ref, "o/r")
+            .with_budget(Duration::from_secs(3600))
+            .apply(&mut board.clone(), &plan)
+            .unwrap();
+        assert_eq!(
+            applied,
+            Applied {
+                written: 1,
+                archived: 1,
+                ..Applied::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_board_or_item_past_one_page_of_fields_is_refused() {
+        let board_ref: BoardRef = "https://github.com/users/me/projects/1".parse().unwrap();
+        let pr = json!({ "number": 1, "repository": { "nameWithOwner": "o/r" } });
+        let mut node = board_item("i1", pr, vec![]);
+        node["fieldValues"]["pageInfo"] = json!({ "hasNextPage": true });
+        let canned = Canned::new([page(false, "c1", vec![node])]);
+        let err = Sync::new(&canned, board_ref.clone(), "o/r")
+            .read()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("item i1 has more than 50 field values"),
+            "{err}"
+        );
+        let mut many = page(false, "c1", vec![]);
+        many["owner"]["projectV2"]["fields"]["pageInfo"] = json!({ "hasNextPage": true });
+        let canned = Canned::new([many]);
+        let err = Sync::new(&canned, board_ref, "o/r")
+            .read()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than 100 fields"), "{err}");
     }
 
     fn page(has_next: bool, cursor: &str, items: Vec<Json>) -> Json {
