@@ -264,15 +264,21 @@ paths = [
 ]
 
 # Gradients that are wrong or missing: dropped, overwritten, scaled wrong,
-# or severed by an op without a backward pass.
+# or severed by an op without a backward pass. Adding the backward pass an
+# op lacks is a fix; a new op with its own isn't.
 [[topics."core-training/gradients"]]
-title = '(?i)\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*|add(s|ing)?)\b.*\b(gradients?|backward|autograd|backprop)\b|\b(gradients?|backward|autograd|backprop)\b.*\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*|scaling|issue)\b'
+title = '(?i)\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*)\b.*\b(gradients?|backward|autograd|backprop)\b|\b(gradients?|backward|autograd|backprop)\b.*\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*|scaling|issue)\b|\badd(s|ing)? (the |a )?backward pass(es)? (to|for)\b'
 
 # Floating-point accuracy: NaN and infinities, precision f16 and bf16 lose,
 # accumulating and keeping tables in f32, rounding, numerically stable
 # forms, and the divergence and zero losses they cause.
 [[topics.numerics]]
-title = '(?i)\bnans?\b|-?\binf\b|precision|numerical(ly)?|\bunstable\b|\bstability\b|\bin f32\b|\bf32 (rope )?tables?\b|f32.internal|round(ing|s)? to nearest|\bulp\b|mantissa|log1p|expm1|subnormal|denormal|cancellation|divergen\w*|word.salad|zero loss'
+title = '(?i)\bnans?\b|\binf\b|numerical(ly)?|\bin f32\b|\bf32 (rope )?tables?\b|f32.internal|round(ing|s)? to nearest|\bulp\b|mantissa|log1p|expm1|subnormal|denormal|cancellation|divergen\w*|word.salad|zero loss'
+
+# Precision lost, not mixed precision or support for a dtype.
+[[topics.numerics]]
+title = '(?i)\bprecision\b'
+title_not = '(?i)mixed.precision|\bsupport'
 
 # The tensor and its ops, on the CPU: what most untyped changes are.
 [[topics.tensor-ops]]

@@ -676,6 +676,8 @@ fn a_subtopic_holds_part_of_its_topic() {
     for number in [3613, 3724, 4059, 4079, 4082] {
         assert!(has(number, "core-training/gradients"), "#{number}");
     }
+    // A new op with its own backward pass is no fix to one.
+    assert!(!has(4060, "core-training/gradients"));
     // Floating-point accuracy: RoPE tables in f32, an op computed in f32.
     for number in [3520, 4060] {
         assert!(has(number, "numerics"), "#{number}");
@@ -756,6 +758,53 @@ fn a_subtopic_holds_part_of_its_topic() {
     assert!(kv < few);
 }
 
+/// Candle's topics of an issue titled `title`: no files, no types.
+fn topics_of_title(title: &str) -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = Config::load(&root.join("targets/huggingface-candle.toml")).unwrap();
+    let listing =
+        std::fs::read_to_string(root.join("tests/fixtures/huggingface-candle-tree.txt")).unwrap();
+    let tree = Tree::from_files(listing.lines().filter(|line| !line.starts_with('#')));
+    let classifier = Classifier::new(&config, tree).unwrap();
+    let topics = Topics::new(&config, &classifier).unwrap();
+    let fixture = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    let mut issue = fixture
+        .items
+        .into_iter()
+        .find(|item| item.number == 344)
+        .unwrap();
+    issue.title = title.into();
+    issue.body = String::new();
+    topics.of(&issue, &[], &[])
+}
+
+#[test]
+fn numerics_and_wrong_gradients_leave_out_their_look_alikes() {
+    let numerics = |title: &str| topics_of_title(title).contains(&"numerics".to_string());
+    assert!(numerics("Mamba model is broken with `f16` precision"));
+    assert!(numerics(
+        "Binary cross entropy is numerically unstable for high logits"
+    ));
+    for title in [
+        "Add mixed precision training example",
+        "Add bf16 precision support",
+        "Gate the unstable portable_simd feature",
+        "Inference is slow",
+    ] {
+        assert!(!numerics(title), "{title}");
+    }
+    let gradients =
+        |title: &str| topics_of_title(title).contains(&"core-training/gradients".to_string());
+    assert!(gradients("Add backward pass for conv_transpose1d"));
+    assert!(gradients("Add backward passes to the fused rms_norm op"));
+    for title in [
+        "Add gradient checkpointing",
+        "Add a gelu op with forward and backward kernels",
+    ] {
+        assert!(!gradients(title), "{title}");
+    }
+}
+
 #[test]
 fn a_change_has_the_topics_of_the_issues_it_fixes() {
     // A topic only an issue's rules give: #3526 fixes #2168, so it has it,
@@ -816,7 +865,19 @@ fn a_change_has_the_topics_of_the_issues_it_fixes() {
         }
     }
     let text = report::text(&report);
-    assert!(text.contains("topics (pull requests/issues): "), "{text}");
+    assert!(
+        text.contains("topics (pull requests and issues): "),
+        "{text}"
+    );
+    let kv = report
+        .topics
+        .iter()
+        .find(|t| t.name == "model-abstraction/kv-cache")
+        .unwrap();
+    assert!(text.contains(&format!(
+        "model-abstraction/kv-cache {} and {}",
+        kv.changes, kv.issues
+    )));
 }
 
 #[test]
@@ -927,26 +988,23 @@ fn the_page_opens_on_what_to_do_then_the_topics() {
     assert!(
         overview.find("<h3>Topics</h3>").unwrap() > overview.find("<h4>May close</h4>").unwrap()
     );
-    // Each topic's name and count of pull requests, in the table's order.
+    // Each topic's name and count of pull requests, row by row: the count
+    // follows a bar, which a topic only issues have lacks.
     let table = &overview[overview.find("<table class=\"topics\">").unwrap()..];
     let table = &table[..table.find("</table>").unwrap()];
     let rows: Vec<(&str, usize)> = table
-        .split("style=\"width: ")
-        .skip(1)
-        .map(|cell| {
-            let n = &cell[cell.find("</span>").unwrap() + 7..];
-            n[..n.find('<').unwrap()].parse().unwrap()
+        .split("<tr")
+        .filter(|row| row.contains(" data-topic=\""))
+        .map(|row| {
+            let name = &row[row.find(" data-topic=\"").unwrap() + 13..];
+            let name = &name[..name.find('"').unwrap()];
+            let cell = &row[row.find("</th><td>").unwrap() + 9..];
+            let cell = cell.find("</span>").map_or(cell, |end| &cell[end + 7..]);
+            (name, cell[..cell.find('<').unwrap()].parse().unwrap())
         })
-        .zip(
-            table
-                .split(" data-topic=\"")
-                .skip(1)
-                .map(|cell| &cell[..cell.find('"').unwrap()])
-                .filter(|name| *name != "wishes"),
-        )
-        .map(|(count, name)| (name, count))
         .collect();
-    assert_eq!(rows.len(), report.topics.len() - 1);
+    assert_eq!(rows.len(), report.topics.len());
+    assert!(rows.contains(&("wishes", 0)));
     assert!(overview.contains("data-topic=\"wishes\">wishes</a></th><td>0</td><td>2</td>"));
     // The largest topic first, each followed by its subtopics, the largest
     // first.

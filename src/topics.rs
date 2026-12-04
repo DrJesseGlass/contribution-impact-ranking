@@ -65,22 +65,17 @@ impl Topics {
                 })
                 .collect::<Result<_>>()?
         } else {
-            // The config's check makes sure each subtopic's topic is one.
-            let mut ordered = Vec::new();
-            for (name, rules) in &config.topics {
-                if parent(name).is_some() {
-                    continue;
-                }
-                let subtopics = config
-                    .topics
-                    .iter()
-                    .filter(|(sub, _)| parent(sub) == Some(name.as_str()));
-                for (name, rules) in std::iter::once((name, rules)).chain(subtopics) {
-                    let rules = rules.iter().map(Rule::new).collect::<Result<_>>()?;
-                    ordered.push((name.clone(), rules));
-                }
-            }
-            ordered
+            let names: Vec<&str> = config.topics.keys().map(String::as_str).collect();
+            order(&names)
+                .into_iter()
+                .map(|name| {
+                    let rules = config.topics[name]
+                        .iter()
+                        .map(Rule::new)
+                        .collect::<Result<_>>()?;
+                    Ok((name.to_string(), rules))
+                })
+                .collect::<Result<_>>()?
         };
         let names = classifier
             .endpoints()
@@ -181,6 +176,17 @@ impl Rule {
             mentions_not: rule.mentions_not.iter().map(|n| folded(n)).collect(),
         })
     }
+}
+
+/// `names` with each topic followed by its subtopics, each in the order
+/// given. The config's check makes sure each subtopic's topic is one.
+pub fn order<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    let mut ordered = Vec::new();
+    for name in names.iter().filter(|name| parent(name).is_none()) {
+        ordered.push(*name);
+        ordered.extend(names.iter().filter(|sub| parent(sub) == Some(*name)));
+    }
+    ordered
 }
 
 /// The topic a subtopic is part of: `model-abstraction` for
@@ -474,6 +480,14 @@ mod tests {
         assert_eq!(t.of(&rollback, &[], &[]), ["gpu", "gpu/speculative"]);
         let titled = item(ItemKind::Issue, "Speculative decoding", &[]);
         assert!(t.of(&titled, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn subtopics_are_ordered_after_their_topic() {
+        assert_eq!(
+            order(&["a", "gpu", "gpu-x", "gpu/cache", "gpu/a", "z"]),
+            ["a", "gpu", "gpu/cache", "gpu/a", "gpu-x", "z"]
+        );
     }
 
     #[test]
