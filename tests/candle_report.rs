@@ -1478,7 +1478,7 @@ fn a_days_counts_are_the_reports() {
     let report = report();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
-    let row = history::counts(&report, &fixture.items);
+    let row = history::counts(&report, &fixture.items).unwrap();
     let columns: Vec<&str> = row.iter().map(|(column, _)| column.as_str()).collect();
     assert_eq!(
         columns,
@@ -1523,4 +1523,10 @@ fn a_days_counts_are_the_reports() {
         assert!(breaking > 0, "{name}");
         assert_eq!(value(&name.replace('-', "_")), breaking.to_string());
     }
+    // A snapshot not known to be up to date has no day to count.
+    let unsynced = Report {
+        synced_at: None,
+        ..report
+    };
+    assert!(history::counts(&unsynced, &fixture.items).is_err());
 }

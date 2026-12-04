@@ -67,7 +67,7 @@ to split, and those that may close, with every term explained; each row
 says why it is at its place, and each board item links to its row. Each
 day's counts (open PRs and issues, each lane, each check) are committed to
 [history/huggingface-candle.csv](history/huggingface-candle.csv) (step 4),
-the backlog's history; `report --history <csv>` sets a day's row.
+the backlog's history; `count --history <csv>` sets a day's row.
 
 ## Documents
 

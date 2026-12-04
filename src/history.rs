@@ -3,7 +3,6 @@
 //! commits it, which also keeps GitHub from turning off its schedule.
 
 use anyhow::{Result, bail};
-use jiff::Timestamp;
 
 use crate::checks;
 use crate::model::{Item, ItemKind, ItemState};
@@ -13,9 +12,11 @@ use crate::report::Report;
 /// One day's counts, column by column: the day the snapshot was brought
 /// up to date (UTC), the commit changes were compared with, the open pull
 /// requests and issues, each lane's pull requests, and the pull requests
-/// breaking each check.
-pub fn counts(report: &Report, items: &[Item]) -> Vec<(String, String)> {
-    let day = report.synced_at.unwrap_or_else(Timestamp::now);
+/// breaking each check. A snapshot not known to be up to date has no day.
+pub fn counts(report: &Report, items: &[Item]) -> Result<Vec<(String, String)>> {
+    let Some(day) = report.synced_at else {
+        bail!("the snapshot has not been brought up to date: run `snapshot` first");
+    };
     let issues = items
         .iter()
         .filter(|item| item.kind == ItemKind::Issue && item.state == ItemState::Open)
@@ -41,7 +42,7 @@ pub fn counts(report: &Report, items: &[Item]) -> Vec<(String, String)> {
             .count();
         row.push((name.replace('-', "_"), count.to_string()));
     }
-    row
+    Ok(row)
 }
 
 /// `2026-12-04: 493 pull requests, 550 issues; fast 106, ...`.

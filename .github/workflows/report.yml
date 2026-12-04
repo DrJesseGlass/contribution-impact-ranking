@@ -73,6 +73,7 @@ jobs:
     outputs:
       page: ${{ steps.page.outcome }}
       history: ${{ steps.history.outcome }}
+      base: ${{ steps.count.outputs.base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,9 +139,27 @@ jobs:
         run: |
           {
             echo '```'
-            ./target/release/contribution-impact-ranking report --target "$TARGET" --repo candle --rev origin/main --out "$OUT" --history "$HISTORY"
+            ./target/release/contribution-impact-ranking report --target "$TARGET" --repo candle --rev origin/main --out "$OUT"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The day's row, set in the history as main has it now, which is ahead
+      # of this run's commit when an older run is re-run: the history job
+      # commits on top of that same commit, so git keeps any row committed
+      # since, or stops. A history that can't be read stops only this, not
+      # the page or the board.
+      - name: Count the day
+        id: count
+        continue-on-error: true
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            git fetch -q --depth=1 origin main
+            echo "base=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+            if git cat-file -e "FETCH_HEAD:$HISTORY" 2>/dev/null; then
+              git show "FETCH_HEAD:$HISTORY" > "$HISTORY"
+            fi
+          fi
+          ./target/release/contribution-impact-ranking count --target "$TARGET" --repo candle --rev origin/main --history "$HISTORY" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # After the report, so the heads and facts it added are kept; and even
       # if it failed, so the next run doesn't fetch the snapshot again.
@@ -158,14 +177,16 @@ jobs:
           path: ${{ env.OUT }}
           retention-days: 14
 
-      # The history with the day's row, for the history job to commit.
+      # The history with the day's row, for the history job to commit; kept
+      # a week, so that job can be re-run.
       - name: Keep the history
         id: history
+        if: ${{ steps.count.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: history
           path: ${{ env.HISTORY }}
-          retention-days: 1
+          retention-days: 7
 
       # Only main's report is published, not one run by hand on a branch.
       - name: Upload the page
@@ -251,9 +272,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The commit the day's row was set on.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.report.outputs.base }}
           fetch-depth: 0
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -261,8 +283,9 @@ jobs:
           name: history
           path: history
 
-      # A push made with this token starts no workflow. If main moved since
-      # the checkout, the commit goes on top of it.
+      # The commit goes on top of main as it is now: git keeps what changed
+      # since, or stops at a conflict rather than lose a row. A push made
+      # with this token starts no workflow.
       - name: Commit the counts
         # For the commit, and for a rebase onto a main that moved.
         env:
@@ -276,13 +299,15 @@ jobs:
             echo "The counts are those already committed."
             exit 0
           fi
-          day=$(tail -n 1 "$HISTORY" | cut -d, -f1)
-          git commit -q -m "Count the Candle backlog of $day"
+          # The days of the rows added or changed.
+          days=$(git diff --cached -U0 -- "$HISTORY" | sed -n 's/^+\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\),.*/\1/p' | paste -sd ' ' -)
+          git commit -q -m "Count the Candle backlog of $days"
           for attempt in 1 2 3; do
+            git fetch -q origin main
+            git rebase -q FETCH_HEAD
             if git push -q origin HEAD:main; then
               git log -1 --format='%h %s'
               exit 0
             fi
-            git pull -q --rebase origin main
           done
           exit 1

@@ -162,12 +162,29 @@ enum Command {
         /// to. Defaults to data/<owner>-<name>-report.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// A CSV of the backlog's history to set the day's row of: open pull
-        /// requests and issues, each lane and each check, on the day the
-        /// snapshot was brought up to date. A row of the same day is
-        /// replaced. The file is made if it doesn't exist.
+    },
+    /// Set the day's row of the backlog's history, a CSV: open pull
+    /// requests and issues, each lane and each check, on the day the
+    /// snapshot was brought up to date (UTC).
+    ///
+    /// Builds the report like `report`. A row of the same day is replaced,
+    /// and the file is made if it doesn't exist.
+    Count {
+        /// The target's TOML file.
         #[arg(long)]
-        history: Option<PathBuf>,
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The history's CSV.
+        #[arg(long)]
+        history: PathBuf,
     },
     /// Put every open pull request on a GitHub project board, with its lane,
     /// place, risk tier, votes, review hours, types, topics, checks,
@@ -249,8 +266,14 @@ fn main() -> Result<ExitCode> {
             rev,
             db,
             out,
+        } => write_report(&target, &repo, &rev, db, out),
+        Command::Count {
+            target,
+            repo,
+            rev,
+            db,
             history,
-        } => write_report(&target, &repo, &rev, db, out, history),
+        } => count(&target, &repo, &rev, db, &history),
         Command::SyncProject {
             target,
             repo,
@@ -387,7 +410,6 @@ fn write_report(
     rev: &str,
     db: Option<PathBuf>,
     out: Option<PathBuf>,
-    history: Option<PathBuf>,
 ) -> Result<ExitCode> {
     let Built {
         report,
@@ -428,20 +450,29 @@ fn write_report(
         .map(|(name, text)| format!("{name} {} KB", text.len().div_ceil(1024)))
         .collect();
     println!("wrote {}", sizes.join(", "));
-    if let Some(path) = history {
-        let row = history::counts(&report, &items);
-        let old = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let new = history::merge(&old, &row).with_context(|| format!("in {}", path.display()))?;
-        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(&path, new).with_context(|| format!("writing {}", path.display()))?;
-        println!("{}: {}", path.display(), history::describe(&row));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn count(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    path: &Path,
+) -> Result<ExitCode> {
+    let Built { report, items, .. } = build_report(target, repo_path, rev, db, &[])?;
+    let row = history::counts(&report, &items)?;
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let new = history::merge(&old, &row).with_context(|| format!("in {}", path.display()))?;
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    std::fs::write(path, new).with_context(|| format!("writing {}", path.display()))?;
+    println!("{}: {}", path.display(), history::describe(&row));
     Ok(ExitCode::SUCCESS)
 }
 
