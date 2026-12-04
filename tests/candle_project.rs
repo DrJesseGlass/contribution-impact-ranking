@@ -1,7 +1,7 @@
-//! M3 step 2 against the recorded Candle fixtures: the fields each pull
-//! request's item holds, and a sync against a board kept in memory, which
-//! answers the queries and mutations the sync sends as GitHub would. A
-//! second sync writes nothing.
+//! M3 steps 2 and 3 against the recorded Candle fixtures: the fields each
+//! pull request's item holds, its link to its row of the page among them,
+//! and a sync against a board kept in memory, which answers the queries and
+//! mutations the sync sends as GitHub would. A second sync writes nothing.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -14,8 +14,8 @@ use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::Transport;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::project::{
-    self, BoardRef, CHECKS, CLUSTER, FIELDS, HOURS, LANE, PLACE, STACK, Sync, TIER, TYPES, VOTES,
-    Value, Wanted,
+    self, BoardRef, CHECKS, CLUSTER, FIELDS, HOURS, LANE, PLACE, REPORT, STACK, Sync, TIER, TYPES,
+    VOTES, Value, Wanted,
 };
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{Inputs, Report};
@@ -71,7 +71,7 @@ fn values(wanted: &[Wanted], number: u64) -> &BTreeMap<&'static str, Value> {
 #[test]
 fn each_pull_request_holds_its_lane_place_and_evidence() {
     let report = report();
-    let wanted = project::wanted(&report);
+    let wanted = project::wanted(&report, Some("https://someone.github.io/ranking/"));
     assert_eq!(wanted.len(), report.changes.len());
     // Every pull request has a lane, place, tier, votes and hours, and the
     // place is its rank in its lane.
@@ -81,6 +81,52 @@ fn each_pull_request_holds_its_lane_place_and_evidence() {
         assert_eq!(want.values[PLACE], Value::Number(change.rank as f64));
         assert!(want.values.contains_key(TIER) && want.values.contains_key(VOTES));
         assert!(want.values.contains_key(HOURS));
+        // And links to its row of the page.
+        assert_eq!(
+            want.values[REPORT],
+            text(&format!(
+                "https://someone.github.io/ranking/#pr-{}",
+                want.number
+            ))
+        );
+    }
+    // Without a page, no link.
+    let unlinked = project::wanted(&report, None);
+    assert!(unlinked.iter().all(|w| !w.values.contains_key(REPORT)));
+    assert_eq!(
+        project::row_link("https://someone.github.io/ranking", 7),
+        "https://someone.github.io/ranking/#pr-7"
+    );
+    assert_eq!(
+        project::row_link("https://someone.example/ranking/index.html", 7),
+        "https://someone.example/ranking/index.html#pr-7"
+    );
+    // A query is kept, and a fragment replaced.
+    assert_eq!(
+        project::row_link("https://someone.example/ranking/?v=2#tab=checks", 7),
+        "https://someone.example/ranking/?v=2#pr-7"
+    );
+    assert_eq!(
+        project::row_link("https://someone.example/ranking/index.html?v=2", 7),
+        "https://someone.example/ranking/index.html?v=2#pr-7"
+    );
+    // --page takes only a web page's URL: never an empty one, which would
+    // link to GitHub's own paths.
+    for page in [
+        "https://someone.github.io/ranking/",
+        " http://localhost:8765 ",
+    ] {
+        assert_eq!(project::page_url(page), Ok(page.trim().to_string()));
+    }
+    for page in [
+        "",
+        "  ",
+        "https://",
+        "https:///ranking",
+        "someone.github.io/ranking",
+        "file:///tmp/index.html",
+    ] {
+        assert!(project::page_url(page).is_err(), "{page:?}");
     }
     // #3458 adds Qwen3-Embedding and edits Gemma 4.
     let stray = values(&wanted, 3458);
@@ -340,7 +386,7 @@ fn sync(board: &Board, wanted: &[Wanted]) -> project::Plan {
 #[test]
 fn a_sync_fills_an_empty_board_and_a_second_writes_nothing() {
     let report = report();
-    let wanted = project::wanted(&report);
+    let wanted = project::wanted(&report, Some("https://someone.github.io/ranking/"));
     let board = Board::default();
     {
         let mut state = board.state.borrow_mut();
@@ -356,7 +402,8 @@ fn a_sync_fills_an_empty_board_and_a_second_writes_nothing() {
         }
     }
     let first = sync(&board, &wanted);
-    assert_eq!(first.create.len(), FIELDS.len());
+    // Every field, and the link.
+    assert_eq!(first.create.len(), FIELDS.len() + 1);
     assert_eq!(first.add.len(), wanted.len());
     assert_eq!(first.archive, [2000]);
     let written: usize = wanted.iter().map(|w| w.values.len()).sum();
@@ -365,7 +412,7 @@ fn a_sync_fills_an_empty_board_and_a_second_writes_nothing() {
         let state = board.state.borrow();
         assert_eq!(
             state.writes,
-            FIELDS.len() + wanted.len() + written + 1,
+            FIELDS.len() + 1 + wanted.len() + written + 1,
             "fields, items, values and one archived"
         );
         // The draft issue is left alone.
@@ -398,4 +445,8 @@ fn a_sync_fills_an_empty_board_and_a_second_writes_nothing() {
     let fourth = sync(&board, &wanted);
     assert_eq!(fourth.unarchive, [3458]);
     assert_eq!(fourth.write.len(), 1, "only #3668's place");
+
+    // A sync without the page leaves the links as they are.
+    let fifth = sync(&board, &project::wanted(&report, None));
+    assert!(fifth.is_empty(), "{fifth:?}");
 }

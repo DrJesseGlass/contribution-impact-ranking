@@ -16,13 +16,13 @@ use std::fmt::Write as _;
 
 use super::text::{
     describe_also, describe_classes, describe_closed, describe_duplicate, describe_edits,
-    describe_fixes, describe_reach, describe_reasons, describe_shared, describe_stack,
-    describe_too_large, describe_topics, review_time, why_duplicate,
+    describe_fixes, describe_hours, describe_reach, describe_reasons, describe_shared,
+    describe_stack, describe_too_large, describe_topics, review_time, why_duplicate,
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
 use crate::fixes::How;
-use crate::order::Lane;
+use crate::order::{self, Lane};
 use crate::scores::Tier;
 use crate::views::Views;
 use crate::workgraph::{Overlap, Stack};
@@ -211,10 +211,15 @@ fn change_topics(report: &Report, numbers: &[u64]) -> String {
 fn overview(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
-        "<section id=\"overview\" class=\"tab\">\n<h2>Overview</h2>\n<p class=\"intro\">Choose a \
-         topic to see only its work in every tab, or a tab for one view of the whole backlog. A \
-         pull request chosen in one tab stays chosen in the others.</p>\n\
-         <div class=\"columns\">\n<div>\n<h3>Topics</h3>"
+        "<section id=\"overview\" class=\"tab\">\n<h2>Overview</h2>"
+    );
+    todo(out, report);
+    glossary(out, report);
+    let _ = writeln!(
+        out,
+        "<h3>Topics</h3>\n<p class=\"intro\">Choose a topic to see only its work in every tab, \
+         these lists too, or a tab for one view of the whole backlog. A pull request chosen in one \
+         tab stays chosen in the others.</p>\n<div class=\"columns\">\n<div>"
     );
     let mut topics: Vec<_> = report.topics.iter().collect();
     topics.sort_by_key(|t| (std::cmp::Reverse(t.changes), std::cmp::Reverse(t.issues)));
@@ -248,11 +253,235 @@ fn overview(out: &mut String, report: &Report) {
         "<tr class=\"none\"><th scope=\"row\">no topic</th><td>{}</td><td>{}</td></tr>\n\
          </tbody>\n</table>\n<p class=\"note\">A pull request can have several topics, and has \
          those of the issues it fixes; an issue counts under its own and its fixes' topics.</p>\n\
-         </div>\n<div>\n<h3>At a glance</h3>",
+         </div>\n<div>\n<h4>At a glance</h4>",
         report.no_topic.changes, report.no_topic.issues
     );
     summary(out, report);
-    let _ = writeln!(out, "</div>\n</div>\n{LEGEND}\n</section>");
+    let _ = writeln!(out, "</div>\n</div>\n</section>");
+}
+
+/// How many of each list under "What to do" are shown: the first, of the
+/// topic chosen if one is.
+const NEXT: usize = 3;
+const ASK: usize = 5;
+
+/// The checks that ask an author to split a pull request, and those that
+/// say it may close.
+const SPLIT: &[&str] = &["too-large", "edits-others"];
+const CLOSE: &[&str] = &["duplicates", "fixes-closed"];
+
+/// What to do, first on the page: the next reviews in each lane, the pull
+/// requests to ask their authors to split, and those that may close. The
+/// terms they use are explained before them.
+fn todo(out: &mut String, report: &Report) {
+    let _ = writeln!(
+        out,
+        "<div class=\"todo\">\n<h3>What to do</h3>\n<p class=\"intro\">{} pull requests are \
+         open. Each is in one of three <a href=\"#term-lane\">lanes</a> by the risk of merging \
+         it, and each lane is a queue to review from the top. The <b>fast</b> lane holds low-risk \
+         changes, to review in batches, several at a sitting; the <b>careful</b> lane holds \
+         high-risk ones, which change <a href=\"#term-tier\">careful files</a> or edit many \
+         <a href=\"#term-reach\">end points</a> (models, backends, examples); the \
+         <b>standard</b> lane holds the rest. Within a lane, the pull requests with the most \
+         <a href=\"#term-votes\">votes</a> (thumbs-up, their own and those of the issues they \
+         fix) per hour of review come first. Review time comes from \
+         <a href=\"#term-effective-lines\">effective lines</a>: lines changed, weighted by the \
+         kind of file, at {:.0} an hour. Each term is explained under \
+         <a href=\"#glossary\">How to read this report</a>, after these lists.</p>\n\
+         <div class=\"todo-lists\">\n<div>\n<h4>Review next</h4>",
+        report.changes.len(),
+        report.lines_per_hour
+    );
+    for lane in Lane::ALL {
+        let numbers = report.lanes.get(&lane).map_or(&[][..], Vec::as_slice);
+        let name = lane.name();
+        let _ = writeln!(
+            out,
+            "<h5>{} lane <small>{}</small></h5>",
+            capitalized(name),
+            purpose(lane)
+        );
+        todo_list(out, report, numbers, NEXT, |change| {
+            let mut why = vec![
+                format!("place {}", change.rank),
+                format!(
+                    "{}, about {}",
+                    effective_lines(change.size.effective),
+                    review_time(&change.size)
+                ),
+            ];
+            why.push(match change.votes.total() {
+                0 => "no votes".to_string(),
+                n => counted(n as usize, "vote"),
+            });
+            why.join("; ")
+        });
+        let _ = writeln!(
+            out,
+            "<p class=\"more\"><a href=\"#lane-{name}\">The whole lane</a>: {}</p>",
+            tally(report, numbers)
+        );
+    }
+    let split = breaking(report, SPLIT);
+    let _ = writeln!(
+        out,
+        "</div>\n<div>\n<h4>Ask the authors to split</h4>\n<p>Pull requests too large for one \
+         review (more than {:.0} effective lines), or that add an end point, such as a model, and \
+         also edit others, which is better reviewed apart: {}. The first, in review order:</p>",
+        report.one_review,
+        tally(report, &split)
+    );
+    todo_list(out, report, &split, ASK, |change| {
+        let mut why = vec![format!(
+            "{} lane, place {}",
+            change.lane.name(),
+            change.rank
+        )];
+        for check in &change.checks {
+            match check {
+                Check::TooLarge {
+                    effective, hours, ..
+                } => why.push(format!(
+                    "{}, about {}",
+                    effective_lines(*effective),
+                    describe_hours(*hours)
+                )),
+                Check::EditsOthers { adds, edits } => why.push(esc(&describe_edits(adds, edits))),
+                _ => {}
+            }
+        }
+        why.join("; ")
+    });
+    let _ = writeln!(
+        out,
+        "<p class=\"more\">All of them, with the evidence: <a href=\"#check-too-large\">too \
+         large</a>, <a href=\"#check-edits-others\">adds an end point and edits others</a>.</p>"
+    );
+    let close = breaking(report, CLOSE);
+    let _ = writeln!(
+        out,
+        "</div>\n<div>\n<h4>May close</h4>\n<p>Pull requests like an open one opened earlier, \
+         or that fix an issue that is closed: {}. Look at them before a review: of copies of the \
+         same work usually one is kept, and the fix of a closed issue may no longer be needed. \
+         The first, in review order:</p>",
+        tally(report, &close)
+    );
+    todo_list(out, report, &close, ASK, |change| {
+        let mut why = vec![format!(
+            "{} lane, place {}",
+            change.lane.name(),
+            change.rank
+        )];
+        for check in &change.checks {
+            match check {
+                Check::Duplicates { earlier } => {
+                    why.push(format!("like {}, opened earlier", links(earlier)));
+                }
+                Check::FixesClosed { issues } => {
+                    for issue in issues {
+                        why.push(format!(
+                            "fixes <a href=\"{}\">#{}</a>, {}",
+                            esc(&issue.url),
+                            issue.number,
+                            esc(&describe_closed(report, change.number, issue))
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        why.join("; ")
+    });
+    let _ = writeln!(
+        out,
+        "<p class=\"more\">All of them, with the evidence: \
+         <a href=\"#check-duplicates\">duplicates</a>, <a href=\"#check-fixes-closed\">fixes a \
+         closed issue</a>; and every cluster of the same work under \
+         <a href=\"#duplicates\">Duplicates</a>.</p>\n</div>\n</div>\n</div>"
+    );
+}
+
+/// `1 effective line`, `under 1 effective line`, `59 effective lines`.
+fn effective_lines(effective: f64) -> String {
+    if effective > 0.0 && effective < 0.5 {
+        "under 1 effective line".to_string()
+    } else {
+        counted(effective.round() as usize, "effective line")
+    }
+}
+
+/// The changes that break any of these checks, in review order.
+fn breaking(report: &Report, names: &[&str]) -> Vec<u64> {
+    let mut changes: Vec<&ChangeReport> = report
+        .changes
+        .iter()
+        .filter(|c| c.checks.iter().any(|check| names.contains(&check.name())))
+        .collect();
+    changes.sort_by_key(|c| (c.lane, c.rank));
+    changes.iter().map(|c| c.number).collect()
+}
+
+/// A list of the first `first` of `numbers`, each with `why`. It holds the
+/// first of each topic too, hidden: the script shows the first the topic
+/// filter leaves, so the list is right under any topic.
+fn todo_list(
+    out: &mut String,
+    report: &Report,
+    numbers: &[u64],
+    first: usize,
+    why: impl Fn(&ChangeReport) -> String,
+) {
+    let _ = writeln!(out, "<ul class=\"todo-list\" data-first=\"{first}\">");
+    let mut shown = 0;
+    let mut of_topic: BTreeMap<&str, usize> = BTreeMap::new();
+    for change in numbers.iter().filter_map(|n| report.change(*n)) {
+        let mut keep = shown < first;
+        for topic in &change.topics {
+            let count = of_topic.entry(topic.name.as_str()).or_default();
+            keep |= *count < first;
+            *count += 1;
+        }
+        if !keep {
+            continue;
+        }
+        let hidden = if shown < first { "" } else { " hidden" };
+        shown += 1;
+        let draft = if change.draft {
+            " <span class=\"tag\">draft</span>"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "<li{}{hidden}>{} {}{draft}<small>{}</small></li>",
+            change_topics(report, &[change.number]),
+            link(change.number),
+            esc(&change.title),
+            why(change)
+        );
+    }
+    let empty = if numbers.is_empty() { "" } else { " hidden" };
+    let _ = writeln!(out, "<li class=\"empty\"{empty}>None.</li>\n</ul>");
+}
+
+/// How many `numbers` there are, of all and of each topic; the script shows
+/// the count of the topic chosen.
+fn tally(report: &Report, numbers: &[u64]) -> String {
+    let mut of_topic: BTreeMap<&str, usize> = BTreeMap::new();
+    for change in numbers.iter().filter_map(|n| report.change(*n)) {
+        for topic in &change.topics {
+            *of_topic.entry(topic.name.as_str()).or_default() += 1;
+        }
+    }
+    let by: Vec<String> = of_topic
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect();
+    format!(
+        "<span class=\"tally\" data-all=\"{0}\" data-by-topic=\"{1}\">{0}</span>",
+        numbers.len(),
+        esc(&by.join(" "))
+    )
 }
 
 fn summary(out: &mut String, report: &Report) {
@@ -378,10 +607,11 @@ fn lane_table(out: &mut String, report: &Report, lane: Lane) {
     }
     let _ = writeln!(
         out,
-        "<div class=\"scroll\"><table>\n<thead><tr><th scope=\"col\">Order</th>\
-         <th scope=\"col\">Pull request</th><th scope=\"col\">Types</th>\
-         <th scope=\"col\">Reach</th><th scope=\"col\">Size</th><th scope=\"col\">Risk</th>\
-         <th scope=\"col\">Votes</th><th scope=\"col\">Work graph</th></tr></thead>\n<tbody>"
+        "<div class=\"scroll\"><table>\n<thead><tr>{}</tr></thead>\n<tbody>",
+        COLUMNS
+            .iter()
+            .map(|(name, gloss)| format!("<th scope=\"col\">{name}<small>{gloss}</small></th>"))
+            .collect::<String>()
     );
     for number in numbers {
         if let Some(change) = report.change(*number) {
@@ -391,16 +621,30 @@ fn lane_table(out: &mut String, report: &Report, lane: Lane) {
     let _ = writeln!(out, "</tbody>\n</table></div>\n</section>");
 }
 
+/// The review order's columns, each with what it holds.
+const COLUMNS: &[(&str, &str)] = &[
+    ("Place", "in the lane, and why"),
+    ("Pull request", "title, author, checks it breaks"),
+    ("Types", "kinds of change"),
+    ("Reach", "end points +added ~edited"),
+    ("Size", "effective lines"),
+    ("Risk", "tier H, M or L, and why"),
+    ("Votes", "own and its issues'"),
+    ("Work graph", "stacks, duplicates, overlaps"),
+];
+
 fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let repo = &report.repository;
     let _ = write!(
         out,
-        "<tr id=\"pr-{0}\"{4}><td>{1}</td><td><a href=\"{2}\">#{0}</a> {3}",
+        "<tr id=\"pr-{0}\"{4}><td><a class=\"place\" href=\"#pr-{0}\" title=\"A link to this \
+         row\">{1}</a><small>{5}</small></td><td><a href=\"{2}\">#{0}</a> {3}",
         change.number,
         change.rank,
         esc(&change.url),
         esc(&change.title),
-        change_topics(report, &[change.number])
+        change_topics(report, &[change.number]),
+        why_place(report, change)
     );
     let mut meta = Vec::new();
     if let Some(author) = &change.author {
@@ -518,6 +762,72 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let _ = write!(out, "</small></td><td>");
     work(out, report, change);
     let _ = writeln!(out, "</td></tr>");
+}
+
+/// Votes per hour: whole from 10, one decimal from 0.1, and below that
+/// two significant figures, so that a rate is never shown as 0.
+fn rate(per_hour: f64) -> String {
+    if per_hour >= 9.95 {
+        format!("{per_hour:.0}")
+    } else if per_hour >= 0.095 {
+        format!("{per_hour:.1}")
+    } else {
+        let decimals = (1 - per_hour.log10().floor() as i32).max(1) as usize;
+        format!("{per_hour:.decimals$}")
+    }
+}
+
+/// Why a change is at its place in its lane: its votes over its review
+/// time, and the rules that move it, after its bases and with its
+/// duplicates.
+fn why_place(report: &Report, change: &ChangeReport) -> String {
+    let time = review_time(&change.size);
+    let mut why = vec![match change.votes.total() {
+        0 => format!("no votes, {time}"),
+        n => {
+            let per_hour = n as f64 / change.size.hours.max(order::MIN_HOURS);
+            format!(
+                "{} over {time}, {} an hour",
+                counted(n as usize, "vote"),
+                rate(per_hour)
+            )
+        }
+    }];
+    if change.draft {
+        why.push("a draft, so after those ready".to_string());
+    }
+    let in_lane = |n: &u64| report.change(*n).is_some_and(|c| c.lane == change.lane);
+    let bases: Vec<u64> = report
+        .stack(change.number)
+        .map(|stack| stack.bases.iter().copied().filter(in_lane).collect())
+        .unwrap_or_default();
+    if !bases.is_empty() {
+        why.push(format!(
+            "after {}, its base{}",
+            links(&bases),
+            plural(bases.len())
+        ));
+    }
+    // A cluster's members follow the first of them in the lane.
+    let first = change
+        .cluster
+        .and_then(|i| report.clusters.get(i))
+        .and_then(|members| {
+            members
+                .iter()
+                .copied()
+                .filter(in_lane)
+                .min_by_key(|n| report.change(*n).map_or(usize::MAX, |c| c.rank))
+        });
+    // Unless it is a base, said already.
+    if let Some(first) = first.filter(|first| *first != change.number && !bases.contains(first)) {
+        why.push(format!(
+            "follows {}, first in the lane of its <a href=\"#term-work-graph\">cluster of \
+             duplicates</a>",
+            link(first)
+        ));
+    }
+    why.join("; ")
 }
 
 /// Stacks, clusters, duplicates and overlaps of a change.
@@ -1222,31 +1532,153 @@ pub(super) fn esc(text: &str) -> String {
     out
 }
 
-const LEGEND: &str = "<details class=\"legend\" open><summary>How to read this report</summary>
-<dl>
-<dt>Lanes and order</dt><dd>High risk goes to the careful lane and low risk to the fast lane;
-the rest is the standard lane. Within a lane, pull requests go by votes per hour of review,
-then the quicker review, then the older; drafts go last. A pull request comes after the ones
-it is stacked on, and a duplicate cluster's members in the lane are listed together.</dd>
-<dt>Reach</dt><dd>The end points (models, backends, examples) a pull request's files fall in:
-+N added, ~N edited; shared files are in no end point.</dd>
-<dt>Size</dt><dd>Effective lines: lines changed, weighted by the class of their file (tests,
-examples, docs and generated code weigh less than source), with the review time they suggest.
-A stacked pull request counts only its own commits.</dd>
-<dt>Risk</dt><dd>A tier, never color alone: H, M or L. High for careful files or editing many
-end points of a kind; lowered to medium with tests and little shared source. Low when it only
-adds end points, has only low-risk types, or edits at most one end point and no shared source.
-Shared source is code other code depends on.</dd>
-<dt>Checks</dt><dd>Principles a pull request breaks, each with its evidence: it fixes an issue
-that is closed, duplicates an open pull request opened before it, adds an end point and edits
-others, or is too large for one review.</dd>
-<dt>Votes</dt><dd>Thumbs-up on the pull request, plus those of the open issues it fixes:
-linked by GitHub, or named in its title, body or commits (marked).</dd>
-<dt>Work graph</dt><dd>Stacks hold other pull requests' commits. Duplicates look like the same
-work. Overlaps change the same functions or types, so merging one may make the other
-conflict.</dd>
-</dl>
-</details>";
+/// What the page's terms mean, each with an id the page links to, and the
+/// target's rules as its config gives them.
+fn glossary(out: &mut String, report: &Report) {
+    let rules = &report.rules;
+    let listed = |names: &[String]| {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        match names.as_slice() {
+            [] => String::new(),
+            [one] => (*one).to_string(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        }
+    };
+    let unbatched = if rules.unbatched.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", with the low-risk changes of type {}, which are never batched: each needs \
+             measurements of its own",
+            listed(&rules.unbatched)
+        )
+    };
+    let careful = if rules.careful.is_empty() {
+        "a careful file (this target names none)".to_string()
+    } else {
+        format!("a careful file ({})", listed(&rules.careful))
+    };
+    let low_types = if rules.low_types.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", has only the types {} and at most {} lines of shared source",
+            listed(&rules.low_types),
+            rules.small
+        )
+    };
+    // What keeps an edit of one end point from low, and what is shared.
+    let (contained, medium, shared) = if rules.depended_on.is_empty() {
+        (
+            "edits at most one end point and no shared source".to_string(),
+            "it edits shared source, or more than one end point".to_string(),
+            "source in no end point, or in a careful file".to_string(),
+        )
+    } else {
+        let runs_on = listed(&rules.depended_on);
+        (
+            format!(
+                "edits at most one end point, not one of the {runs_on}, which other code runs \
+                 on, and no shared source"
+            ),
+            format!("it edits shared source, more than one end point, or one of the {runs_on}"),
+            format!("source in no end point, in one of the {runs_on}, or in a careful file"),
+        )
+    };
+    let terms = [
+        (
+            "lane",
+            "Lanes and places",
+            format!(
+                "High risk goes to the careful lane. Low risk goes to the fast lane, to review in \
+                 batches: several small changes read and merged at one sitting. The rest is the \
+                 standard lane{unbatched}. Within a lane, pull requests go by votes per hour of \
+                 review, then the quicker review, then the older; drafts go last. Two rules then \
+                 move some: a pull request comes after the ones it is stacked on, and the members \
+                 of a cluster of duplicates follow the first of them in the lane, so copies of \
+                 the same work are reviewed together. Each place says why it is there."
+            ),
+        ),
+        (
+            "reach",
+            "Reach and end points",
+            "End points are the units the code is counted in: each model, example and backend. \
+             A pull request's reach is the end points its files fall in: +N it adds, ~N it \
+             edits. Shared files, which other code depends on, are in no end point."
+                .to_string(),
+        ),
+        (
+            "effective-lines",
+            "Size: effective lines",
+            format!(
+                "Lines added and removed, weighted by the class of their file: source counts in \
+                 full, and tests, examples, docs and generated code less. Review time assumes {:.0} \
+                 effective lines an hour. One review covers at most {:.0}: a pull request with more \
+                 is too large for one. A stacked pull request counts only its own commits.",
+                report.lines_per_hour, report.one_review
+            ),
+        ),
+        (
+            "tier",
+            "Risk tier",
+            format!(
+                "H, M or L, shown as a letter as well as a color. High when it changes {careful}, \
+                 or edits at least {:.0}% of a kind's end points, and three or more; lowered to \
+                 medium when it has tests and at most {} lines of shared source. Low when it only \
+                 adds end points{low_types}, or {contained}. Otherwise medium: {medium}, as each \
+                 row says. Shared source is code other code depends on: {shared}.",
+                rules.wide * 100.0,
+                rules.small
+            ),
+        ),
+        (
+            "types",
+            "Types",
+            format!(
+                "What kind of change a pull request is, from its paths and title by the target's \
+                 rules: {}. A pull request can have several, or none.",
+                listed(&rules.types)
+            ),
+        ),
+        (
+            "checks",
+            "Checks",
+            "Principles a pull request breaks, each with its evidence: it fixes an issue that is \
+             closed, duplicates an open pull request opened before it, adds an end point and edits \
+             others, or is too large for one review."
+                .to_string(),
+        ),
+        (
+            "votes",
+            "Votes",
+            "Thumbs-up on the pull request, plus those of the open issues it fixes: linked by \
+             GitHub, or named in its title, body or commits (marked)."
+                .to_string(),
+        ),
+        (
+            "work-graph",
+            "Work graph",
+            "Stacks hold other pull requests' commits. Duplicates look like the same work, by \
+             the evidence each pair gives; a cluster of duplicates is joined pair by pair, so two \
+             of its members may only be alike through a third. Overlaps change the same functions \
+             or types, so merging one may make the other conflict."
+                .to_string(),
+        ),
+    ];
+    let _ = writeln!(
+        out,
+        "<details id=\"glossary\" class=\"legend\" open><summary>How to read this report\
+         </summary>\n<dl>"
+    );
+    for (id, term, meaning) in terms {
+        let _ = writeln!(
+            out,
+            "<dt id=\"term-{id}\">{term}</dt><dd>{}</dd>",
+            esc(&meaning)
+        );
+    }
+    let _ = writeln!(out, "</dl>\n</details>");
+}
 
 const STYLE: &str = ":root {
   color-scheme: light dark;
@@ -1289,7 +1721,7 @@ nav.tabs a[aria-current=\"page\"] { border-bottom-color: var(--link); font-weigh
 #controls .status:empty { display: none; }
 #controls .status p { margin: 2px 0; }
 .filtered b { padding: 0 6px; border-radius: 4px; color: var(--bg); background: var(--link); }
-[id] { scroll-margin-top: 140px; }
+[id], .scroll { scroll-margin-top: 140px; }
 .intro { max-width: 90ch; margin-top: 0; }
 .columns { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 48px; align-items: start; }
 @media (max-width: 900px) { .columns { grid-template-columns: minmax(0, 1fr); } }
@@ -1327,14 +1759,26 @@ ul.checked li { margin-bottom: 4px; }
 .summary, .warnings { padding-left: 20px; }
 .warnings { color: var(--high); }
 .legend { margin: 8px 0; }
+.todo-lists { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 32px; align-items: start; }
+@media (max-width: 1100px) { .todo-lists { grid-template-columns: minmax(0, 1fr); } }
+.todo-lists h5 { font-size: 1em; margin: 12px 0 2px; }
+.todo-lists h5 small { display: inline; font-weight: 400; }
+.todo-lists p { margin: 4px 0; }
+.todo-list { margin: 4px 0; padding-left: 18px; }
+.todo-list li { margin-bottom: 6px; }
+.todo-list .empty { list-style: none; margin-left: -18px; color: var(--muted); }
+p.more { font-size: 12px; }
+th small { font-weight: 400; }
+a.place { font-weight: 600; }
 .legend dt { font-weight: 600; margin-top: 6px; }
 .legend dd { margin: 0 0 0 16px; max-width: 80ch; }
 /* The table scrolls in its own box, so its header sticks within it. */
-.scroll { overflow: auto; max-height: 85vh; border-bottom: 1px solid var(--line); }
+/* It fits below the bar, so the page can scroll it whole into view. */
+.scroll { overflow: auto; max-height: calc(100vh - 150px); border-bottom: 1px solid var(--line); }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { position: sticky; top: 0; background: var(--head); font-weight: 600; }
-.lane td:nth-child(1) { text-align: right; color: var(--muted); }
+.lane td:nth-child(1) { min-width: 9em; max-width: 12em; color: var(--muted); }
 .lane td:nth-child(2) { min-width: 18em; }
 .lane td:nth-child(3) { max-width: 16em; }
 .lane td:nth-child(6) { min-width: 13em; }
@@ -1422,6 +1866,29 @@ mod tests {
             esc("<b>\"x\" & 'y'</b> \u{2014} \u{2060}caf\u{e9}\u{7}"),
             "&lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt; &#x2014; &#x2060;caf&#xe9;&#xfffd;"
         );
+    }
+
+    #[test]
+    fn a_small_rate_of_votes_is_not_shown_as_none() {
+        for (per_hour, shown) in [
+            (39.4, "39"),
+            (9.96, "10"),
+            (3.66, "3.7"),
+            (0.1, "0.1"),
+            (0.022, "0.022"),
+            (0.0012, "0.0012"),
+        ] {
+            assert_eq!(rate(per_hour), shown, "{per_hour}");
+        }
+    }
+
+    #[test]
+    fn effective_lines_are_counted_as_read() {
+        assert_eq!(effective_lines(0.0), "0 effective lines");
+        // One docs line at 0.25 is something to read.
+        assert_eq!(effective_lines(0.25), "under 1 effective line");
+        assert_eq!(effective_lines(1.2), "1 effective line");
+        assert_eq!(effective_lines(59.4), "59 effective lines");
     }
 
     #[test]

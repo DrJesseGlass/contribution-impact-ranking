@@ -74,6 +74,32 @@ pub struct Report {
     pub warnings: Vec<String>,
     /// Effective lines one review covers, for the size check.
     pub one_review: f64,
+    /// Effective lines an hour of review covers, for the review times.
+    pub lines_per_hour: f64,
+    /// The target's rules for risk and lanes, which the page states.
+    pub rules: Rules,
+}
+
+/// The rules of the target's config that set a change's tier and lane, as
+/// the page explains them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rules {
+    /// Every type a change can have, in the config's order.
+    pub types: Vec<String>,
+    /// Patterns of the files a change to which is high risk.
+    pub careful: Vec<String>,
+    /// The share of a kind's end points a change edits, and at least three,
+    /// to be high risk.
+    pub wide: f64,
+    /// Lines of shared source at most, for high risk with tests to be
+    /// lowered, and for low types to be low.
+    pub small: u64,
+    /// Types that alone make a change low risk.
+    pub low_types: Vec<String>,
+    /// End point kinds other code runs on: their lines are shared source.
+    pub depended_on: Vec<String>,
+    /// Types never reviewed in a batch, so never in the fast lane.
+    pub unbatched: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -620,6 +646,16 @@ impl Report {
             lanes,
             warnings: warnings(gathered, inputs.rev),
             one_review: scorer.one_review(),
+            lines_per_hour: scorer.lines_per_hour(),
+            rules: Rules {
+                types: inputs.classifier.type_names().map(String::from).collect(),
+                careful: scorer.careful().to_vec(),
+                wide: scorer.wide_and_small().0,
+                small: scorer.wide_and_small().1,
+                low_types: scorer.low_types().map(String::from).collect(),
+                depended_on: scorer.depended_on().map(String::from).collect(),
+                unbatched: inputs.unbatched.to_vec(),
+            },
         };
         report.count_topics(topics);
         report

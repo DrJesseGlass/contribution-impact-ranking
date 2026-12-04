@@ -195,6 +195,11 @@ enum Command {
         /// carries on. A first sync of a large backlog takes most of an hour.
         #[arg(long)]
         minutes: Option<u64>,
+        /// The report's page, as Pages serves it: each item's Report field
+        /// links to its pull request's row. Without it, the field is left
+        /// as it is.
+        #[arg(long, value_parser = project::page_url)]
+        page: Option<String>,
         /// Archive most of the board's items if the report says so. Without
         /// it, a sync that would archive more than half the open items, and
         /// more than 10, is refused: the report is more likely broken.
@@ -246,6 +251,7 @@ fn main() -> Result<ExitCode> {
             project,
             dry_run,
             minutes,
+            page,
             allow_archive,
         } => sync_project(
             &target,
@@ -256,6 +262,7 @@ fn main() -> Result<ExitCode> {
             SyncRun {
                 dry_run,
                 minutes,
+                page,
                 allow_archive,
             },
         ),
@@ -534,6 +541,7 @@ fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> 
 struct SyncRun {
     dry_run: bool,
     minutes: Option<u64>,
+    page: Option<String>,
     allow_archive: bool,
 }
 
@@ -546,7 +554,7 @@ fn sync_project(
     run: SyncRun,
 ) -> Result<ExitCode> {
     let report = build_report(target, repo_path, rev, db, &[])?.report;
-    let wanted = project::wanted(&report);
+    let wanted = project::wanted(&report, run.page.as_deref());
     let url = format!(
         "https://github.com/{}/{}/projects/{}",
         if board.organization { "orgs" } else { "users" },

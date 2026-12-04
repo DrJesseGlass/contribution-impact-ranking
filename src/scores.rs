@@ -117,6 +117,8 @@ pub struct Scorer {
     lines_per_hour: f64,
     one_review: f64,
     careful: Vec<GlobMatcher>,
+    /// The careful files' patterns, as the config gives them.
+    careful_patterns: Vec<String>,
     /// The tests class's paths: a change to any file there has tests,
     /// whatever class weighs it.
     tests: Vec<GlobMatcher>,
@@ -147,7 +149,8 @@ impl Tier {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Risk {
     pub tier: Tier,
-    /// What set the tier: for high, everything that makes it high.
+    /// What set the tier: for high, everything that makes it high; for
+    /// medium, everything that keeps it from low.
     pub reasons: Vec<Reason>,
     /// High, lowered to medium by tests and little shared source.
     pub lowered: bool,
@@ -175,6 +178,12 @@ pub enum Reason {
     OnlyTypes(Vec<String>),
     /// Low: edits at most one end point and no shared source.
     Contained,
+    /// Medium: edits shared source.
+    SharedSource,
+    /// Medium: edits this many end points.
+    Several(usize),
+    /// Medium: edits an end point of this kind, which other code runs on.
+    RunsOn(String),
 }
 
 impl Scorer {
@@ -189,6 +198,7 @@ impl Scorer {
             lines_per_hour: config.size.lines_per_hour,
             one_review: config.size.one_review,
             careful: config::globs(&config.risk.careful)?,
+            careful_patterns: config.risk.careful.clone(),
             tests: match &config.size.tests {
                 Some(class) => config::globs(&class.paths)?,
                 None => Vec::new(),
@@ -203,6 +213,33 @@ impl Scorer {
     /// Effective lines one review covers (`[size] one_review`).
     pub fn one_review(&self) -> f64 {
         self.one_review
+    }
+
+    /// The careful files' patterns (`[risk] careful`).
+    pub fn careful(&self) -> &[String] {
+        &self.careful_patterns
+    }
+
+    /// The share of a kind's end points, and how many lines of shared
+    /// source, that make a change high risk and keep it so
+    /// (`[risk] wide` and `small`).
+    pub fn wide_and_small(&self) -> (f64, u64) {
+        (self.wide, self.small)
+    }
+
+    /// The types that alone make a change low risk (`[risk] low_types`).
+    pub fn low_types(&self) -> impl Iterator<Item = &str> {
+        self.low_types.iter().map(String::as_str)
+    }
+
+    /// The end point kinds other code runs on (`[risk] depended_on`).
+    pub fn depended_on(&self) -> impl Iterator<Item = &str> {
+        self.depended_on.iter().map(String::as_str)
+    }
+
+    /// Effective lines an hour of review covers (`[size] lines_per_hour`).
+    pub fn lines_per_hour(&self) -> f64 {
+        self.lines_per_hour
     }
 
     /// The class of `path` and its weight: of the classes it is in, the one
@@ -353,11 +390,23 @@ impl Scorer {
             return risk(Tier::Low, vec![Reason::OnlyTypes(names)], false);
         }
         let edits: usize = edited.values().map(BTreeSet::len).sum();
-        let runs_on = edited.keys().any(|kind| self.depended_on.contains(*kind));
-        if edits <= 1 && shared_source == 0.0 && !runs_on {
+        let mut medium = Vec::new();
+        if shared_source > 0.0 {
+            medium.push(Reason::SharedSource);
+        }
+        if edits > 1 {
+            medium.push(Reason::Several(edits));
+        }
+        medium.extend(
+            edited
+                .keys()
+                .filter(|kind| self.depended_on.contains(**kind))
+                .map(|kind| Reason::RunsOn(kind.to_string())),
+        );
+        if medium.is_empty() {
             return risk(Tier::Low, vec![Reason::Contained], false);
         }
-        risk(Tier::Medium, Vec::new(), false)
+        risk(Tier::Medium, medium, false)
     }
 }
 
@@ -725,6 +774,7 @@ mod tests {
         let own = Own::of(&bump, None);
         let large = s.scorer.risk(&s.classifier, &own, &classified, None);
         assert_eq!((large.tier, large.shared_source), (Tier::Medium, 42.0));
+        assert_eq!(large.reasons, [Reason::SharedSource]);
         let one = s.risk(&[
             ("models/m1.rs", Modified, 30),
             ("core/tests/grad.rs", Modified, 5),
@@ -735,7 +785,10 @@ mod tests {
         );
         // Two end points, or any shared source, is medium.
         let two = s.risk(&[("models/m1.rs", Modified, 3), ("models/m2.rs", Modified, 3)]);
-        assert_eq!(two.tier, Tier::Medium);
+        assert_eq!(
+            (two.tier, &two.reasons[..]),
+            (Tier::Medium, &[Reason::Several(2)][..])
+        );
         let shared = s.risk(&[
             ("models/m1.rs", Modified, 3),
             ("core/src/lib.rs", Modified, 1),
@@ -744,8 +797,15 @@ mod tests {
         // A backend is shared, even with no source lines changed in it.
         let backend = s.risk(&[("core/src/cpu_backend/mod.rs", Modified, 3)]);
         assert_eq!((backend.tier, backend.shared_source), (Tier::Medium, 3.0));
+        assert_eq!(
+            backend.reasons,
+            [Reason::SharedSource, Reason::RunsOn("backends".into())]
+        );
         let kernel = s.risk(&[("core/src/cpu_backend/kernel.metal", Added, 0)]);
-        assert_eq!(kernel.tier, Tier::Medium);
+        assert_eq!(
+            (kernel.tier, &kernel.reasons[..]),
+            (Tier::Medium, &[Reason::RunsOn("backends".into())][..])
+        );
         // A careful file counts as shared wherever it is.
         let device = s.risk(&[("core/src/cuda_backend/device.rs", Modified, 9)]);
         assert_eq!(device.shared_source, 9.0);

@@ -61,7 +61,10 @@ and deploys the page to GitHub Pages:
 its lane, place, risk tier, votes, review hours, types, topics, checks,
 cluster, stack and machines as fields to group, sort and filter by, writing
 only what changed since the last run: Candle's is
-<https://github.com/users/DrJesseGlass/projects/2>.
+<https://github.com/users/DrJesseGlass/projects/2>. The page opens on what
+to do (step 3): the next reviews in each lane, the PRs to ask their authors
+to split, and those that may close, with every term explained; each row
+says why it is at its place, and each board item links to its row.
 
 ## Documents
 

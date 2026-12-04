@@ -1284,6 +1284,7 @@ fn code(classifier: &Classifier) -> Vec<CodeNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::Rules;
     use crate::scores::{Risk, Size, Votes};
     use crate::workgraph::Stack;
     use jiff::Timestamp;
@@ -1380,6 +1381,8 @@ mod tests {
             lanes,
             warnings: Vec::new(),
             one_review: 400.0,
+            lines_per_hour: 400.0,
+            rules: Rules::default(),
         }
     }
 
