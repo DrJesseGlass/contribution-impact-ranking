@@ -141,15 +141,16 @@ pub fn text(report: &Report) -> String {
     let mut topics: Vec<String> = report
         .topics
         .iter()
-        .map(|t| format!("{} {}/{}", t.name, t.changes, t.issues))
+        .map(|t| format!("{} {} and {}", t.name, t.changes, t.issues))
         .collect();
     topics.push(format!(
-        "(none) {}/{}",
+        "(none) {} and {}",
         report.no_topic.changes, report.no_topic.issues
     ));
+    // A subtopic's name has a slash, so the counts are said in words.
     line(
         &mut out,
-        &format!("topics (pull requests/issues): {}", topics.join(", ")),
+        &format!("topics (pull requests and issues): {}", topics.join(", ")),
     );
     let machine_tally: Vec<String> = machine_tally
         .iter()
@@ -327,8 +328,15 @@ pub(super) fn describe_bumps(bumps: &[BumpReport]) -> String {
 /// `core-training, model-bug (from #3505)`: a topic a change has only
 /// through issues it fixes says which.
 pub(super) fn describe_topics(topics: &[TopicTag]) -> String {
+    // A subtopic says its topic, where they come from the same.
+    let implied = |t: &TopicTag| {
+        topics.iter().any(|other| {
+            crate::topics::parent(&other.name) == Some(t.name.as_str()) && other.from == t.from
+        })
+    };
     let all: Vec<String> = topics
         .iter()
+        .filter(|t| !implied(t))
         .map(|t| match t.from.as_slice() {
             [] => t.name.clone(),
             from => format!("{} (from {})", t.name, numbered(from)),
@@ -692,4 +700,39 @@ pub(super) fn describe_stack(stack: &Stack) -> String {
         stack.additions,
         stack.deletions
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(name: &str, from: &[u64]) -> TopicTag {
+        TopicTag {
+            name: name.into(),
+            from: from.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_subtopic_says_its_topic_where_both_come_from_the_same() {
+        let own = [
+            tag("core-training", &[]),
+            tag("core-training/gradients", &[]),
+        ];
+        assert_eq!(describe_topics(&own), "core-training/gradients");
+        let fixed = [
+            tag("core-training", &[7]),
+            tag("core-training/gradients", &[7]),
+        ];
+        assert_eq!(describe_topics(&fixed), "core-training/gradients (from #7)");
+        // Its own topic, and a subtopic only an issue it fixes gives.
+        let both = [
+            tag("core-training", &[]),
+            tag("core-training/gradients", &[7]),
+        ];
+        assert_eq!(
+            describe_topics(&both),
+            "core-training, core-training/gradients (from #7)"
+        );
+    }
 }

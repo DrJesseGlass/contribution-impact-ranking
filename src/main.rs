@@ -18,7 +18,7 @@ use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
-use contribution_impact_ranking::topics::Topics;
+use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::Views;
 use jiff::Timestamp;
 
@@ -753,7 +753,8 @@ fn check_config(config_path: &Path, repo_path: &Path, rev: &str, list: bool) -> 
     }
     let types: Vec<_> = config.types.keys().map(String::as_str).collect();
     println!("types: {}", types.join(", "));
-    let topics: Vec<_> = config.topics.keys().map(String::as_str).collect();
+    let names: Vec<_> = config.topics.keys().map(String::as_str).collect();
+    let topics = topics::order(&names);
     if topics.is_empty() {
         println!("topics: one per type");
     } else {

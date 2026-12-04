@@ -255,6 +255,8 @@ pub struct TopicRule {
     pub title: Option<String>,
     /// A regular expression the title must not match.
     pub title_not: Option<String>,
+    /// A regular expression the body, the item's description, must match.
+    pub body: Option<String>,
     /// The item has one of these labels.
     #[serde(default)]
     pub labels: Vec<String>,
@@ -383,11 +385,22 @@ impl Config {
 
         for (name, rules) in &self.topics {
             let at = format!("topics.{name}");
-            if !is_topic_name(name) {
-                problems.push(problem(
+            // A subtopic is named for its topic: `<topic>/<name>`.
+            match name.split('/').collect::<Vec<_>>()[..] {
+                [name] if is_topic_name(name) => {}
+                [parent, name] if is_topic_name(parent) && is_topic_name(name) => {
+                    if !self.topics.contains_key(parent) {
+                        problems.push(problem(
+                            &at,
+                            format!("is a subtopic of `{parent}`, which is not a topic"),
+                        ));
+                    }
+                }
+                _ => problems.push(problem(
                     &at,
-                    "is not a topic name: lowercase letters, digits and dashes",
-                ));
+                    "is not a topic name: lowercase letters, digits and dashes, or a topic's \
+                     name, a slash and those for a subtopic of it",
+                )),
             }
             if rules.is_empty() {
                 problems.push(problem(&at, "has no rules"));
@@ -505,7 +518,11 @@ impl Config {
                 ));
             }
         }
-        for (key, pattern) in [("title", &rule.title), ("title_not", &rule.title_not)] {
+        for (key, pattern) in [
+            ("title", &rule.title),
+            ("title_not", &rule.title_not),
+            ("body", &rule.body),
+        ] {
             if let Some(pattern) = pattern
                 && let Err(err) = title_regex(pattern)
             {
@@ -536,14 +553,15 @@ impl Config {
         }
         if !changes_only
             && rule.title.is_none()
+            && rule.body.is_none()
             && rule.labels.is_empty()
             && rule.authors.is_empty()
             && rule.mentions.is_none()
         {
             problems.push(problem(
                 at,
-                "sets no condition; give `types`, `machines`, `paths`, `title`, `labels`, \
-                 `authors` or `mentions`",
+                "sets no condition; give `types`, `machines`, `paths`, `title`, `body`, \
+                 `labels`, `authors` or `mentions`",
             ));
         }
     }
@@ -1040,6 +1058,16 @@ mod tests {
             mentions_not = [\"based\"]
             [[topics.Bad_name]]
             title = \"x\"
+            [[topics.\"ok/sub\"]]
+            body = \"speculative\"
+            [[topics.\"none/sub\"]]
+            title = \"x\"
+            [[topics.\"ok/sub/deeper\"]]
+            title = \"x\"
+            [[topics.\"ok/\"]]
+            title = \"x\"
+            [[topics.\"ok/bad\"]]
+            body = \"(\"
             [topics]
             c = []"
         ))
@@ -1058,10 +1086,18 @@ mod tests {
                 "topics.b[1]",
                 "topics.b[2].mentions_not",
                 "topics.c",
+                "topics.none/sub",
+                "topics.ok/",
+                "topics.ok/bad[0].body",
+                "topics.ok/sub/deeper",
             ]
         );
         assert_eq!(problems[2].message, "`doc` is not a type");
         assert_eq!(problems[6].message, "`model` is not an end point kind");
+        assert_eq!(
+            problems[11].message,
+            "is a subtopic of `none`, which is not a topic"
+        );
     }
 
     #[test]

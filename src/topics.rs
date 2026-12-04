@@ -5,6 +5,10 @@
 //! report shows. An item can have several, and issues have them as well
 //! as changes: issues have no files, so the words of a title carry more,
 //! and `mentions` finds the model an issue is about without a label.
+//!
+//! A subtopic is part of a topic, named for it: `model-abstraction/kv-cache`.
+//! An item with a subtopic has its topic too, so a topic shows the work of
+//! its subtopics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +21,7 @@ use crate::config::{self, Config, TopicRule};
 use crate::model::{Item, ItemKind};
 
 pub struct Topics {
+    /// Each topic followed by its subtopics.
     topics: Vec<(String, Vec<Rule>)>,
     /// By end point kind, the names its end points go by in titles.
     names: BTreeMap<String, BTreeSet<String>>,
@@ -29,6 +34,7 @@ struct Rule {
     paths: Vec<GlobMatcher>,
     title: Option<Regex>,
     title_not: Option<Regex>,
+    body: Option<Regex>,
     /// Lowercase, as are `authors`: labels and logins are compared in any
     /// case.
     labels: Vec<String>,
@@ -59,12 +65,15 @@ impl Topics {
                 })
                 .collect::<Result<_>>()?
         } else {
-            config
-                .topics
-                .iter()
-                .map(|(name, rules)| {
-                    let rules = rules.iter().map(Rule::new).collect::<Result<_>>()?;
-                    Ok((name.clone(), rules))
+            let names: Vec<&str> = config.topics.keys().map(String::as_str).collect();
+            order(&names)
+                .into_iter()
+                .map(|name| {
+                    let rules = config.topics[name]
+                        .iter()
+                        .map(Rule::new)
+                        .collect::<Result<_>>()?;
+                    Ok((name.to_string(), rules))
                 })
                 .collect::<Result<_>>()?
         };
@@ -79,22 +88,34 @@ impl Topics {
         Ok(Self { topics, names })
     }
 
-    /// Every topic, by name.
+    /// Every topic, by name, each followed by its subtopics.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.topics.iter().map(|(name, _)| name.as_str())
     }
 
-    /// The topics `item`'s own rules give it, by name. A change's `types`
-    /// and `machines` are the classifier's; an issue has none.
+    /// The topics `item`'s own rules give it, by name, with the topic of
+    /// each subtopic. A change's `types` and `machines` are the
+    /// classifier's; an issue has none.
     pub fn of(&self, item: &Item, types: &[&str], machines: &[String]) -> Vec<String> {
-        self.topics
+        let matched: Vec<&str> = self
+            .topics
             .iter()
             .filter(|(_, rules)| {
                 rules
                     .iter()
                     .any(|rule| self.matches(rule, item, types, machines))
             })
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        self.topics
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| {
+                matched
+                    .iter()
+                    .any(|m| m == name || parent(m) == Some(*name))
+            })
+            .map(str::to_string)
             .collect()
     }
 
@@ -110,6 +131,7 @@ impl Topics {
                     .any(|file| config::matches_within(&rule.paths, &file.path)))
             && rule.title.as_ref().is_none_or(|re| re.is_match(title))
             && rule.title_not.as_ref().is_none_or(|re| !re.is_match(title))
+            && rule.body.as_ref().is_none_or(|re| re.is_match(&item.body))
             && (rule.labels.is_empty()
                 || item
                     .labels
@@ -143,6 +165,7 @@ impl Rule {
             paths: config::globs(&rule.paths)?,
             title: regex(&rule.title)?,
             title_not: regex(&rule.title_not)?,
+            body: regex(&rule.body)?,
             labels: rule.labels.iter().map(|l| l.to_lowercase()).collect(),
             authors: rule
                 .authors
@@ -153,6 +176,23 @@ impl Rule {
             mentions_not: rule.mentions_not.iter().map(|n| folded(n)).collect(),
         })
     }
+}
+
+/// `names` with each topic followed by its subtopics, each in the order
+/// given. The config's check makes sure each subtopic's topic is one.
+pub fn order<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    let mut ordered = Vec::new();
+    for name in names.iter().filter(|name| parent(name).is_none()) {
+        ordered.push(*name);
+        ordered.extend(names.iter().filter(|sub| parent(sub) == Some(*name)));
+    }
+    ordered
+}
+
+/// The topic a subtopic is part of: `model-abstraction` for
+/// `model-abstraction/kv-cache`.
+pub fn parent(name: &str) -> Option<&str> {
+    name.rsplit_once('/').map(|(parent, _)| parent)
 }
 
 /// The name an end point goes by: its path's last part, without a file's
@@ -403,6 +443,51 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(t.of(&bug, &[], &[]), ["model-bug"]);
+    }
+
+    #[test]
+    fn a_subtopic_follows_its_topic_and_gives_it() {
+        // Named out of order: `gpu-x` sorts between `gpu` and `gpu/cache`.
+        let config = format!(
+            "{CONFIG}
+        [[topics.gpu-x]]
+        title = 'x'
+        [[topics.\"gpu/cache\"]]
+        title = '(?i)kv cache'
+        [[topics.\"gpu/speculative\"]]
+        body = '(?i)speculative decoding'"
+        );
+        let t = topics(&config);
+        assert_eq!(
+            t.names().collect::<Vec<_>>(),
+            [
+                "add-model",
+                "deps",
+                "gpu",
+                "gpu/cache",
+                "gpu/speculative",
+                "gpu-x",
+                "model-bug"
+            ]
+        );
+        // A subtopic's own rule gives its topic too, whose rules don't hold.
+        let cache = item(ItemKind::Change, "Grow the KV cache", &["src/cache.rs"]);
+        assert_eq!(t.of(&cache, &[], &[]), ["gpu", "gpu/cache"]);
+        // `body`: the description, not the title.
+        let mut rollback = item(ItemKind::Change, "Truncate a cache", &["src/cache.rs"]);
+        assert!(t.of(&rollback, &[], &[]).is_empty());
+        rollback.body = "Speculative decoding needs a rollback.".into();
+        assert_eq!(t.of(&rollback, &[], &[]), ["gpu", "gpu/speculative"]);
+        let titled = item(ItemKind::Issue, "Speculative decoding", &[]);
+        assert!(t.of(&titled, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn subtopics_are_ordered_after_their_topic() {
+        assert_eq!(
+            order(&["a", "gpu", "gpu-x", "gpu/cache", "gpu/a", "z"]),
+            ["a", "gpu", "gpu/cache", "gpu/a", "gpu-x", "z"]
+        );
     }
 
     #[test]
