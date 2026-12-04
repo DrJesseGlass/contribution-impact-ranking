@@ -9,7 +9,14 @@
 # repository variable PAGES is "true": the repository is private until it is
 # public, and a free plan serves Pages only from a public one.
 #
-# A change to this file runs it on its pull request, without deploying.
+# Each day's counts (open pull requests and issues, each lane, each check)
+# are committed to main as a row of history/huggingface-candle.csv: the
+# backlog's history, and the activity that keeps GitHub from turning off
+# this schedule, which it does after 60 days without any in a public
+# repository.
+#
+# A change to this file runs it on its pull request, without deploying or
+# committing.
 
 name: Report
 
@@ -56,6 +63,7 @@ env:
     data/huggingface-candle.full
   FULL_AT: data/huggingface-candle.full
   OUT: data/huggingface-candle-report
+  HISTORY: history/huggingface-candle.csv
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -64,6 +72,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       page: ${{ steps.page.outcome }}
+      history: ${{ steps.history.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,7 +138,7 @@ jobs:
         run: |
           {
             echo '```'
-            ./target/release/contribution-impact-ranking report --target "$TARGET" --repo candle --rev origin/main --out "$OUT"
+            ./target/release/contribution-impact-ranking report --target "$TARGET" --repo candle --rev origin/main --out "$OUT" --history "$HISTORY"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -148,6 +157,15 @@ jobs:
           name: report
           path: ${{ env.OUT }}
           retention-days: 14
+
+      # The history with the day's row, for the history job to commit.
+      - name: Keep the history
+        id: history
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: history
+          path: ${{ env.HISTORY }}
+          retention-days: 1
 
       # Only main's report is published, not one run by hand on a branch.
       - name: Upload the page
@@ -220,3 +238,51 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # Commits the day's counts to main. Its own job, so that the only token
+  # that can push is never in the job that reads pull requests; it runs
+  # nothing but git.
+  history:
+    needs: report
+    # Once the counts are kept, even if the board's sync after them failed.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.report.outputs.history == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: history
+          path: history
+
+      # A push made with this token starts no workflow. If main moved since
+      # the checkout, the commit goes on top of it.
+      - name: Commit the counts
+        # For the commit, and for a rebase onto a main that moved.
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          git add "$HISTORY"
+          if git diff --cached --quiet; then
+            echo "The counts are those already committed."
+            exit 0
+          fi
+          day=$(tail -n 1 "$HISTORY" | cut -d, -f1)
+          git commit -q -m "Count the Candle backlog of $day"
+          for attempt in 1 2 3; do
+            if git push -q origin HEAD:main; then
+              git log -1 --format='%h %s'
+              exit 0
+            fi
+            git pull -q --rebase origin main
+          done
+          exit 1

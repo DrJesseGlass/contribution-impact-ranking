@@ -9,6 +9,7 @@ use std::path::Path;
 use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
+use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
@@ -1470,4 +1471,56 @@ fn the_glossary_states_the_targets_rules() {
         "Review time assumes {:.0} effective lines an hour",
         report.lines_per_hour
     )));
+}
+
+#[test]
+fn a_days_counts_are_the_reports() {
+    let report = report();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    let row = history::counts(&report, &fixture.items);
+    let columns: Vec<&str> = row.iter().map(|(column, _)| column.as_str()).collect();
+    assert_eq!(
+        columns,
+        [
+            "date",
+            "commit",
+            "pull_requests",
+            "issues",
+            "fast",
+            "standard",
+            "careful",
+            "fixes_closed",
+            "duplicates",
+            "edits_others",
+            "too_large"
+        ]
+    );
+    let value = |name: &str| {
+        row.iter()
+            .find(|(column, _)| column == name)
+            .unwrap()
+            .1
+            .clone()
+    };
+    // The day the fixtures were recorded, in UTC.
+    assert_eq!(value("date"), "2026-11-30");
+    assert_eq!(value("commit"), report.commit);
+    // 46 open pull requests, and 9 open issues: closed #3582 isn't one.
+    assert_eq!(value("pull_requests"), "46");
+    assert_eq!(value("issues"), "9");
+    for lane in Lane::ALL {
+        assert_eq!(value(lane.name()), report.lanes[&lane].len().to_string());
+    }
+    // #3582 is closed, and three open pull requests still fix it.
+    assert_eq!(value("fixes_closed"), "3");
+    for name in ["duplicates", "edits-others", "too-large"] {
+        let breaking = report
+            .changes
+            .iter()
+            .filter(|change| change.checks.iter().any(|check| check.name() == name))
+            .count();
+        assert!(breaking > 0, "{name}");
+        assert_eq!(value(&name.replace('-', "_")), breaking.to_string());
+    }
 }
