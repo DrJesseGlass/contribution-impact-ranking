@@ -145,6 +145,7 @@ paths = ["candle-book/**", "**/*.md"]
 #   paths = [...]       a change changes a file matching one of these
 #   title = '<regex>'   the title matches
 #   title_not = '...'   the title doesn't match
+#   body = '<regex>'    the body, the item's description, matches
 #   labels = [...]      the item has one of these labels
 #   authors = [...]     the item's author is one of these logins
 #   mentions = "<kind>" the title names an end point of that kind, as its
@@ -153,6 +154,10 @@ paths = ["candle-book/**", "**/*.md"]
 #                       names models/whisper
 #   mentions_not = [...] names `mentions` passes over: end points named
 #                       for an ordinary word
+#
+# A subtopic is part of a topic, named for it: [[topics."<topic>/<name>"]].
+# An item with a subtopic has its topic too, so choosing the topic shows
+# its subtopics' work.
 #
 # Candle labels almost nothing, so these read types, paths and titles.
 # Titles carry intent that paths can't: a fix, a speedup, a refactor.
@@ -205,6 +210,25 @@ paths = [
   "candle-nn/src/moe*",
 ]
 
+# KV caches: growing, truncating, quantizing and paging them, and the
+# models' own. By title: backends and new dtypes touch kv_cache.rs too.
+[[topics."model-abstraction/kv-cache"]]
+title = '(?i)kv.?cache|paged.?attention|prefix.?cach|cache append'
+
+# Speculative decoding: the target model checks a draft model's tokens in
+# one pass, which needs a cache that rolls back and fast small batches.
+# Titles rarely say so, but descriptions do.
+[[topics."model-abstraction/speculative-decoding"]]
+title = '(?i)speculative|draft model'
+
+[[topics."model-abstraction/speculative-decoding"]]
+body = '(?i)speculative[ -]decod'
+
+# Rotary position embeddings, which many models build again. By title:
+# every new backend touches rotary_emb.rs for its kernel.
+[[topics."model-abstraction/rope"]]
+title = '(?i)\brope\b|rotary'
+
 [[topics.nn-layers]]
 paths = [
   "candle-nn/src/activation.rs",
@@ -238,6 +262,17 @@ paths = [
   "candle-nn/src/optim.rs",
   "candle-nn/src/var_map.rs",
 ]
+
+# Gradients that are wrong or missing: dropped, overwritten, scaled wrong,
+# or severed by an op without a backward pass.
+[[topics."core-training/gradients"]]
+title = '(?i)\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*|add(s|ing)?)\b.*\b(gradients?|backward|autograd|backprop)\b|\b(gradients?|backward|autograd|backprop)\b.*\b(fix\w*|wrong|incorrect\w*|drop\w*|sever\w*|missing|overwrit\w*|scaling|issue)\b'
+
+# Floating-point accuracy: NaN and infinities, precision f16 and bf16 lose,
+# accumulating and keeping tables in f32, rounding, numerically stable
+# forms, and the divergence and zero losses they cause.
+[[topics.numerics]]
+title = '(?i)\bnans?\b|-?\binf\b|precision|numerical(ly)?|\bunstable\b|\bstability\b|\bin f32\b|\bf32 (rope )?tables?\b|f32.internal|round(ing|s)? to nearest|\bulp\b|mantissa|log1p|expm1|subnormal|denormal|cancellation|divergen\w*|word.salad|zero loss'
 
 # The tensor and its ops, on the CPU: what most untyped changes are.
 [[topics.tensor-ops]]

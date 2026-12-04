@@ -15,7 +15,7 @@ use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
-use contribution_impact_ranking::topics::Topics;
+use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
 
 fn report() -> Report {
@@ -653,6 +653,110 @@ fn topics_come_from_the_rules_of_the_target() {
 }
 
 #[test]
+fn a_subtopic_holds_part_of_its_topic() {
+    let (report, views) = views();
+    let has = |number: u64, name: &str| topics_of(&report, number).contains(&name);
+    // KV caches and RoPE, by title.
+    for number in [3665, 3684, 3768, 4113] {
+        assert!(has(number, "model-abstraction/kv-cache"), "#{number}");
+    }
+    for number in [3520, 3612, 3666] {
+        assert!(has(number, "model-abstraction/rope"), "#{number}");
+    }
+    // Speculative decoding, by the description: no title says so.
+    for number in [3236, 3768, 4113] {
+        assert!(
+            has(number, "model-abstraction/speculative-decoding"),
+            "#{number}"
+        );
+    }
+    assert!(!has(3665, "model-abstraction/speculative-decoding"));
+    // Missing backward passes are wrong gradients; one that skips work for
+    // frozen operands isn't.
+    for number in [3613, 3724, 4059, 4079, 4082] {
+        assert!(has(number, "core-training/gradients"), "#{number}");
+    }
+    // Floating-point accuracy: RoPE tables in f32, an op computed in f32.
+    for number in [3520, 4060] {
+        assert!(has(number, "numerics"), "#{number}");
+    }
+    assert!(!has(3665, "numerics"));
+    // A subtopic gives its topic, and the counts follow each topic with its
+    // subtopics.
+    for change in &report.changes {
+        for tag in &change.topics {
+            if let Some(parent) = topics::parent(&tag.name) {
+                assert!(change.has_topic(parent), "#{} {}", change.number, tag.name);
+            }
+        }
+    }
+    let names: Vec<&str> = report.topics.iter().map(|t| t.name.as_str()).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name).unwrap();
+    assert_eq!(
+        at("model-abstraction/kv-cache"),
+        at("model-abstraction") + 1
+    );
+    assert!(at("model-abstraction/speculative-decoding") < at("model-bug"));
+
+    // The page lists a subtopic under its topic by the rest of its name, and
+    // a row names the subtopic, which says the topic, but filters by both.
+    let html = report::html(&report, &views).unwrap();
+    let table = &html[html.find("<table class=\"topics\">").unwrap()..];
+    let table = &table[..table.find("</table>").unwrap()];
+    let parent = table
+        .find("data-topic=\"model-abstraction\">model-abstraction</a>")
+        .unwrap();
+    let sub = table
+        .find(
+            "<tr class=\"sub\"><th scope=\"row\"><a href=\"#tab=review&amp;\
+             topic=model-abstraction/kv-cache\" data-topic=\"model-abstraction/kv-cache\">\
+             kv-cache</a>",
+        )
+        .unwrap();
+    assert!(parent < sub);
+    assert!(
+        !table[parent..sub].contains("<tr>"),
+        "another topic between"
+    );
+    let kv = row(&html, 3665);
+    let shown = &kv[kv.find("<small class=\"topics\">").unwrap()..];
+    let shown: Vec<&str> = shown["<small class=\"topics\">".len()..shown.find("</small>").unwrap()]
+        .split(", ")
+        .collect();
+    assert!(shown.contains(&"model-abstraction/kv-cache"));
+    assert!(!shown.contains(&"model-abstraction"));
+    let start = kv.find("data-topics=\"").unwrap() + "data-topics=\"".len();
+    let tags = &kv[start..start + kv[start..].find('"').unwrap()];
+    for name in ["model-abstraction", "model-abstraction/kv-cache"] {
+        assert!(tags.split(' ').any(|t| t == name), "{name} in {tags}");
+    }
+
+    // Subtopics go by their counts, not their names: one of a single pull
+    // request, named first, is listed after the KV caches.
+    let (report, views) = built_with(
+        &[],
+        "[[topics.\"model-abstraction/a-few\"]]\ntitle = '(?i)pagedkvcache'",
+    );
+    assert_eq!(
+        report
+            .topics
+            .iter()
+            .find(|t| t.name == "model-abstraction/a-few")
+            .unwrap()
+            .changes,
+        1
+    );
+    let html = report::html(&report, &views).unwrap();
+    let few = html
+        .find("data-topic=\"model-abstraction/a-few\">")
+        .unwrap();
+    let kv = html
+        .find("data-topic=\"model-abstraction/kv-cache\">")
+        .unwrap();
+    assert!(kv < few);
+}
+
+#[test]
 fn a_change_has_the_topics_of_the_issues_it_fixes() {
     // A topic only an issue's rules give: #3526 fixes #2168, so it has it,
     // and says where from.
@@ -823,17 +927,47 @@ fn the_page_opens_on_what_to_do_then_the_topics() {
     assert!(
         overview.find("<h3>Topics</h3>").unwrap() > overview.find("<h4>May close</h4>").unwrap()
     );
-    let counts: Vec<usize> = overview
+    // Each topic's name and count of pull requests, in the table's order.
+    let table = &overview[overview.find("<table class=\"topics\">").unwrap()..];
+    let table = &table[..table.find("</table>").unwrap()];
+    let rows: Vec<(&str, usize)> = table
         .split("style=\"width: ")
         .skip(1)
         .map(|cell| {
             let n = &cell[cell.find("</span>").unwrap() + 7..];
             n[..n.find('<').unwrap()].parse().unwrap()
         })
+        .zip(
+            table
+                .split(" data-topic=\"")
+                .skip(1)
+                .map(|cell| &cell[..cell.find('"').unwrap()])
+                .filter(|name| *name != "wishes"),
+        )
+        .map(|(count, name)| (name, count))
         .collect();
-    assert_eq!(counts.len(), report.topics.len() - 1);
+    assert_eq!(rows.len(), report.topics.len() - 1);
     assert!(overview.contains("data-topic=\"wishes\">wishes</a></th><td>0</td><td>2</td>"));
-    assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
+    // The largest topic first, each followed by its subtopics, the largest
+    // first.
+    let top: Vec<usize> = rows
+        .iter()
+        .filter(|(name, _)| topics::parent(name).is_none())
+        .map(|(_, count)| *count)
+        .collect();
+    assert!(top.windows(2).all(|w| w[0] >= w[1]), "{rows:?}");
+    for pair in rows.windows(2) {
+        let [(a, a_count), (b, b_count)] = pair else {
+            unreachable!()
+        };
+        if let Some(parent) = topics::parent(b) {
+            assert!(topics::parent(a).unwrap_or(a) == parent, "{rows:?}");
+            if topics::parent(a).is_some() {
+                assert!(a_count >= b_count, "{rows:?}");
+            }
+        }
+    }
+    assert!(rows.iter().any(|(name, _)| topics::parent(name).is_some()));
     assert!(
         overview.contains(
             "<a href=\"#tab=review&amp;topic=core-training\" data-topic=\"core-training\">"

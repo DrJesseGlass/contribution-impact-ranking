@@ -327,8 +327,15 @@ pub(super) fn describe_bumps(bumps: &[BumpReport]) -> String {
 /// `core-training, model-bug (from #3505)`: a topic a change has only
 /// through issues it fixes says which.
 pub(super) fn describe_topics(topics: &[TopicTag]) -> String {
+    // A subtopic says its topic.
+    let implied = |t: &TopicTag| {
+        topics
+            .iter()
+            .any(|other| crate::topics::parent(&other.name) == Some(t.name.as_str()))
+    };
     let all: Vec<String> = topics
         .iter()
+        .filter(|t| !implied(t))
         .map(|t| match t.from.as_slice() {
             [] => t.name.clone(),
             from => format!("{} (from {})", t.name, numbered(from)),

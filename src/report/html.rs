@@ -24,6 +24,7 @@ use crate::checks::{self, Check};
 use crate::fixes::How;
 use crate::order::{self, Lane};
 use crate::scores::Tier;
+use crate::topics;
 use crate::views::Views;
 use crate::workgraph::{Overlap, Stack};
 
@@ -221,8 +222,26 @@ fn overview(out: &mut String, report: &Report) {
          these lists too, or a tab for one view of the whole backlog. A pull request chosen in one \
          tab stays chosen in the others.</p>\n<div class=\"columns\">\n<div>"
     );
-    let mut topics: Vec<_> = report.topics.iter().collect();
-    topics.sort_by_key(|t| (std::cmp::Reverse(t.changes), std::cmp::Reverse(t.issues)));
+    // The most first, each topic followed by its subtopics, the most first.
+    let by_count =
+        |t: &&super::TopicCount| (std::cmp::Reverse(t.changes), std::cmp::Reverse(t.issues));
+    let mut top: Vec<_> = report
+        .topics
+        .iter()
+        .filter(|t| topics::parent(&t.name).is_none())
+        .collect();
+    top.sort_by_key(by_count);
+    let mut topics = Vec::new();
+    for topic in top {
+        topics.push(topic);
+        let mut subtopics: Vec<_> = report
+            .topics
+            .iter()
+            .filter(|t| topics::parent(&t.name) == Some(topic.name.as_str()))
+            .collect();
+        subtopics.sort_by_key(by_count);
+        topics.extend(subtopics);
+    }
     let most = topics.iter().map(|t| t.changes).max().unwrap_or(0).max(1);
     let _ = writeln!(
         out,
@@ -231,6 +250,11 @@ fn overview(out: &mut String, report: &Report) {
     );
     for topic in &topics {
         let name = esc(&topic.name);
+        // A subtopic is listed under its topic by the rest of its name.
+        let (class, shown) = match topic.name.rsplit_once('/') {
+            Some((_, sub)) => (" class=\"sub\"", esc(sub)),
+            None => ("", name.clone()),
+        };
         // A bar is at least a pixel wide, so a topic with one change shows
         // one; a topic only issues have shows none.
         let bar = if topic.changes > 0 {
@@ -243,8 +267,8 @@ fn overview(out: &mut String, report: &Report) {
         };
         let _ = writeln!(
             out,
-            "<tr><th scope=\"row\"><a href=\"#tab=review&amp;topic={name}\" \
-             data-topic=\"{name}\">{name}</a></th><td>{bar}{}</td><td>{}</td></tr>",
+            "<tr{class}><th scope=\"row\"><a href=\"#tab=review&amp;topic={name}\" \
+             data-topic=\"{name}\">{shown}</a></th><td>{bar}{}</td><td>{}</td></tr>",
             topic.changes, topic.issues
         );
     }
@@ -252,7 +276,8 @@ fn overview(out: &mut String, report: &Report) {
         out,
         "<tr class=\"none\"><th scope=\"row\">no topic</th><td>{}</td><td>{}</td></tr>\n\
          </tbody>\n</table>\n<p class=\"note\">A pull request can have several topics, and has \
-         those of the issues it fixes; an issue counts under its own and its fixes' topics.</p>\n\
+         those of the issues it fixes; an issue counts under its own and its fixes' topics. A \
+         subtopic, listed under its topic, is part of it: its work is the topic's too.</p>\n\
          </div>\n<div>\n<h4>At a glance</h4>",
         report.no_topic.changes, report.no_topic.issues
     );
@@ -1734,6 +1759,7 @@ table.topics th[scope=\"row\"] { position: static; background: none; }
 table.topics th[scope=\"row\"] { font-weight: 400; }
 table.topics td { white-space: nowrap; }
 table.topics tr.none { color: var(--muted); }
+table.topics tr.sub th[scope=\"row\"] { padding-left: 1.6em; }
 .bar-fill { display: inline-block; height: 10px; margin-right: 8px; border-radius: 2px; background: var(--link);
   opacity: 0.55; vertical-align: middle; }
 small.topics { color: var(--link); }
