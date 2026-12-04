@@ -7,6 +7,7 @@ pub mod config;
 pub mod fixes;
 pub mod fixtures;
 pub mod github;
+pub mod history;
 pub mod items;
 pub mod local;
 pub mod manifest;
