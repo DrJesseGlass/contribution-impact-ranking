@@ -832,6 +832,11 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
             numbered(&gathered.unrelated)
         ));
     }
+    if let Some(error) = &gathered.conflicts_error {
+        warnings.push(format!(
+            "conflicts weren't found, so none are counted: {error}"
+        ));
+    }
     let unparsed = gathered.unparsed();
     if !unparsed.is_empty() {
         warnings.push(format!(
@@ -851,6 +856,23 @@ pub fn numbered(numbers: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicts_not_found_are_a_warning() {
+        let gathered = Gathered {
+            facts: Vec::new(),
+            unfetched: Vec::new(),
+            fetch_error: None,
+            moved: Vec::new(),
+            unrelated: Vec::new(),
+            conflicts: Conflicts::default(),
+            conflicts_error: Some("git merge-tree failed".into()),
+        };
+        assert_eq!(
+            warnings(&gathered, "main"),
+            ["conflicts weren't found, so none are counted: git merge-tree failed"]
+        );
+    }
 
     #[test]
     fn bumps_conflict_only_in_a_manifest_they_share() {

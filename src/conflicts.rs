@@ -59,7 +59,7 @@ pub fn find(
     store: &mut Store,
     repo: &str,
     rev: &str,
-    facts: &[Facts],
+    facts: &[&Facts],
 ) -> Result<Conflicts> {
     let merges = work.merges()?;
     let heads: HashMap<u64, &str> = facts.iter().map(|f| (f.number, f.head.as_str())).collect();
@@ -76,27 +76,22 @@ pub fn find(
             _ => misses.push(f),
         }
     }
-    let merged = parallel(&misses, |f| merges.onto(rev, &f.head))?;
+    let made = parallel(&misses, |f| merges.onto(rev, &f.head))?;
     let rows: Vec<(u64, &str, bool)> = misses
         .iter()
-        .zip(&merged)
-        .map(|(f, tree)| (f.number, f.head.as_str(), tree.is_some()))
+        .zip(&made)
+        .map(|(f, merged)| (f.number, f.head.as_str(), merged.is_some()))
         .collect();
     store.save_merges(repo, rev, &rows)?;
-    let mut trees: HashMap<u64, String> = HashMap::new();
-    for (f, tree) in misses.iter().zip(merged) {
-        clean.insert(f.number, tree.is_some());
-        trees.extend(tree.map(|tree| (f.number, tree)));
+    // Each change merged onto the revision, as a commit on it.
+    let mut onto: HashMap<u64, String> = HashMap::new();
+    for (f, merged) in misses.iter().zip(made) {
+        clean.insert(f.number, merged.is_some());
+        onto.extend(merged.map(|merged| (f.number, merged)));
     }
-    let mut with_rev: Vec<u64> = facts
-        .iter()
-        .map(|f| f.number)
-        .filter(|n| !clean[n])
-        .collect();
-    with_rev.sort_unstable();
 
     // Each pair of those that merge cleanly and change a file in common.
-    let cleanly: Vec<&Facts> = facts.iter().filter(|f| clean[&f.number]).collect();
+    let cleanly: Vec<&Facts> = facts.iter().copied().filter(|f| clean[&f.number]).collect();
     let cached = store.pairs(repo, rev)?;
     let mut pairs = Vec::new();
     let mut misses = Vec::new();
@@ -113,27 +108,32 @@ pub fn find(
             _ => misses.push((a, b)),
         }
     }
-    // The trees of changes whose merge was cached are made again: the
-    // merges' objects aren't kept.
+    // Changes whose merge was cached are merged again for their pairs: the
+    // merges' objects aren't kept. One the cache wrongly says merges
+    // cleanly (written by another git, say) is corrected.
     let again: Vec<u64> = misses
         .iter()
         .flat_map(|&(a, b)| [a, b])
-        .filter(|n| !trees.contains_key(n))
+        .filter(|n| !onto.contains_key(n))
         .collect::<BTreeSet<u64>>()
         .into_iter()
         .collect();
     let made = parallel(&again, |n| merges.onto(rev, heads[n]))?;
-    trees.extend(
-        again
-            .into_iter()
-            .zip(made)
-            .filter_map(|(n, t)| Some((n, t?))),
-    );
-    // A cached clean merge that no longer is (another git) is left out.
-    misses.retain(|(a, b)| trees.contains_key(a) && trees.contains_key(b));
-    let merged = parallel(&misses, |(a, b)| {
-        merges.conflicts(rev, &trees[a], &trees[b])
-    })?;
+    let mut wrong = Vec::new();
+    for (n, merged) in again.into_iter().zip(made) {
+        match merged {
+            Some(merged) => {
+                onto.insert(n, merged);
+            }
+            None => {
+                clean.insert(n, false);
+                wrong.push((n, heads[&n], false));
+            }
+        }
+    }
+    store.save_merges(repo, rev, &wrong)?;
+    misses.retain(|(a, b)| onto.contains_key(a) && onto.contains_key(b));
+    let merged = parallel(&misses, |(a, b)| merges.conflicts(&onto[a], &onto[b]))?;
     let rows: Vec<Pair> = misses
         .iter()
         .zip(&merged)
@@ -149,7 +149,16 @@ pub fn find(
     for (pair, files) in misses.into_iter().zip(merged) {
         pairs.extend(files.map(|files| Conflict { pair, files }));
     }
+    // A pair with a change that turned out not to merge cleanly is no
+    // conflict between the two.
+    pairs.retain(|conflict| clean[&conflict.pair.0] && clean[&conflict.pair.1]);
     pairs.sort_by_key(|conflict| conflict.pair);
+    let mut with_rev: Vec<u64> = facts
+        .iter()
+        .map(|f| f.number)
+        .filter(|n| !clean[n])
+        .collect();
+    with_rev.sort_unstable();
     Ok(Conflicts { with_rev, pairs })
 }
 
@@ -157,6 +166,10 @@ pub fn find(
 mod tests {
     use super::*;
     use crate::repo::testing::{commit, git, write};
+
+    fn all(facts: &[Facts]) -> Vec<&Facts> {
+        facts.iter().collect()
+    }
 
     /// Twelve lines, with the ones in `edit` changed.
     fn lines(edit: &[(usize, &str)]) -> String {
@@ -166,6 +179,53 @@ mod tests {
                 format!("line {n}{line}\n")
             })
             .collect()
+    }
+
+    #[test]
+    fn a_change_wrongly_cached_as_merging_cleanly_conflicts_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "b.txt", &lines(&[]));
+        let base = commit(&root, "base");
+        let branch = |name: &str, at: usize| {
+            git(&root, &["checkout", "-q", "-B", name, &base]);
+            write(&root, "b.txt", &lines(&[(at, name)]));
+            commit(&root, name)
+        };
+        let heads = [branch("one", 2), branch("two", 6), branch("three", 10)];
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "b.txt", &lines(&[(6, " main")]));
+        let main = commit(&root, "main");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts: Vec<Facts> = (1..=3)
+            .map(|n| {
+                work.facts(n, &heads[n as usize - 1], &main)
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        // #2 conflicts with main, but the cache says it merges cleanly,
+        // and that it conflicts with #1; its pair with #3 isn't cached.
+        let mut store = Store::in_memory().unwrap();
+        store
+            .save_merges("o/n", &main, &[(2, heads[1].as_str(), true)])
+            .unwrap();
+        store
+            .save_pairs(
+                "o/n",
+                &main,
+                &[(
+                    (1, heads[0].clone()),
+                    (2, heads[1].clone()),
+                    Some(vec!["cached".to_string()]),
+                )],
+            )
+            .unwrap();
+        let found = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
+        assert_eq!(found.with_rev, [2]);
+        assert!(found.pairs.is_empty(), "{:?}", found.pairs);
     }
 
     #[test]
@@ -211,7 +271,7 @@ mod tests {
             .map(|(n, head)| work.facts(*n, head, &main).unwrap().unwrap())
             .collect();
         let mut store = Store::in_memory().unwrap();
-        let found = find(&work, &mut store, "o/n", &main, &facts).unwrap();
+        let found = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         // #1 and #2 change the same line; #5 does too, but shares #1's
         // commit, so it isn't compared with #1; with #2 it conflicts.
         let a = vec!["a.txt".to_string()];
@@ -253,7 +313,7 @@ mod tests {
                 )],
             )
             .unwrap();
-        let again = find(&work, &mut store, "o/n", &main, &facts).unwrap();
+        let again = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         assert!(
             again
                 .pairs
@@ -272,12 +332,25 @@ mod tests {
         let mut facts = facts;
         facts[2] = work.facts(3, &moved, &main).unwrap().unwrap();
         facts[3] = work.facts(4, &four_again, &main).unwrap().unwrap();
-        let after = find(&work, &mut store, "o/n", &main, &facts).unwrap();
+        let after = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         assert!(after.with_rev.is_empty());
         let pairs: Vec<(u64, u64)> = after.pairs.iter().map(|c| c.pair).collect();
         assert_eq!(pairs, [(1, 2), (1, 3), (2, 3), (2, 5), (3, 5)]);
         assert!(after.pairs.iter().all(|c| c.files == a));
         // #4 was merged with #3, which changes b.txt too, apart from it.
         assert!(store.pairs("o/n", &main).unwrap()[&(3, 4)].2.is_none());
+
+        // A cache that says a change merges cleanly when it doesn't is
+        // corrected when the change is merged again for a pair: #4 at its
+        // first head, cached as clean, with no pairs cached.
+        facts[3] = work.facts(4, &four, &main).unwrap().unwrap();
+        store.save_pairs("o/n", "elsewhere", &[]).unwrap();
+        store
+            .save_merges("o/n", &main, &[(4, four.as_str(), true)])
+            .unwrap();
+        let corrected = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
+        assert_eq!(corrected.with_rev, [4]);
+        assert!(corrected.of(4).next().is_none());
+        assert!(!store.merges("o/n", &main).unwrap()[&4].1);
     }
 }

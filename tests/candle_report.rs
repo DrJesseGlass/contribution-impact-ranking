@@ -66,6 +66,7 @@ fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
         moved: Vec::new(),
         unrelated: Vec::new(),
         conflicts: git.conflicts,
+        conflicts_error: None,
     };
     let report = Report::build(&Inputs {
         repo: "huggingface/candle",
@@ -503,6 +504,20 @@ fn conflicts_raise_a_score_and_each_row_lists_them() {
     let html = report::html(&without, &views).unwrap();
     assert!(!row(&html, 3724).contains("conflicts) over"));
     assert!(html.contains("go by a score, (1 + votes)^2 x (1 + conflicts)^0 / review hours."));
+
+    // With only review time, a place says it.
+    let text = candle_config().replace(
+        "[rank]\nvotes = 2\nconflicts = 1\nhours = 1\n",
+        "[rank]\nvotes = 0\nconflicts = 0\nhours = 1\n",
+    );
+    let (timed, views) = built_from(&[], &text);
+    let html = report::html(&timed, &views).unwrap();
+    let quick = timed.change(3724).unwrap();
+    assert_eq!(quick.score, 1.0 / quick.size.hours);
+    assert!(row(&html, 3724).contains(&format!(
+        "<small>score {:.0}: 3 min of review</small>",
+        quick.score
+    )));
 }
 
 #[test]

@@ -63,8 +63,8 @@ pub struct Lanes {
 
 /// The order within a lane: changes go by the product of
 /// `(1 + votes)^votes`, `(1 + conflicts)^conflicts` and
-/// `1 / hours^hours`, these being the exponents. An exponent of 0 leaves
-/// its factor out.
+/// `1 / hours^hours`, these being the exponents, from 0 to 10: one of 0
+/// leaves its factor out, and more than 10 would let a product overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rank {
@@ -529,8 +529,8 @@ impl Config {
             hours,
         } = self.rank;
         for (name, exponent) in [("votes", votes), ("conflicts", conflicts), ("hours", hours)] {
-            if !(exponent.is_finite() && exponent >= 0.0) {
-                problems.push(problem(format!("rank.{name}"), "must be 0 or more"));
+            if !(0.0..=10.0).contains(&exponent) {
+                problems.push(problem(format!("rank.{name}"), "must be from 0 to 10"));
             }
         }
 
@@ -958,7 +958,7 @@ mod tests {
             [rank]
             votes = -1
             conflicts = nan
-            hours = 0.5"
+            hours = 400"
         ))
         .unwrap_err();
         assert_eq!(
@@ -976,6 +976,7 @@ mod tests {
                 "lanes.unbatched[0]",
                 "rank.votes",
                 "rank.conflicts",
+                "rank.hours",
             ]
         );
         // Left out, they weigh nothing less than source and mark nothing.

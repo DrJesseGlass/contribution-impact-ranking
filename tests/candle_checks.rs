@@ -43,6 +43,7 @@ fn built_with(change: impl FnOnce(&mut [Item])) -> (Report, Views) {
         moved: Vec::new(),
         unrelated: Vec::new(),
         conflicts: git.conflicts,
+        conflicts_error: None,
     };
     let report = Report::build(&Inputs {
         repo: "huggingface/candle",

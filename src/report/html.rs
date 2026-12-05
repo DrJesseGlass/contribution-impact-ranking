@@ -822,27 +822,27 @@ fn factors(report: &Report, change: &ChangeReport) -> String {
             product.push(format!("(1 + {}){}", counted(count, noun), power(exponent)));
         }
     }
-    let mut text = match (product.is_empty(), none.is_empty()) {
+    let text = match (product.is_empty(), none.is_empty()) {
         (false, _) => product.join(" x "),
-        (true, false) => format!("no {}", none.join(" or ")),
-        (true, true) => "1".to_string(),
+        (true, false) => format!("no {},", none.join(" or ")),
+        (true, true) => String::new(),
     };
-    if weights.hours > 0.0 {
-        let comma = if product.is_empty() { "," } else { "" };
-        let _ = write!(
-            text,
-            "{comma} over {}{}",
-            review_time(&change.size),
-            power(weights.hours)
-        );
+    let time = format!("{}{}", review_time(&change.size), power(weights.hours));
+    match (text.is_empty(), weights.hours > 0.0) {
+        (false, true) => format!("{text} over {time}"),
+        (false, false) => text.trim_end_matches(',').to_string(),
+        (true, true) => format!("{time} of review"),
+        (true, false) => "1".to_string(),
     }
-    text
 }
 
 /// A score: whole from 10, one decimal from 0.1, and below that two
-/// significant figures, so that none is shown as 0.
+/// significant figures, so that none is shown as 0. Exponents are bounded
+/// so a score is above 0 and finite, but one that isn't is shown as it is.
 fn rate(per_hour: f64) -> String {
-    if per_hour >= 9.95 {
+    if !(per_hour > 0.0 && per_hour.is_finite()) {
+        format!("{per_hour}")
+    } else if per_hour >= 9.95 {
         format!("{per_hour:.0}")
     } else if per_hour >= 0.095 {
         format!("{per_hour:.1}")
@@ -2004,6 +2004,9 @@ mod tests {
 
     #[test]
     fn a_small_rate_of_votes_is_not_shown_as_none() {
+        assert_eq!(rate(0.0), "0");
+        assert_eq!(rate(f64::INFINITY), "inf");
+        assert_eq!(rate(1e-25), "0.00000000000000000000000010");
         for (per_hour, shown) in [
             (39.4, "39"),
             (9.96, "10"),

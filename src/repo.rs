@@ -351,15 +351,23 @@ impl WorkClone {
 
     /// A place to merge changes in, with [`Merges`].
     pub fn merges(&self) -> Result<Merges<'_>> {
-        let objects = self
+        let alternate = self
             .path
             .canonicalize()
             .with_context(|| format!("{} is not readable", self.path.display()))?
-            .join(format!("merges-{}", std::process::id()));
+            .join("objects");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let objects = std::env::temp_dir().join(format!(
+            "contribution-impact-ranking-merges-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&objects)
             .with_context(|| format!("creating {}", objects.display()))?;
         Ok(Merges {
             work: self,
+            alternate,
             objects,
         })
     }
@@ -716,57 +724,90 @@ fn parse_commits(out: &[u8]) -> Vec<CommitFacts> {
 
 /// Merges with `git merge-tree`, which writes the objects of each merge but
 /// no ref and no work tree. Nothing keeps those objects, so they go in a
-/// directory of their own, removed when this is dropped: a day's merges of
-/// Candle would otherwise add thousands of loose objects to the work clone.
+/// temporary directory of their own, removed when this is dropped (or by
+/// the system, if a run is killed): a day's merges of Candle would
+/// otherwise add thousands of loose objects to the work clone.
 pub struct Merges<'a> {
     work: &'a WorkClone,
+    /// The work clone's objects, which the merges read.
+    alternate: PathBuf,
     objects: PathBuf,
 }
 
 impl Merges<'_> {
-    /// `head` merged onto `rev`, a commit it shares history with: the tree
-    /// the merge makes, or none when they conflict.
+    /// `head` merged onto `rev`, a commit it shares history with, as a
+    /// commit on `rev` alone, or none when they conflict. The same merge
+    /// makes the same commit.
     pub fn onto(&self, rev: &str, head: &str) -> Result<Option<String>> {
         let (tree, conflicts) = self.merge_tree(&[rev, head])?;
-        Ok(conflicts.is_none().then_some(tree))
+        if conflicts.is_some() {
+            return Ok(None);
+        }
+        let out = self.git(&[
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "-p",
+            rev,
+            "-m",
+            "merged",
+        ])?;
+        if !out.status.success() {
+            bail!(
+                "git commit-tree failed in {}{}",
+                self.work.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
     }
 
-    /// The files in which `a` and `b`, trees from [`Self::onto`] with
-    /// `rev`, conflict when merged together: none when they merge cleanly.
-    pub fn conflicts(&self, rev: &str, a: &str, b: &str) -> Result<Option<Vec<String>>> {
-        let base = format!("--merge-base={rev}");
-        Ok(self.merge_tree(&[&base, a, b])?.1)
+    /// The files in which `a` and `b`, commits from [`Self::onto`] with the
+    /// same revision (so it is their merge base), conflict when merged
+    /// together: none when they merge cleanly.
+    pub fn conflicts(&self, a: &str, b: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.merge_tree(&[a, b])?.1)
+    }
+
+    /// git in the work clone, writing objects to the merges' directory.
+    /// Commits are made by a fixed identity at a fixed time.
+    fn git(&self, args: &[&str]) -> Result<Output> {
+        let mut all: Vec<&str> = PINNED.to_vec();
+        all.extend_from_slice(args);
+        command(&self.work.path)
+            .args(&all)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternate)
+            .env("GIT_AUTHOR_NAME", "merges")
+            .env("GIT_AUTHOR_EMAIL", "merges@localhost")
+            .env("GIT_AUTHOR_DATE", "@0 +0000")
+            .env("GIT_COMMITTER_NAME", "merges")
+            .env("GIT_COMMITTER_EMAIL", "merges@localhost")
+            .env("GIT_COMMITTER_DATE", "@0 +0000")
+            .output()
+            .context("failed to run git; is it installed and on PATH?")
     }
 
     /// `git merge-tree` with `args`: the tree it writes, and the files that
     /// conflict, or none when it merges cleanly.
     fn merge_tree(&self, args: &[&str]) -> Result<(String, Option<Vec<String>>)> {
-        let mut all: Vec<&str> = PINNED.to_vec();
-        all.extend([
+        let mut all = vec![
             "merge-tree",
             "--write-tree",
             "-z",
             "--name-only",
             "--no-messages",
-        ]);
+        ];
         all.extend_from_slice(args);
-        let path = &self.work.path;
-        let out = command(path)
-            .args(&all)
-            .env("GIT_OBJECT_DIRECTORY", &self.objects)
-            .env(
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                self.objects.with_file_name("objects"),
-            )
-            .output()
-            .context("failed to run git; is it installed and on PATH?")?;
+        let out = self.git(&all)?;
         let clean = match out.status.code() {
             Some(0) => true,
             Some(1) => false,
             _ => bail!(
-                "git merge-tree {} failed in {} (it needs git 2.40 or later){}",
+                "git merge-tree {} failed in {} (it needs git 2.38 or later){}",
                 args.join(" "),
-                path.display(),
+                self.work.path.display(),
                 detail(&out.stderr)
             ),
         };
@@ -1510,10 +1551,10 @@ pub fn gone() {}
         assert_eq!(tree(&w), None);
         let (tx, ty, tz) = (tree(&x).unwrap(), tree(&y).unwrap(), tree(&z).unwrap());
         assert_eq!(
-            merges.conflicts(&main, &tx, &ty).unwrap(),
+            merges.conflicts(&tx, &ty).unwrap(),
             Some(vec!["a.txt".to_string()])
         );
-        assert_eq!(merges.conflicts(&main, &tx, &tz).unwrap(), None);
+        assert_eq!(merges.conflicts(&tx, &tz).unwrap(), None);
         // The same merge makes the same tree.
         assert_eq!(tree(&x), Some(tx));
         assert!(merges.onto(&main, "no-such-commit").is_err());
@@ -1521,6 +1562,8 @@ pub fn gone() {}
         // none of them.
         let objects = merges.objects.clone();
         assert!(objects.is_dir());
+        // Outside the work clone, which is kept between runs.
+        assert!(!objects.starts_with(path.canonicalize().unwrap()));
         drop(merges);
         assert!(!objects.exists());
         assert_eq!(loose(), before);

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 
 use crate::conflicts::{self, Conflicts};
-use crate::model::Item;
+use crate::model::{Item, ItemState};
 use crate::repo::{Facts, WorkClone};
 use crate::store::Store;
 
@@ -24,8 +24,12 @@ pub struct Gathered {
     pub moved: Vec<u64>,
     /// Changes whose head shares no history with the revision.
     pub unrelated: Vec<u64>,
-    /// Conflicts among the changes with facts, at the heads they describe.
+    /// Conflicts among the open changes with facts, at the heads they
+    /// describe: a closed change, reported or not, conflicts with none.
     pub conflicts: Conflicts,
+    /// Why conflicts couldn't be found, e.g. a git too old: then there are
+    /// none.
+    pub conflicts_error: Option<String>,
 }
 
 impl Gathered {
@@ -110,6 +114,7 @@ pub fn gather(
         moved: Vec::new(),
         unrelated: Vec::new(),
         conflicts: Conflicts::default(),
+        conflicts_error: None,
     };
     // (number, head) of each change whose facts are not cached.
     let mut misses = Vec::new();
@@ -150,7 +155,21 @@ pub fn gather(
     gathered
         .facts
         .sort_by_key(|f| order.get(&f.number).copied());
-    gathered.conflicts = conflicts::find(work, store, repo, rev, &gathered.facts)?;
+    let open: HashSet<u64> = changes
+        .iter()
+        .filter(|item| item.state == ItemState::Open)
+        .map(|item| item.number)
+        .collect();
+    let compared: Vec<&Facts> = gathered
+        .facts
+        .iter()
+        .filter(|f| open.contains(&f.number))
+        .collect();
+    // Without them the report still says the rest.
+    match conflicts::find(work, store, repo, rev, &compared) {
+        Ok(found) => gathered.conflicts = found,
+        Err(err) => gathered.conflicts_error = Some(format!("{err:#}")),
+    }
     Ok(gathered)
 }
 
@@ -228,6 +247,7 @@ mod tests {
             moved: Vec::new(),
             unrelated: Vec::new(),
             conflicts: Conflicts::default(),
+            conflicts_error: None,
         };
         assert_eq!(gathered.unparsed(), [2]);
     }
@@ -290,6 +310,56 @@ mod tests {
         let changes: Vec<&Item> = items.iter().collect();
         let count = |n: usize| fetches.set(fetches.get() + n);
         gather(&setup.work, store, "o/n", url, &setup.main, &changes, count).unwrap()
+    }
+
+    #[test]
+    fn only_open_changes_conflict() {
+        let s = setup();
+        // #2 adds b.rs too, but another one.
+        git(&s.github, &["checkout", "-q", "--detach", &s.main]);
+        write(&s.github, "b.rs", "fn b2() {}\n");
+        let two = commit(&s.github, "two");
+        git(&s.github, &["update-ref", "refs/pull/2/head", &two]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        let mut items = vec![pr(1, &s.one), pr(2, &two)];
+        let open = run(&s, &mut store, &items, &fetches);
+        let pairs: Vec<(u64, u64)> = open.conflicts.pairs.iter().map(|c| c.pair).collect();
+        assert_eq!(pairs, [(1, 2)]);
+        assert_eq!(open.conflicts.pairs[0].files, ["b.rs"]);
+        // Closed, #2 is still gathered, as a reported change is, but
+        // conflicts with nothing, and #1 with nothing either.
+        items[1].state = ItemState::Closed;
+        let closed = run(&s, &mut store, &items, &fetches);
+        assert_eq!(closed.facts.len(), 2);
+        assert_eq!(closed.conflicts, Conflicts::default());
+        assert_eq!(closed.conflicts_error, None);
+    }
+
+    #[test]
+    fn conflicts_that_cant_be_found_leave_the_rest() {
+        let s = setup();
+        // A head with no history in common with main, whose facts the
+        // cache has anyway, so merging it fails.
+        git(&s.github, &["checkout", "-q", "--orphan", "lonely"]);
+        write(&s.github, "z.rs", "fn z() {}\n");
+        let lonely = commit(&s.github, "lonely");
+        git(&s.github, &["update-ref", "refs/pull/3/head", &lonely]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let mut store = Store::in_memory().unwrap();
+        let cached = Facts {
+            number: 3,
+            head: lonely.clone(),
+            ..Default::default()
+        };
+        store.save_facts("o/n", &s.main, &[cached]).unwrap();
+        let fetches = Cell::new(0);
+        let gathered = run(&s, &mut store, &[pr(1, &s.one), pr(3, &lonely)], &fetches);
+        assert_eq!(gathered.facts.len(), 2);
+        assert_eq!(gathered.conflicts, Conflicts::default());
+        let error = gathered.conflicts_error.unwrap();
+        assert!(error.contains("git merge-tree"), "{error}");
     }
 
     #[test]

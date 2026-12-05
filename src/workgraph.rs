@@ -152,7 +152,9 @@ pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
 
 /// Pairs of changes, lower number first, that change a file in common (at
 /// its path, or a renamed file's old one) and share no commit: those that
-/// may conflict.
+/// may conflict. Not those where one adds a file at a path the other
+/// makes a directory, which git also calls a conflict: rare, and finding
+/// them would compare each change with every other in its directories.
 pub fn sharing_files(facts: &[&Facts]) -> Vec<(u64, u64)> {
     let mut by_file: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     for (i, change) in facts.iter().enumerate() {

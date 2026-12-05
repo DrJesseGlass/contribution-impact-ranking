@@ -45,6 +45,7 @@ fn report() -> Report {
         moved: Vec::new(),
         unrelated: Vec::new(),
         conflicts: git.conflicts,
+        conflicts_error: None,
     };
     Report::build(&Inputs {
         repo: REPO,
