@@ -80,7 +80,6 @@ the backlog's history; `count --history <csv>` sets a day's row.
 | [docs/design.md](docs/design.md) | The model (two graphs, separate scores), review ordering, GitHub integration, Rust architecture, milestones, open questions |
 | [docs/research/prior-art.md](docs/research/prior-art.md) | What nixpkgs, Rust, Kubernetes, Linux, llama.cpp, VS Code, GitHub and others already do, and the gap this project fills |
 | [docs/research/candle-snapshot-2026-11-25.md](docs/research/candle-snapshot-2026-11-25.md) | Evidence from Candle's open backlog: duplicate clusters, stacks, blast radius, votes |
-| [docs/research/next-targets-2026-12-05.md](docs/research/next-targets-2026-12-05.md) | What the next targets need: transformers and the other Hugging Face repositories, PyTorch, and the Linux kernel; draft configs in [target-drafts/](docs/research/target-drafts/) |
 
 ## Why
 
