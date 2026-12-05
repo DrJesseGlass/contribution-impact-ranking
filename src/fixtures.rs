@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::conflicts::Conflicts;
 use crate::model::Item;
 use crate::repo::Facts;
 
@@ -113,6 +114,9 @@ pub struct GitFixture {
     /// The commit the facts were read against.
     pub rev: String,
     pub facts: Vec<Facts>,
+    /// Conflicts among them, onto `rev`.
+    #[serde(default)]
+    pub conflicts: Conflicts,
 }
 
 impl GitFixture {

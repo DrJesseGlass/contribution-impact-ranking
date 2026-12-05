@@ -150,6 +150,28 @@ pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
     overlaps
 }
 
+/// Pairs of changes, lower number first, that change a file in common (at
+/// its path, or a renamed file's old one) and share no commit: those that
+/// may conflict.
+pub fn sharing_files(facts: &[&Facts]) -> Vec<(u64, u64)> {
+    let mut by_file: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (i, change) in facts.iter().enumerate() {
+        for file in &change.files {
+            for path in std::iter::once(&file.path).chain(&file.old_path) {
+                by_file.entry(path).or_default().insert(i);
+            }
+        }
+    }
+    let unrelated = Unrelated::new(facts.iter().copied());
+    let mut sharing: Vec<(u64, u64)> = pairs(&by_file)
+        .into_keys()
+        .filter(|&(a, b)| unrelated.check(a, b))
+        .map(|(a, b)| ordered(facts[a].number, facts[b].number))
+        .collect();
+    sharing.sort_unstable();
+    sharing
+}
+
 /// What duplicate detection reads of a change.
 #[derive(Debug, Clone, Copy)]
 pub struct Work<'a> {
@@ -493,6 +515,37 @@ fn contains(outer: &Commits, inner: &Commits) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_file_is_shared_at_its_old_path_too() {
+        let change = |number: u64, path: &str, old: Option<&str>, commit: &str| Facts {
+            number,
+            head: commit.into(),
+            commits: vec![crate::repo::CommitFacts {
+                sha: commit.into(),
+                merge: false,
+                patch_id: None,
+                additions: 1,
+                deletions: 1,
+                files: BTreeMap::new(),
+            }],
+            files: vec![FileFacts {
+                path: path.into(),
+                old_path: old.map(String::from),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let moved = change(1, "new.rs", Some("old.rs"), "c1");
+        let edited = change(2, "old.rs", None, "c2");
+        let apart = change(3, "other.rs", None, "c3");
+        // Sharing a commit, as a stack does.
+        let stacked = change(4, "new.rs", None, "c1");
+        assert_eq!(
+            sharing_files(&[&moved, &edited, &apart, &stacked]),
+            [(1, 2)]
+        );
+    }
     use crate::repo::FileFacts;
 
     fn commit(sha: &str, patch_id: Option<&str>) -> CommitFacts {

@@ -21,8 +21,9 @@ use super::text::{
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
+use crate::conflicts::Conflict;
 use crate::fixes::How;
-use crate::order::{self, Lane};
+use crate::order::Lane;
 use crate::scores::Tier;
 use crate::topics;
 use crate::views::Views;
@@ -117,9 +118,9 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
     let _ = writeln!(
         out,
         "<section id=\"review\" class=\"tab\">\n<h2>Review order</h2>\n<p class=\"intro\">Three \
-         queues, each reviewed from the top. Risk decides the lane; within a lane, more votes \
-         per hour of review come first, and a pull request comes after the ones it is stacked \
-         on.</p>\n<div id=\"lanes\"></div>"
+         queues, each reviewed from the top. Risk decides the lane; within a lane, pull requests \
+         go by a score that votes and conflicts with other pull requests raise and review time \
+         lowers, and a pull request comes after the ones it is stacked on.</p>\n<div id=\"lanes\"></div>"
     );
     for lane in Lane::ALL {
         lane_table(&mut out, report, lane);
@@ -307,9 +308,11 @@ fn todo(out: &mut String, report: &Report) {
          changes, to review in batches, several at a sitting; the <b>careful</b> lane holds \
          high-risk ones, which change <a href=\"#term-tier\">careful files</a> or edit many \
          <a href=\"#term-reach\">end points</a> (models, backends, examples); the \
-         <b>standard</b> lane holds the rest. Within a lane, the pull requests with the most \
-         <a href=\"#term-votes\">votes</a> (thumbs-up, their own and those of the issues they \
-         fix) per hour of review come first. Review time comes from \
+         <b>standard</b> lane holds the rest. Within a lane, pull requests go by a \
+         <a href=\"#term-lane\">score</a>: their <a href=\"#term-votes\">votes</a> \
+         (thumbs-up, their own and those of the issues they fix) and the open pull requests they \
+         <a href=\"#term-conflicts\">conflict</a> with, over their review time. Review time \
+         comes from \
          <a href=\"#term-effective-lines\">effective lines</a>: lines changed, weighted by the \
          kind of file, at {:.0} an hour. Each term is explained under \
          <a href=\"#glossary\">How to read this report</a>, after these lists.</p>\n\
@@ -655,7 +658,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("Size", "effective lines"),
     ("Risk", "tier H, M or L, and why"),
     ("Votes", "own and its issues'"),
-    ("Work graph", "stacks, duplicates, overlaps"),
+    ("Work graph", "stacks, duplicates, overlaps, conflicts"),
 ];
 
 fn row(out: &mut String, report: &Report, change: &ChangeReport) {
@@ -789,8 +792,55 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     let _ = writeln!(out, "</td></tr>");
 }
 
-/// Votes per hour: whole from 10, one decimal from 0.1, and below that
-/// two significant figures, so that a rate is never shown as 0.
+/// The factors of a change's score that its counts and the target's
+/// exponents leave in, each with its exponent unless that is 1:
+/// `(1 + 2 votes) x (1 + 3 conflicts) over 1.6 h`, or `no votes or
+/// conflicts, over 12 min`.
+fn factors(report: &Report, change: &ChangeReport) -> String {
+    let weights = &report.rank_weights;
+    let power = |exponent: f64| {
+        if exponent == 1.0 {
+            String::new()
+        } else {
+            format!("<sup>{exponent}</sup>")
+        }
+    };
+    let mut product = Vec::new();
+    let mut none = Vec::new();
+    for (count, noun, exponent) in [
+        (change.votes.total() as usize, "vote", weights.votes),
+        (change.conflicts.len(), "conflict", weights.conflicts),
+    ] {
+        // Its conflicts aren't known when it conflicts with the revision,
+        // which its place says next.
+        if exponent == 0.0 || (noun == "conflict" && change.conflicts_with_rev) {
+            continue;
+        }
+        if count == 0 {
+            none.push(format!("{noun}s"));
+        } else {
+            product.push(format!("(1 + {}){}", counted(count, noun), power(exponent)));
+        }
+    }
+    let mut text = match (product.is_empty(), none.is_empty()) {
+        (false, _) => product.join(" x "),
+        (true, false) => format!("no {}", none.join(" or ")),
+        (true, true) => "1".to_string(),
+    };
+    if weights.hours > 0.0 {
+        let comma = if product.is_empty() { "," } else { "" };
+        let _ = write!(
+            text,
+            "{comma} over {}{}",
+            review_time(&change.size),
+            power(weights.hours)
+        );
+    }
+    text
+}
+
+/// A score: whole from 10, one decimal from 0.1, and below that two
+/// significant figures, so that none is shown as 0.
 fn rate(per_hour: f64) -> String {
     if per_hour >= 9.95 {
         format!("{per_hour:.0}")
@@ -802,22 +852,21 @@ fn rate(per_hour: f64) -> String {
     }
 }
 
-/// Why a change is at its place in its lane: its votes over its review
-/// time, and the rules that move it, after its bases and with its
+/// Why a change is at its place in its lane: its score and the factors it
+/// multiplies, and the rules that move it, after its bases and with its
 /// duplicates.
 fn why_place(report: &Report, change: &ChangeReport) -> String {
-    let time = review_time(&change.size);
-    let mut why = vec![match change.votes.total() {
-        0 => format!("no votes, {time}"),
-        n => {
-            let per_hour = n as f64 / change.size.hours.max(order::MIN_HOURS);
-            format!(
-                "{} over {time}, {} an hour",
-                counted(n as usize, "vote"),
-                rate(per_hour)
-            )
-        }
-    }];
+    let mut why = vec![format!(
+        "score {}: {}",
+        rate(change.score),
+        factors(report, change)
+    )];
+    if change.conflicts_with_rev && report.rank_weights.conflicts > 0.0 {
+        why.push(format!(
+            "it conflicts with <code>{}</code>, so its conflicts with others aren't known",
+            esc(&report.rev)
+        ));
+    }
     if change.draft {
         why.push("a draft, so after those ready".to_string());
     }
@@ -894,6 +943,32 @@ fn work(out: &mut String, report: &Report, change: &ChangeReport) {
             "<details><summary>overlaps {} pull request{}</summary><ul>{list}</ul></details>",
             overlaps.len(),
             plural(overlaps.len())
+        ));
+    }
+    if change.conflicts_with_rev {
+        parts.push(format!(
+            "<a href=\"#term-conflicts\">conflicts</a> with <code>{}</code>, so it needs a \
+             rebase",
+            esc(&report.rev)
+        ));
+    }
+    let mut conflicts: Vec<(u64, &Conflict)> = report.conflicts.of(change.number).collect();
+    conflicts.sort_by_key(|(other, _)| *other);
+    if !conflicts.is_empty() {
+        let mut list = String::new();
+        for (other, conflict) in &conflicts {
+            let files: Vec<String> = conflict
+                .files
+                .iter()
+                .map(|f| format!("<code>{}</code>", esc(f)))
+                .collect();
+            let _ = write!(list, "<li>{}: {}</li>", link(*other), files.join(", "));
+        }
+        parts.push(format!(
+            "<details><summary><a href=\"#term-conflicts\">conflicts</a> with {} pull \
+             request{}</summary><ul>{list}</ul></details>",
+            conflicts.len(),
+            plural(conflicts.len())
         ));
     }
     if parts.is_empty() {
@@ -1578,6 +1653,26 @@ fn glossary(out: &mut String, report: &Report) {
             listed(&rules.unbatched)
         )
     };
+    let weights = &report.rank_weights;
+    let power = |exponent: f64| {
+        if exponent == 1.0 {
+            String::new()
+        } else {
+            format!("^{exponent}")
+        }
+    };
+    let score = format!(
+        "(1 + votes){} x (1 + conflicts){} / review hours{}. One is added to each count, so that \
+         none makes it 0, and a review counts at least a minute: a pull request with no votes or \
+         conflicts that takes an hour scores 1. The target sets each factor's exponent, here \
+         votes {}, conflicts {} and review hours {}; one of 0 leaves the factor out",
+        power(weights.votes),
+        power(weights.conflicts),
+        power(weights.hours),
+        weights.votes,
+        weights.conflicts,
+        weights.hours
+    );
     let careful = if rules.careful.is_empty() {
         "a careful file (this target names none)".to_string()
     } else {
@@ -1617,8 +1712,8 @@ fn glossary(out: &mut String, report: &Report) {
             format!(
                 "High risk goes to the careful lane. Low risk goes to the fast lane, to review in \
                  batches: several small changes read and merged at one sitting. The rest is the \
-                 standard lane{unbatched}. Within a lane, pull requests go by votes per hour of \
-                 review, then the quicker review, then the older; drafts go last. Two rules then \
+                 standard lane{unbatched}. Within a lane, pull requests go by a score, {score}; \
+                 then the quicker review, then the older; drafts go last. Two rules then \
                  move some: a pull request comes after the ones it is stacked on, and the members \
                  of a cluster of duplicates follow the first of them in the lane, so copies of \
                  the same work are reviewed together. Each place says why it is there."
@@ -1679,6 +1774,19 @@ fn glossary(out: &mut String, report: &Report) {
             "Thumbs-up on the pull request, plus those of the open issues it fixes: linked by \
              GitHub, or named in its title, body or commits (marked)."
                 .to_string(),
+        ),
+        (
+            "conflicts",
+            "Conflicts",
+            format!(
+                "Each pull request is merged onto {rev} with git merge-tree. One that doesn't \
+                 merge cleanly needs a rebase. Two that each do conflict when they don't merge \
+                 together: whichever is merged first, the other has to be rebased. A pull request \
+                 that many others conflict with is worth reviewing early, since merging it \
+                 settles what they share. Its conflicts list each with the files they conflict \
+                 in.",
+                rev = report.rev
+            ),
         ),
         (
             "work-graph",

@@ -4,6 +4,7 @@
 pub mod checks;
 pub mod classify;
 pub mod config;
+pub mod conflicts;
 pub mod fixes;
 pub mod fixtures;
 pub mod github;

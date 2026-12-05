@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
+use crate::conflicts::{self, Conflicts};
 use crate::model::Item;
 use crate::repo::{Facts, WorkClone};
 use crate::store::Store;
@@ -23,6 +24,8 @@ pub struct Gathered {
     pub moved: Vec<u64>,
     /// Changes whose head shares no history with the revision.
     pub unrelated: Vec<u64>,
+    /// Conflicts among the changes with facts, at the heads they describe.
+    pub conflicts: Conflicts,
 }
 
 impl Gathered {
@@ -106,6 +109,7 @@ pub fn gather(
         fetch_error,
         moved: Vec::new(),
         unrelated: Vec::new(),
+        conflicts: Conflicts::default(),
     };
     // (number, head) of each change whose facts are not cached.
     let mut misses = Vec::new();
@@ -146,35 +150,39 @@ pub fn gather(
     gathered
         .facts
         .sort_by_key(|f| order.get(&f.number).copied());
+    gathered.conflicts = conflicts::find(work, store, repo, rev, &gathered.facts)?;
     Ok(gathered)
 }
 
 /// Reads facts for each `(number, head)` from git, on a few threads. `None`
 /// for a head sharing no history with `rev`.
 fn read_all(work: &WorkClone, rev: &str, wanted: &[(u64, String)]) -> Result<Vec<Option<Facts>>> {
-    if wanted.is_empty() {
+    parallel(wanted, |(number, head)| work.facts(*number, head, rev))
+}
+
+/// `f` of each of `items`, in order, on up to 8 threads.
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if items.is_empty() {
         return Ok(Vec::new());
     }
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(8);
-    let chunk = wanted.len().div_ceil(threads);
+    let chunk = items.len().div_ceil(threads);
+    let f = &f;
     std::thread::scope(|scope| {
-        let workers: Vec<_> = wanted
+        let workers: Vec<_> = items
             .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|(number, head)| work.facts(*number, head, rev))
-                        .collect::<Result<Vec<_>>>()
-                })
-            })
+            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Result<Vec<_>>>()))
             .collect();
-        let mut all = Vec::with_capacity(wanted.len());
+        let mut all = Vec::with_capacity(items.len());
         for worker in workers {
             let part = worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("a facts reader panicked"))??;
+                .map_err(|_| anyhow::anyhow!("a worker panicked"))??;
             all.extend(part);
         }
         Ok(all)
@@ -219,6 +227,7 @@ mod tests {
             fetch_error: None,
             moved: Vec::new(),
             unrelated: Vec::new(),
+            conflicts: Conflicts::default(),
         };
         assert_eq!(gathered.unparsed(), [2]);
     }

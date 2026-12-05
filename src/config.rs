@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::ItemKind;
 use crate::repo::Tree;
@@ -46,6 +46,8 @@ pub struct Config {
     pub risk: Risk,
     #[serde(default)]
     pub lanes: Lanes,
+    #[serde(default)]
+    pub rank: Rank,
 }
 
 /// Review lanes. High risk goes to the careful lane, low risk to the fast
@@ -57,6 +59,41 @@ pub struct Lanes {
     /// performance change needs measurements of its own.
     #[serde(default)]
     pub unbatched: Vec<String>,
+}
+
+/// The order within a lane: changes go by the product of
+/// `(1 + votes)^votes`, `(1 + conflicts)^conflicts` and
+/// `1 / hours^hours`, these being the exponents. An exponent of 0 leaves
+/// its factor out.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rank {
+    /// Votes, own and through the issues a change fixes.
+    #[serde(default = "Rank::one")]
+    pub votes: f64,
+    /// Other open changes it conflicts with: merging it settles what they
+    /// share.
+    #[serde(default = "Rank::one")]
+    pub conflicts: f64,
+    /// Its estimated review time.
+    #[serde(default = "Rank::one")]
+    pub hours: f64,
+}
+
+impl Rank {
+    fn one() -> f64 {
+        1.0
+    }
+}
+
+impl Default for Rank {
+    fn default() -> Self {
+        Self {
+            votes: 1.0,
+            conflicts: 1.0,
+            hours: 1.0,
+        }
+    }
 }
 
 /// Effective size: lines changed, each weighted by the class of its file.
@@ -486,6 +523,16 @@ impl Config {
                 ));
             }
         }
+        let Rank {
+            votes,
+            conflicts,
+            hours,
+        } = self.rank;
+        for (name, exponent) in [("votes", votes), ("conflicts", conflicts), ("hours", hours)] {
+            if !(exponent.is_finite() && exponent >= 0.0) {
+                problems.push(problem(format!("rank.{name}"), "must be 0 or more"));
+            }
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -907,7 +954,11 @@ mod tests {
             low_types = [\"docs\", \"infra\"]
             depended_on = [\"backends\"]
             [lanes]
-            unbatched = [\"perf\"]"
+            unbatched = [\"perf\"]
+            [rank]
+            votes = -1
+            conflicts = nan
+            hours = 0.5"
         ))
         .unwrap_err();
         assert_eq!(
@@ -923,6 +974,8 @@ mod tests {
                 "risk.low_types[1]",
                 "risk.depended_on[0]",
                 "lanes.unbatched[0]",
+                "rank.votes",
+                "rank.conflicts",
             ]
         );
         // Left out, they weigh nothing less than source and mark nothing.

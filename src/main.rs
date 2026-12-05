@@ -371,6 +371,7 @@ fn build_report(
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        rank: &config.rank,
         items: &items,
         numbers,
         gathered: &gathered,
@@ -531,13 +532,17 @@ fn record_facts(
         repository: repo,
         rev: commit,
         facts: gathered.facts,
+        conflicts: gathered.conflicts,
     };
     recorded.save(out)?;
     println!(
-        "{}: facts for {} pull requests, compared with {rev} ({})",
+        "{}: facts for {} pull requests, compared with {rev} ({}); {} conflict with it, \
+         and {} pairs with each other",
         out.display(),
         recorded.facts.len(),
-        &recorded.rev[..12]
+        &recorded.rev[..12],
+        recorded.conflicts.with_rev.len(),
+        recorded.conflicts.pairs.len()
     );
     Ok(ExitCode::SUCCESS)
 }

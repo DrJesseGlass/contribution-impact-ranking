@@ -39,10 +39,13 @@ PRs, the dependency tree and each PR's reach, folded to fit one screen
 (step 8). It opens on an overview that counts the PRs and issues of each
 topic, with a tab for each view, and a topic filter applies to every tab
 (step 9); topics are rules in the target's TOML, and a subtopic such as
-`model-abstraction/kv-cache` is part of its topic (M3 step 5). Issues with fixes
-waiting on merge are grouped into problems, each with its fixes smallest
-first, and a dependencies tab shows the PRs that bump the same dependency
-together, with what main requires now (step 10). A checks tab lists the
+`model-abstraction/kv-cache` is part of its topic (M3 step 5). Within a
+lane, pull requests go by a score of their votes and the open pull requests
+they conflict with, by `git merge-tree`, over their review time, with
+weights in the target's `[rank]` (M3 step 6). Issues with fixes waiting on
+merge are grouped into problems, each with its fixes smallest first, and a
+dependencies tab shows the PRs that bump the same dependency together, with
+what main requires now (step 10). A checks tab lists the
 PRs that break a principle, each with its evidence: they fix a closed issue,
 duplicate an open PR opened before them, add an end point and edit others,
 or are too large for one review (step 11). It needs no server, so it can be

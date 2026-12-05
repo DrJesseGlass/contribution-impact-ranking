@@ -11,7 +11,7 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
-use contribution_impact_ranking::order::Lane;
+use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
@@ -38,9 +38,19 @@ fn built(numbers: &[u64]) -> (Report, Views) {
 
 /// As [`built`], with `more` added to the target's config.
 fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
+    built_from(numbers, &format!("{}\n{more}", candle_config()))
+}
+
+/// Candle's config, as the target has it.
+fn candle_config() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(root.join("targets/huggingface-candle.toml")).unwrap();
-    let config = Config::parse(&format!("{text}\n{more}")).unwrap();
+    std::fs::read_to_string(root.join("targets/huggingface-candle.toml")).unwrap()
+}
+
+/// The report of the fixtures with the config `text`.
+fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = Config::parse(text).unwrap();
     let listing =
         std::fs::read_to_string(root.join("tests/fixtures/huggingface-candle-tree.txt")).unwrap();
     let tree = Tree::from_files(listing.lines().filter(|line| !line.starts_with('#')));
@@ -55,6 +65,7 @@ fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
         fetch_error: None,
         moved: Vec::new(),
         unrelated: Vec::new(),
+        conflicts: git.conflicts,
     };
     let report = Report::build(&Inputs {
         repo: "huggingface/candle",
@@ -65,6 +76,7 @@ fn built_with(numbers: &[u64], more: &str) -> (Report, Views) {
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        rank: &config.rank,
         items: &items.items,
         numbers,
         gathered: &gathered,
@@ -361,7 +373,7 @@ fn every_format_has_the_same_order_and_is_ascii() {
     assert!(text.contains(&lanes), "{text}");
     let rank = report.change(3668).unwrap().rank;
     assert!(text.contains(&format!(
-        "       lane standard, {rank} of {}\n",
+        "       lane standard, {rank} of {}, score ",
         report.lanes[&Lane::Standard].len()
     )));
 }
@@ -384,11 +396,113 @@ fn a_pull_request_keeps_its_place_when_only_some_are_reported() {
     let text = report::text(&some);
     let standard = all.lanes[&Lane::Standard].len();
     let rank = all.change(3668).unwrap().rank;
-    assert!(text.contains(&format!("       lane standard, {rank} of {standard}\n")));
+    assert!(text.contains(&format!(
+        "       lane standard, {rank} of {standard}, score "
+    )));
     assert!(
         text.contains("lanes: fast 1, standard 1, careful 0\n"),
         "{text}"
     );
+}
+
+#[test]
+fn conflicts_raise_a_score_and_each_row_lists_them() {
+    let (report, views) = views();
+    let html = report::html(&report, &views).unwrap();
+    // The conv_transpose1d pair conflict in the backward pass and its
+    // tests, and #3724 with two of the fused backward passes and a test.
+    assert_eq!(report.change(4079).unwrap().conflicts, [4082]);
+    assert_eq!(report.change(4082).unwrap().conflicts, [4079]);
+    let fused = report.change(3724).unwrap();
+    assert_eq!(fused.conflicts, [3612, 3823, 4059]);
+    let votes = fused.votes.total();
+    assert_eq!(
+        fused.score,
+        ((1 + votes) as f64).powi(2) * 4.0 / fused.size.hours.max(order::MIN_HOURS)
+    );
+    let product = match votes {
+        0 => "(1 + 3 conflicts) over ".to_string(),
+        n => format!(
+            "(1 + {n} vote{})<sup>2</sup> x (1 + 3 conflicts) over ",
+            if n == 1 { "" } else { "s" }
+        ),
+    };
+    assert!(row(&html, 3724).contains(&product), "{product}");
+    assert!(row(&html, 4079).contains(
+        "<a href=\"#term-conflicts\">conflicts</a> with 1 pull request</summary><ul><li>\
+         <a href=\"#pr-4082\">#4082</a>: <code>candle-core/src/backprop.rs</code>, \
+         <code>candle-core/tests/conv_tests.rs</code></li></ul>"
+    ));
+    // One that conflicts with the revision needs a rebase, and its
+    // conflicts with others aren't known.
+    let stale = report.change(3668).unwrap();
+    assert!(stale.conflicts_with_rev && stale.conflicts.is_empty());
+    assert!(row(&html, 3668).contains(&format!(
+        "<small>score {:.1}: no votes, over 51 min; it conflicts with <code>upstream/main</code>, \
+         so its conflicts with others aren't known",
+        stale.score
+    )));
+    assert!(row(&html, 3668).contains(
+        "<a href=\"#term-conflicts\">conflicts</a> with <code>upstream/main</code>, so it needs \
+         a rebase"
+    ));
+    // A pair conflicts only when each merges cleanly onto the revision, and
+    // names the files.
+    for conflict in &report.conflicts.pairs {
+        let (a, b) = conflict.pair;
+        assert!(a < b && !conflict.files.is_empty(), "{a} {b}");
+        assert!(!report.conflicts.with_rev.contains(&a) && !report.conflicts.with_rev.contains(&b));
+    }
+    // With nothing to say, a place says so.
+    let none = report
+        .changes
+        .iter()
+        .find(|c| c.votes.total() == 0 && c.conflicts.is_empty() && !c.conflicts_with_rev)
+        .unwrap();
+    assert!(row(&html, none.number).contains("no votes or conflicts, over "));
+    assert!(html.contains("<dt id=\"term-conflicts\">Conflicts</dt>"));
+    // The text and the CSV say the same.
+    let text = report::text(&report);
+    assert!(text.contains("       conflicts with #3612, #3823, #4059\n"));
+    assert!(text.contains("       conflicts with upstream/main\n"));
+    assert!(text.contains(&format!(
+        "; {} conflict with upstream/main, and {} pairs of the rest with each other",
+        report.conflicts.with_rev.len(),
+        report.conflicts.pairs.len()
+    )));
+    let csv = report::csv(&report);
+    let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+    let line = csv.lines().find(|l| l.contains(",3724,")).unwrap();
+    let at = |name: &str| header.iter().position(|h| *h == name).unwrap();
+    assert_eq!(header[at("conflicts") + 1], "conflicts_with_rev");
+    assert!(line.contains("\"#3612, #3823, #4059\",no,"), "{line}");
+    let _ = at("score");
+    assert!(html.contains(
+        "go by a score, (1 + votes)^2 x (1 + conflicts) / review hours. One is added to each \
+         count"
+    ));
+
+    // Without the conflicts factor, #3724 is lower in its lane, and a
+    // place no longer names its conflicts.
+    let text = candle_config().replace(
+        "[rank]\nvotes = 2\nconflicts = 1\nhours = 1\n",
+        "[rank]\nvotes = 2\nconflicts = 0\nhours = 1\n",
+    );
+    let (without, views) = built_from(&[], &text);
+    let unweighted = without.change(3724).unwrap();
+    assert_eq!(
+        unweighted.score,
+        ((1 + votes) as f64).powi(2) / fused.size.hours.max(order::MIN_HOURS)
+    );
+    assert!(
+        unweighted.rank > fused.rank,
+        "{} {}",
+        unweighted.rank,
+        fused.rank
+    );
+    let html = report::html(&without, &views).unwrap();
+    assert!(!row(&html, 3724).contains("conflicts) over"));
+    assert!(html.contains("go by a score, (1 + votes)^2 x (1 + conflicts)^0 / review hours."));
 }
 
 #[test]
@@ -1533,15 +1647,17 @@ fn each_row_links_to_itself_and_says_why_it_is_at_its_place() {
             change.number
         );
     }
-    // #3379 has its own 2 votes and #344's 37, a number per hour of review.
-    let per_hour = 39.0 / report.change(3379).unwrap().size.hours;
-    let per_hour = if per_hour < 9.95 {
-        format!("{per_hour:.1}")
+    // #3379 has its own 2 votes and #344's 37, over its review time.
+    let rated = report.change(3379).unwrap();
+    assert_eq!(rated.score, 40.0 * 40.0 / rated.size.hours);
+    let shown = if rated.score < 9.95 {
+        format!("{:.1}", rated.score)
     } else {
-        format!("{per_hour:.0}")
+        format!("{:.0}", rated.score)
     };
-    assert!(row(&html, 3379).contains("<small>39 votes over "));
-    assert!(row(&html, 3379).contains(&format!(", {per_hour} an hour")));
+    assert!(row(&html, 3379).contains(&format!(
+        "<small>score {shown}: (1 + 39 votes)<sup>2</sup> over "
+    )));
     // A medium pull request says why it isn't low.
     for (number, why) in [
         (3458, "edits 2 end points"),

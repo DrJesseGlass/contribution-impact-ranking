@@ -349,6 +349,21 @@ impl WorkClone {
         git(&self.path, &all)
     }
 
+    /// A place to merge changes in, with [`Merges`].
+    pub fn merges(&self) -> Result<Merges<'_>> {
+        let objects = self
+            .path
+            .canonicalize()
+            .with_context(|| format!("{} is not readable", self.path.display()))?
+            .join(format!("merges-{}", std::process::id()));
+        std::fs::create_dir_all(&objects)
+            .with_context(|| format!("creating {}", objects.display()))?;
+        Ok(Merges {
+            work: self,
+            objects,
+        })
+    }
+
     /// Commits in `range`, oldest first, with line counts. Merges have no
     /// counts of their own.
     fn commits(&self, range: &str) -> Result<Vec<CommitFacts>> {
@@ -697,6 +712,80 @@ fn parse_commits(out: &[u8]) -> Vec<CommitFacts> {
         *commit.files.entry(path).or_default() += added + deleted;
     }
     commits
+}
+
+/// Merges with `git merge-tree`, which writes the objects of each merge but
+/// no ref and no work tree. Nothing keeps those objects, so they go in a
+/// directory of their own, removed when this is dropped: a day's merges of
+/// Candle would otherwise add thousands of loose objects to the work clone.
+pub struct Merges<'a> {
+    work: &'a WorkClone,
+    objects: PathBuf,
+}
+
+impl Merges<'_> {
+    /// `head` merged onto `rev`, a commit it shares history with: the tree
+    /// the merge makes, or none when they conflict.
+    pub fn onto(&self, rev: &str, head: &str) -> Result<Option<String>> {
+        let (tree, conflicts) = self.merge_tree(&[rev, head])?;
+        Ok(conflicts.is_none().then_some(tree))
+    }
+
+    /// The files in which `a` and `b`, trees from [`Self::onto`] with
+    /// `rev`, conflict when merged together: none when they merge cleanly.
+    pub fn conflicts(&self, rev: &str, a: &str, b: &str) -> Result<Option<Vec<String>>> {
+        let base = format!("--merge-base={rev}");
+        Ok(self.merge_tree(&[&base, a, b])?.1)
+    }
+
+    /// `git merge-tree` with `args`: the tree it writes, and the files that
+    /// conflict, or none when it merges cleanly.
+    fn merge_tree(&self, args: &[&str]) -> Result<(String, Option<Vec<String>>)> {
+        let mut all: Vec<&str> = PINNED.to_vec();
+        all.extend([
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+        ]);
+        all.extend_from_slice(args);
+        let path = &self.work.path;
+        let out = command(path)
+            .args(&all)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                self.objects.with_file_name("objects"),
+            )
+            .output()
+            .context("failed to run git; is it installed and on PATH?")?;
+        let clean = match out.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => bail!(
+                "git merge-tree {} failed in {} (it needs git 2.40 or later){}",
+                args.join(" "),
+                path.display(),
+                detail(&out.stderr)
+            ),
+        };
+        // The tree, then each conflicted file, each ended by a NUL.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fields = text.split('\0').filter(|field| !field.is_empty());
+        let tree = fields
+            .next()
+            .context("git merge-tree wrote no tree")?
+            .to_string();
+        let files = fields.map(String::from).collect();
+        Ok((tree, (!clean).then_some(files)))
+    }
+}
+
+impl Drop for Merges<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.objects);
+    }
 }
 
 /// What the local clone says about one change, beyond what the source's API
@@ -1377,6 +1466,64 @@ pub fn gone() {}
             file.cfgs,
             BTreeSet::from(["target_arch=\"aarch64\"".to_string()])
         );
+    }
+
+    #[test]
+    fn merge_tree_finds_conflicts_with_the_revision_and_between_changes() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let lines = |edit: &[(usize, &str)]| {
+            (1..=12)
+                .map(|n| {
+                    let line = edit.iter().find(|(at, _)| *at == n).map_or("", |e| e.1);
+                    format!("line {n}{line}\n")
+                })
+                .collect::<String>()
+        };
+        write(&root, "a.txt", &lines(&[]));
+        write(&root, "b.txt", "b\n");
+        let base = commit(&root, "base");
+        let branch = |name: &str, path: &str, content: &str| {
+            git(&root, &["checkout", "-q", "-b", name, &base]);
+            write(&root, path, content);
+            commit(&root, name)
+        };
+        let x = branch("x", "a.txt", &lines(&[(2, " x")]));
+        let y = branch("y", "a.txt", &lines(&[(2, " y")]));
+        let z = branch("z", "a.txt", &lines(&[(10, " z")]));
+        let w = branch("w", "a.txt", &lines(&[(6, " w")]));
+        // Main moves on after the changes branched.
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "a.txt", &lines(&[(6, " main")]));
+        let main = commit(&root, "main moves");
+
+        let path = dir.path().join("work.git");
+        let work = WorkClone::open(&path, &root).unwrap();
+        let loose = || git(&path, &["count-objects"]);
+        let before = loose();
+        let merges = work.merges().unwrap();
+        let tree = |head: &str| merges.onto(&main, head).unwrap();
+        // #w changes the line main changed since.
+        assert_eq!(tree(&w), None);
+        let (tx, ty, tz) = (tree(&x).unwrap(), tree(&y).unwrap(), tree(&z).unwrap());
+        assert_eq!(
+            merges.conflicts(&main, &tx, &ty).unwrap(),
+            Some(vec!["a.txt".to_string()])
+        );
+        assert_eq!(merges.conflicts(&main, &tx, &tz).unwrap(), None);
+        // The same merge makes the same tree.
+        assert_eq!(tree(&x), Some(tx));
+        assert!(merges.onto(&main, "no-such-commit").is_err());
+        // The merges' objects are gone with them, and the work clone has
+        // none of them.
+        let objects = merges.objects.clone();
+        assert!(objects.is_dir());
+        drop(merges);
+        assert!(!objects.exists());
+        assert_eq!(loose(), before);
     }
 
     #[test]

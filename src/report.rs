@@ -16,6 +16,8 @@ use serde::Serialize;
 
 use crate::checks::{Check, Checker, Subject};
 use crate::classify::{Classifier, Touch};
+use crate::config::Rank;
+use crate::conflicts::Conflicts;
 use crate::fixes::{Finder, How};
 use crate::fixtures::to_ascii_json;
 use crate::local::Gathered;
@@ -64,8 +66,12 @@ pub struct Report {
     pub stacks: Vec<Stack>,
     pub series: Vec<Vec<u64>>,
     pub overlaps: Vec<Overlap>,
+    /// What `git merge-tree` says of them, onto the revision and together.
+    pub conflicts: Conflicts,
     pub duplicates: Vec<Duplicate>,
     pub clusters: Vec<Vec<u64>>,
+    /// The exponents of the factors a change's score multiplies.
+    pub rank_weights: Rank,
     /// Each lane's changes in review order: every open change, and the
     /// ones reported, so that a change's place is the same whichever are
     /// reported. A lane may hold changes that aren't reported.
@@ -134,6 +140,14 @@ pub struct ChangeReport {
     pub lane: Lane,
     /// Its place in its lane's review order ([`Report::lanes`]), from 1.
     pub rank: usize,
+    /// What its place comes from: see [`order::score`].
+    pub score: f64,
+    /// The open changes it conflicts with: each merges cleanly onto the
+    /// revision, as it does, but not together with it.
+    pub conflicts: Vec<u64>,
+    /// It doesn't merge cleanly onto the revision, so its conflicts with
+    /// others aren't known.
+    pub conflicts_with_rev: bool,
     /// Its duplicate cluster, as an index into [`Report::clusters`].
     pub cluster: Option<usize>,
     /// Open changes stacked directly on it.
@@ -250,6 +264,8 @@ pub struct Inputs<'a> {
     pub topics: &'a Topics,
     /// Types never reviewed in a batch (`[lanes] unbatched`).
     pub unbatched: &'a [String],
+    /// The exponents of the review order's factors (`[rank]`).
+    pub rank: &'a Rank,
     /// Every stored item of the repository, changes and issues.
     pub items: &'a [Item],
     /// The changes to report: these, in any state, or every open one.
@@ -527,6 +543,14 @@ impl Report {
                 votes,
                 lane,
                 rank: 0,
+                score: 0.0,
+                conflicts: {
+                    let mut others: Vec<u64> =
+                        gathered.conflicts.of(item.number).map(|(o, _)| o).collect();
+                    others.sort_unstable();
+                    others
+                },
+                conflicts_with_rev: gathered.conflicts.with_rev.contains(&item.number),
                 cluster: clusters.iter().position(|c| c.contains(&item.number)),
                 base_of: {
                     let mut tops: Vec<u64> = stacks
@@ -543,6 +567,14 @@ impl Report {
             });
         }
 
+        for change in &mut reports {
+            change.score = order::score(
+                change.votes.total(),
+                change.conflicts.len(),
+                change.size.hours,
+                inputs.rank,
+            );
+        }
         let candidates: Vec<Candidate> = reports
             .iter()
             .map(|change| Candidate {
@@ -551,6 +583,7 @@ impl Report {
                 draft: change.draft,
                 votes: change.votes.total(),
                 hours: change.size.hours,
+                conflicts: change.conflicts.len(),
                 bases: stacks
                     .iter()
                     .find(|stack| stack.number == change.number)
@@ -558,7 +591,7 @@ impl Report {
                 cluster: change.cluster,
             })
             .collect();
-        let lanes = order::review_order(&candidates);
+        let lanes = order::review_order(&candidates, inputs.rank);
         for numbers in lanes.values() {
             for (i, number) in numbers.iter().enumerate() {
                 if let Some(change) = reports.iter_mut().find(|c| c.number == *number) {
@@ -641,8 +674,10 @@ impl Report {
             stacks,
             series,
             overlaps,
+            conflicts: gathered.conflicts.clone(),
             duplicates,
             clusters,
+            rank_weights: *inputs.rank,
             lanes,
             warnings: warnings(gathered, inputs.rev),
             one_review: scorer.one_review(),
