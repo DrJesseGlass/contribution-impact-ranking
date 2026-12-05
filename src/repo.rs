@@ -763,6 +763,25 @@ impl Merges<'_> {
         Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
     }
 
+    /// The files `merged`, a commit from [`Self::onto`], changes on `rev`:
+    /// those of its change, where the revision has them, so at a path the
+    /// revision renamed a file to. A renamed file is at both its paths.
+    pub fn changed(&self, rev: &str, merged: &str) -> Result<Vec<String>> {
+        let out = self.git(&["diff", "--name-only", "-z", "--no-renames", rev, merged])?;
+        if !out.status.success() {
+            bail!(
+                "git diff {rev} {merged} failed in {}{}",
+                self.work.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
     /// The files in which `a` and `b`, commits from [`Self::onto`] with the
     /// same revision (so it is their merge base), conflict when merged
     /// together: none when they merge cleanly.
@@ -1536,6 +1555,10 @@ pub fn gone() {}
         let y = branch("y", "a.txt", &lines(&[(2, " y")]));
         let z = branch("z", "a.txt", &lines(&[(10, " z")]));
         let w = branch("w", "a.txt", &lines(&[(6, " w")]));
+        // Renames b.txt.
+        git(&root, &["checkout", "-q", "-b", "v", &base]);
+        git(&root, &["mv", "b.txt", "c.txt"]);
+        let v = commit(&root, "v");
         // Main moves on after the changes branched.
         git(&root, &["checkout", "-q", "main"]);
         write(&root, "a.txt", &lines(&[(6, " main")]));
@@ -1555,6 +1578,10 @@ pub fn gone() {}
             Some(vec!["a.txt".to_string()])
         );
         assert_eq!(merges.conflicts(&tx, &tz).unwrap(), None);
+        assert_eq!(merges.changed(&main, &tx).unwrap(), ["a.txt"]);
+        // A renamed file is at both its paths.
+        let tv = tree(&v).unwrap();
+        assert_eq!(merges.changed(&main, &tv).unwrap(), ["b.txt", "c.txt"]);
         // The same merge makes the same tree.
         assert_eq!(tree(&x), Some(tx));
         assert!(merges.onto(&main, "no-such-commit").is_err());

@@ -150,25 +150,26 @@ pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
     overlaps
 }
 
-/// Pairs of changes, lower number first, that change a file in common (at
-/// its path, or a renamed file's old one) and share no commit: those that
-/// may conflict. Not those where one adds a file at a path the other
-/// makes a directory, which git also calls a conflict: rare, and finding
-/// them would compare each change with every other in its directories.
-pub fn sharing_files(facts: &[&Facts]) -> Vec<(u64, u64)> {
+/// Pairs of changes, lower number first, that change a file in common and
+/// share no commit: those that may conflict. Each change comes with the
+/// files it changes, which for conflicts are those it changes merged onto
+/// the revision, so at the paths the revision has them. Not pairs where one
+/// adds a file at a path the other makes a directory, which git also calls
+/// a conflict: rare, and finding them would compare each change with every
+/// other in its directories.
+pub fn sharing_files(changes: &[(&Facts, &[String])]) -> Vec<(u64, u64)> {
     let mut by_file: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-    for (i, change) in facts.iter().enumerate() {
-        for file in &change.files {
-            for path in std::iter::once(&file.path).chain(&file.old_path) {
-                by_file.entry(path).or_default().insert(i);
-            }
+    for (i, (_, files)) in changes.iter().enumerate() {
+        for path in *files {
+            by_file.entry(path).or_default().insert(i);
         }
     }
-    let unrelated = Unrelated::new(facts.iter().copied());
+    let unrelated = Unrelated::new(changes.iter().map(|(facts, _)| *facts));
+    let number = |i: usize| changes[i].0.number;
     let mut sharing: Vec<(u64, u64)> = pairs(&by_file)
         .into_keys()
         .filter(|&(a, b)| unrelated.check(a, b))
-        .map(|(a, b)| ordered(facts[a].number, facts[b].number))
+        .map(|(a, b)| ordered(number(a), number(b)))
         .collect();
     sharing.sort_unstable();
     sharing
@@ -519,8 +520,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_renamed_file_is_shared_at_its_old_path_too() {
-        let change = |number: u64, path: &str, old: Option<&str>, commit: &str| Facts {
+    fn changes_sharing_a_file_and_no_commit_may_conflict() {
+        let change = |number: u64, commit: &str| Facts {
             number,
             head: commit.into(),
             commits: vec![crate::repo::CommitFacts {
@@ -531,20 +532,26 @@ mod tests {
                 deletions: 1,
                 files: BTreeMap::new(),
             }],
-            files: vec![FileFacts {
-                path: path.into(),
-                old_path: old.map(String::from),
-                ..Default::default()
-            }],
             ..Default::default()
         };
-        let moved = change(1, "new.rs", Some("old.rs"), "c1");
-        let edited = change(2, "old.rs", None, "c2");
-        let apart = change(3, "other.rs", None, "c3");
+        let files = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let (moved, edited, apart) = (change(1, "c1"), change(2, "c2"), change(3, "c3"));
         // Sharing a commit, as a stack does.
-        let stacked = change(4, "new.rs", None, "c1");
+        let stacked = change(4, "c1");
+        // A renamed file is at both its paths.
+        let (both, old, other, new) = (
+            files(&["new.rs", "old.rs"]),
+            files(&["old.rs"]),
+            files(&["other.rs"]),
+            files(&["new.rs"]),
+        );
         assert_eq!(
-            sharing_files(&[&moved, &edited, &apart, &stacked]),
+            sharing_files(&[
+                (&moved, &both),
+                (&edited, &old),
+                (&apart, &other),
+                (&stacked, &new),
+            ]),
             [(1, 2)]
         );
     }
