@@ -4,7 +4,7 @@
 //!
 //! GitHub links an issue only when a closing keyword comes right before
 //! its number ("fixes #12"). Contributors also write "This fixes issue
-//! <url>", "Closes the kernel part of #3515", "Toward #3708", a heading
+//! `<url>`", "Closes the kernel part of #3515", "Toward #3708", a heading
 //! "Related issues fixed with this PR" over a list of links, or the number
 //! in the title. A keyword within the sentence before a reference counts,
 //! unless a negation near them says otherwise ("A fix for #3534 would not
@@ -84,9 +84,10 @@ const BARE: &[&str] = &["close", "address"];
 const NEGATION_BEFORE: usize = 3;
 const NEGATION_AFTER: usize = 2;
 
-/// What may surround references on a line that only lists them.
+/// What may surround references on a line that only lists them:
+/// punctuation, "issue" and "and" ("#11, #12 and #13").
 static LIST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:[\s*+\-.,:;()\[\]]|issues?\b)*$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[\s*+\-.,:;()\[\]]|issues?\b|and\b)*$").unwrap());
 
 /// Finds references to one repository's issues and pull requests.
 pub struct Finder {
@@ -195,13 +196,16 @@ impl Finder {
             let trimmed = line.trim();
             let refs: Vec<(usize, usize, u64)> = self.references(line).collect();
             // The references a line starts with, before any words: all of
-            // a list of them, or the subject of a list item.
+            // a list of them, or the subject of a list item. `at` ends after
+            // the last of them, where the rest of the line starts.
             let mut at = ITEM.find(line).map_or(0, |m| m.end());
             let leading = refs
                 .iter()
                 .take_while(|&&(start, end, _)| {
                     let before = LIST.is_match(&line[at..start]);
-                    at = end;
+                    if before {
+                        at = end;
+                    }
                     before
                 })
                 .count();
@@ -443,6 +447,19 @@ mod tests {
                     - #17 Model fails to load in f16, unlike #18\n\
                     - #19 Wrong dtype";
         assert_eq!(in_body(body), [11, 12, 16, 17, 19]);
+        // A sentence that starts with a reference is no list, whatever
+        // follows it, and ends the section.
+        for line in [
+            "#21 is also related",
+            "#21 is also related to #22",
+            "#21 and #22 are also related",
+        ] {
+            let body = format!("## Fixes\n\n{line}\n\n- #23");
+            assert_eq!(in_body(&body), [0u64; 0], "{line}");
+        }
+        // References joined by "and" are a list.
+        let body = "## Fixes\n\n#24, #25 and #26\n\n- #27";
+        assert_eq!(in_body(body), [24, 25, 26, 27]);
     }
 
     #[test]

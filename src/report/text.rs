@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{BumpReport, ChangeReport, Report, TopicTag, numbered};
+use super::{BumpReport, ChangeReport, Report, TopicTag, ascii, numbered};
 use crate::checks::{self, Check, ClosedIssue, Edited};
 use crate::fixes::How;
 use crate::order::Lane;
@@ -319,7 +319,9 @@ pub fn text(report: &Report) -> String {
             ),
         );
     }
-    out
+    // Paths, items and names from the source, spelled in ASCII as the CSV
+    // spells them.
+    ascii(&out)
 }
 
 /// How many changes break each check, and how many break any:

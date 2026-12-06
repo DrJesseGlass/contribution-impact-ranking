@@ -1328,6 +1328,7 @@ mod tests {
             },
             lane: Lane::Standard,
             rank,
+            ahead_of_ready: false,
             score: 0.0,
             conflicts: Vec::new(),
             conflicts_with_rev: false,

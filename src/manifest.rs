@@ -79,32 +79,54 @@ pub fn requirements(text: &str) -> Option<BTreeMap<(String, String), Requirement
 /// The dependencies a change from `before` to `after` bumps: listed in both
 /// with a version, and a different one. A dependency added or removed is
 /// no bump. `now` is the manifest at the revision compared with, if it has
-/// one; a dependency it lists in another table than the bump's has its
-/// version from there. `None` if either side isn't TOML.
+/// one; a dependency it lists in other tables than the bump's has its
+/// version from the first of them: `dependencies`, then `dev-dependencies`
+/// and `build-dependencies`, then a target's. `None` if either side isn't
+/// TOML.
 pub fn bumps(before: &str, after: &str, now: Option<&str>) -> Option<Vec<Bump>> {
     let (before, after) = (requirements(before)?, requirements(after)?);
     let now = now.and_then(requirements).unwrap_or_default();
-    let mut bumps: Vec<Bump> = after
+    let mut found: Vec<((bool, usize), Bump)> = after
         .iter()
         .filter_map(|(key, (name, to))| {
             let (_, from) = before
                 .get(key)
                 .filter(|(was, from)| was == name && from != to)?;
-            Some(Bump {
+            let bump = Bump {
                 name: name.clone(),
                 from: from.clone(),
                 to: to.clone(),
                 now: now
                     .get(key)
                     .filter(|(listed, _)| listed == name)
-                    .or_else(|| now.values().find(|(listed, _)| listed == name))
+                    .or_else(|| {
+                        now.iter()
+                            .filter(|(_, (listed, _))| listed == name)
+                            .min_by_key(|((at, _), _)| table_order(at))
+                            .map(|(_, requirement)| requirement)
+                    })
                     .map(|(_, version)| version.clone()),
-            })
+            };
+            Some((table_order(&key.0), bump))
         })
         .collect();
-    bumps.sort();
-    bumps.dedup();
-    Some(bumps)
+    // The same bump in several tables is one, and what the revision has
+    // now is from the first of them.
+    let same = |a: &Bump, b: &Bump| (&a.name, &a.from, &a.to) == (&b.name, &b.from, &b.to);
+    found.sort_by(|(at, a), (bt, b)| {
+        (&a.name, &a.from, &a.to, at).cmp(&(&b.name, &b.from, &b.to, bt))
+    });
+    found.dedup_by(|(_, a), (_, b)| same(a, b));
+    Some(found.into_iter().map(|(_, bump)| bump).collect())
+}
+
+/// Which of the tables a dependency is listed in stands for it: those at
+/// the top of the manifest before a target's, and `dependencies` before
+/// `dev-dependencies` and `build-dependencies`.
+fn table_order(at: &str) -> (bool, usize) {
+    let table = at.rsplit('.').next().unwrap_or(at);
+    let position = TABLES.iter().position(|t| *t == table);
+    (at.starts_with("target."), position.unwrap_or(TABLES.len()))
 }
 
 #[cfg(test)]
@@ -178,6 +200,35 @@ mod tests {
         assert_eq!(bumps(before, after, None).unwrap()[0].now, None);
         assert_eq!(bumps(before, before, None).unwrap(), []);
         assert!(bumps(before, "not toml [", None).is_none());
+    }
+
+    #[test]
+    fn a_bump_in_two_tables_has_what_main_has_in_the_first() {
+        // Main requires another version in each table; `0.8` sorts first,
+        // but `[dependencies]` stands for the crate.
+        let before = "[dependencies]\nrand = \"0.8\"\n[dev-dependencies]\nrand = \"0.8\"\n";
+        let after = "[dependencies]\nrand = \"0.9\"\n[dev-dependencies]\nrand = \"0.9\"\n";
+        let now = "[dependencies]\nrand = \"0.8.5\"\n[dev-dependencies]\nrand = \"0.8\"\n";
+        assert_eq!(
+            bumps(before, after, Some(now)).unwrap(),
+            [Bump {
+                name: "rand".into(),
+                from: "0.8".into(),
+                to: "0.9".into(),
+                now: Some("0.8.5".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bump_main_lists_elsewhere_has_its_version_from_the_first_table() {
+        // `build-dependencies` sorts first, but `[dependencies]` stands for
+        // the crate.
+        let before = "[dev-dependencies]\nrand = \"0.8\"\n";
+        let after = "[dev-dependencies]\nrand = \"0.9\"\n";
+        let now = "[build-dependencies]\nrand = \"1.0\"\n[dependencies]\nrand = \"2.0\"\n";
+        let found = bumps(before, after, Some(now)).unwrap();
+        assert_eq!(found[0].now.as_deref(), Some("2.0"));
     }
 
     #[test]

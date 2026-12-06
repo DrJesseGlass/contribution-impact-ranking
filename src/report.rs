@@ -8,7 +8,7 @@ mod csv;
 mod html;
 mod text;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use jiff::Timestamp;
@@ -144,6 +144,10 @@ pub struct ChangeReport {
     pub lane: Lane,
     /// Its place in its lane's review order ([`Report::lanes`]), from 1.
     pub rank: usize,
+    /// A draft with a ready change after it in its lane, reported or not:
+    /// a change stacked on it, or its cluster, took it there. Drafts
+    /// otherwise go after ready changes.
+    pub ahead_of_ready: bool,
     /// What its place comes from: see [`order::score`].
     pub score: f64,
     /// The open changes it conflicts with: each merges cleanly onto the
@@ -549,6 +553,7 @@ impl Report {
                 votes,
                 lane,
                 rank: 0,
+                ahead_of_ready: false,
                 score: 0.0,
                 conflicts: {
                     let mut others: Vec<u64> =
@@ -598,10 +603,17 @@ impl Report {
             })
             .collect();
         let lanes = order::review_order(&candidates, inputs.rank);
+        let ready: HashSet<u64> = candidates
+            .iter()
+            .filter(|c| !c.draft)
+            .map(|c| c.number)
+            .collect();
         for numbers in lanes.values() {
             for (i, number) in numbers.iter().enumerate() {
                 if let Some(change) = reports.iter_mut().find(|c| c.number == *number) {
                     change.rank = i + 1;
+                    change.ahead_of_ready =
+                        change.draft && numbers[i + 1..].iter().any(|n| ready.contains(n));
                 }
             }
         }
@@ -871,6 +883,27 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
         ));
     }
     warnings
+}
+
+/// `text` in ASCII: the usual spelling of common punctuation, nothing for
+/// invisible characters, and `?` for the rest.
+fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            ' '..='~' | '\n' | '\r' | '\t' => out.push(c),
+            '\u{2018}' | '\u{2019}' | '\u{2032}' => out.push('\''),
+            '\u{201c}' | '\u{201d}' | '\u{2033}' => out.push('"'),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
+            '\u{2026}' => out.push_str("..."),
+            '\u{00a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' => out.push(' '),
+            '\u{00d7}' => out.push('x'),
+            '\u{2192}' => out.push_str("->"),
+            '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {}
+            _ => out.push('?'),
+        }
+    }
+    out
 }
 
 /// `#1, #2, #3`.

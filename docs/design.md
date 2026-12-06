@@ -32,7 +32,9 @@ Status: draft, 2026-11-25. Grounded in
 | Target config | Where the end points are (models, backends, examples), type rules, machine classes, weights |
 
 Ingestion is incremental. Each kind (pull requests, issues) keeps a
-watermark: the latest `updatedAt` seen. A later run lists items in every
+watermark: the latest `updatedAt` seen, once a listing has seen one. A kind
+with nothing to list (no open issues, or issues turned off) is still synced,
+without a watermark. A later run lists items in every
 state, newest update first, and stops at the first one older than the
 watermark, so it fetches only what changed, including items that closed or
 merged. The watermark is the latest update actually seen rather than the time
@@ -82,8 +84,8 @@ Nodes are PRs and issues. Edges:
 |---|---|
 | `fixes` | GraphQL `closingIssuesReferences`; a fixing keyword (fix, close, resolve, address, toward, part of, implement, requested) before an issue's number in the same sentence of the body or a commit headline, unless a negation near them says otherwise; a keyword in a heading or label over a list of references; an issue named in the title. On Candle the text alone finds all 101 of GitHub's closing references, and 28 more edges to open issues, one of them wrong |
 | `stacked-on` | PR B holds PR A's commits, matched by exact SHA **or** `git patch-id` (survives rebases), and has commits of its own. A base keeps moving after a stack is cut (#3668 holds 8 of #3667's 10 commits), so B may hold just half of A's commits, if that is at least two. If each holds the other this way, they only share history. Base branches are not compared: on Candle every stack targets `main` from a fork |
-| `overlaps` | Both PRs change the same item: a function, method, type or macro call, from parsing both sides of each Rust file's diff with `syn` (L2). PRs that share commits are not compared, since the same commits merge cleanly. Predicts merge conflicts: of sampled Candle pairs that each merge cleanly onto `main`, 17 of 65 sharing an item conflict with each other, against 3 of 63 sharing only a Rust file and 2 of 25 sharing only other files, so a shared file alone (L0) is not an overlap |
-| `duplicates` | Both hold the same commits, by SHA or `patch-id`, with neither stacked on the other (the same fix submitted twice); both close the same issue (#4079 and #4082 close #4064); both add the same item (#3526 and #4059 add `RmsNorm`'s `bwd`); both make the same change to a file, compared line by line with each line's words sorted (#3741 repeats #3682's `cpu/mod.rs` change with `any(...)` reordered); or alike titles over a rare item: IDF-weighted word overlap of at least 0.25, and a shared item at most 4 open PRs change. Titles alone pair template titles ("candle-onnx: Implement X operator") over the ONNX dispatch function; bodies and embeddings are left for later |
+| `overlaps` | Both PRs change the same item: a function, method, type or macro call, from parsing both sides of each Rust file's diff with `syn` (L2). PRs that share commits are not compared, since the same commits merge cleanly; nor are two PRs stacked on one base, whose own work may still overlap (Candle has none). Predicts merge conflicts: of sampled Candle pairs that each merge cleanly onto `main`, 17 of 65 sharing an item conflict with each other, against 3 of 63 sharing only a Rust file and 2 of 25 sharing only other files, so a shared file alone (L0) is not an overlap |
+| `duplicates` | Both hold the same commits, by SHA or `patch-id`, with neither stacked on the other and besides those of an open PR both are stacked on (the same fix submitted twice); both close the same issue (#4079 and #4082 close #4064); both add the same item (#3526 and #4059 add `RmsNorm`'s `bwd`); both make the same change to a file, compared line by line with each line's words sorted (#3741 repeats #3682's `cpu/mod.rs` change with `any(...)` reordered); or alike titles over a rare item: IDF-weighted word overlap of at least 0.25, and a shared item at most 4 open PRs change. For these and for overlaps, a renamed file is at both its old path, where a PR that edits it in place has it (#3325 moves `quantized_gemma3.rs` and adds the `clear_kv_cache` that #3363, #3439 and #3709 add in place), and its new one, where a PR that adds the file has it. Titles alone pair template titles ("candle-onnx: Implement X operator") over the ONNX dispatch function; bodies and embeddings are left for later |
 | `supersedes` | A's changed items are a superset of B's, with tests at least as complete |
 | `series` | Connected components of `stacked-on`. Author and branch prefix are not required: 4 of Candle's 13 stacks are built on another contributor's PR |
 
@@ -167,9 +169,10 @@ M1 (step 7) does all of this except choosing within a pair: a cluster's
 members are listed together in each lane, after the first of them, with the
 evidence a reviewer needs to choose. Value per minute is votes, own and
 inherited, per hour of estimated review, counting at least a minute; equal
-value goes to the quicker review, then the older PR, and drafts go last. A
-PR comes after its bases in the same lane, so a valued head pulls its bases
-forward. Types in `[lanes] unbatched` (Candle's `cpu-perf`) never go to the
+value goes to the quicker review, then the older PR, and drafts go after
+ready PRs unless a rule below takes them ahead. A PR comes after its bases
+in the same lane, so a valued head pulls its bases forward, and a base says
+which PR it comes before. Types in `[lanes] unbatched` (Candle's `cpu-perf`) never go to the
 fast lane. On Candle 402 of the 467 open PRs have no votes, so most of each
 lane is ordered by review time, quick reviews first; and a PR with one vote
 and a minute of review (#3851, a Metal buffer cap) comes before one with 16

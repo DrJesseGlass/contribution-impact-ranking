@@ -15,7 +15,7 @@ use contribution_impact_ranking::model::{Item, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::repeats::Repeats;
 use contribution_impact_ranking::repo::Tree;
-use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
+use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
 use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
@@ -1898,6 +1898,123 @@ fn adding_an_end_point_and_editing_others_is_a_reason_to_split() {
         "<span class=\"tally\" data-all=\"{}\"",
         split.len()
     )));
+}
+
+#[test]
+fn the_text_spells_names_from_the_source_in_ascii() {
+    // A path or a name past ASCII, in a field the text prints.
+    let (mut report, _) = views();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3668)
+        .unwrap();
+    change.bumps.push(BumpReport {
+        name: "caf\u{e9}".into(),
+        from: "1".into(),
+        to: "2".into(),
+        now: None,
+        manifests: vec!["d\u{e9}j\u{e0}/Cargo.toml".into()],
+    });
+    let text = report::text(&report);
+    assert!(text.is_ascii());
+    assert!(text.contains("caf? 1 to 2 in d?j?/Cargo.toml"), "{text}");
+}
+
+#[test]
+fn a_stacked_changes_lines_are_those_of_its_own_commits() {
+    // #3668 is stacked on four others; as one that bumps a dependency, the
+    // dependencies tab gives its size and lines.
+    let (mut report, views) = views();
+    let stack = report.stack(3668).unwrap().clone();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3668)
+        .unwrap();
+    assert!(change.own_commits);
+    assert_ne!(change.additions, stack.additions);
+    change.bumps.push(BumpReport {
+        name: "rand".into(),
+        from: "0.8".into(),
+        to: "0.9".into(),
+        now: None,
+        manifests: vec!["Cargo.toml".into()],
+    });
+    report.bumped.push(Bumped {
+        name: "rand".into(),
+        changes: vec![3668],
+        conflicts: Vec::new(),
+    });
+    let html = report::html(&report, &views).unwrap();
+    let lines = format!(
+        "(+{} -{} in its own commits: ",
+        stack.additions, stack.deletions
+    );
+    assert!(html.contains(&lines), "{lines}");
+}
+
+#[test]
+fn a_draft_says_after_those_ready_only_when_it_is() {
+    // A base of #3668 in its lane, and the last two changes of that lane.
+    let report = report();
+    let lane = report.change(3668).unwrap().lane;
+    let base = [3664, 3665, 3666, 3667]
+        .into_iter()
+        .find(|n| report.change(*n).unwrap().lane == lane)
+        .unwrap();
+    let last: Vec<u64> = report.lanes[&lane].iter().rev().take(2).copied().collect();
+    assert!(!report.change(3668).unwrap().draft);
+    // As drafts, #3668 still takes its base ahead of the ready ones after
+    // it, and the last two are after every ready one, one before the other.
+    // A base reported alone says the same, though #3668 and the ready ones
+    // aren't reported.
+    let drafts = |items: &mut Vec<Item>, _: &mut GitFixture| {
+        for item in items.iter_mut() {
+            if item.number == base || last.contains(&item.number) {
+                item.change.as_mut().unwrap().draft = true;
+            }
+        }
+    };
+    let config = candle_config();
+    for numbers in [&[][..], &[base]] {
+        let (report, views) = built_editing(numbers, &config, drafts);
+        let html = report::html(&report, &views).unwrap();
+        let base_row = row(&html, base);
+        assert!(
+            base_row.contains(&format!("; a draft; before {}, stacked on it", link(3668))),
+            "{base_row}"
+        );
+        assert!(!base_row.contains("after those ready"), "{base_row}");
+        if numbers.is_empty() {
+            let mut at_end: Vec<u64> = report.lanes[&lane].iter().rev().take(2).copied().collect();
+            at_end.sort_unstable();
+            let mut sorted = last.clone();
+            sorted.sort_unstable();
+            assert_eq!(at_end, sorted);
+            for n in &last {
+                assert!(
+                    row(&html, *n).contains("; a draft, so after those ready"),
+                    "#{n}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cluster_member_reported_alone_follows_the_first() {
+    // The fused backward passes: one reported alone still names the first
+    // of them in its lane, which isn't reported.
+    let fused = [3526, 3613, 3724, 3823, 4059];
+    let report = report();
+    let lane = &report.lanes[&report.change(4059).unwrap().lane];
+    let mut in_lane = lane.iter().filter(|n| fused.contains(n));
+    let (first, next) = (*in_lane.next().unwrap(), *in_lane.next().unwrap());
+    let (alone, views) = built(&[next]);
+    let html = report::html(&alone, &views).unwrap();
+    let says = format!("follows {}, first in the lane of its ", link(first));
+    assert!(row(&html, next).contains(&says), "{}", row(&html, next));
 }
 
 #[test]

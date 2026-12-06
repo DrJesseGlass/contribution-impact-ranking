@@ -7,7 +7,7 @@ use super::text::{
     describe_bumps, describe_check, describe_fixes, describe_reach, describe_reasons,
     describe_topics,
 };
-use super::{Report, numbered};
+use super::{Report, ascii, numbered};
 use crate::order::Lane;
 
 const COLUMNS: &[&str] = &[
@@ -142,27 +142,6 @@ fn record(out: &mut String, fields: impl IntoIterator<Item = String>) {
         }
     }
     out.push_str("\r\n");
-}
-
-/// `text` in ASCII: the usual spelling of common punctuation, nothing for
-/// invisible characters, and `?` for the rest.
-pub(super) fn ascii(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            ' '..='~' | '\n' | '\r' | '\t' => out.push(c),
-            '\u{2018}' | '\u{2019}' | '\u{2032}' => out.push('\''),
-            '\u{201c}' | '\u{201d}' | '\u{2033}' => out.push('"'),
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
-            '\u{2026}' => out.push_str("..."),
-            '\u{00a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' => out.push(' '),
-            '\u{00d7}' => out.push('x'),
-            '\u{2192}' => out.push_str("->"),
-            '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {}
-            _ => out.push('?'),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

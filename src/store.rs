@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
 use crate::repo::{FACTS_VERSION, Facts};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -153,6 +153,26 @@ CREATE TABLE conflicts (
 );
 ";
 
+/// Version 4, for every file: `sync` rebuilt so that a kind is synced
+/// before its listing has seen an item (none open yet, or issues turned
+/// off), with no watermark.
+const SCHEMA_4: &str = "
+-- How far each kind of item has been synced: `watermark` is the latest
+-- `updatedAt` seen, or NULL until a listing has seen one; `snapshot --full`
+-- keeps the one it had. The next sync lists from it, inclusive, since
+-- another update can share its second.
+CREATE TABLE sync_4 (
+    repo TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    watermark TEXT,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (repo, kind)
+);
+INSERT INTO sync_4 SELECT repo, kind, watermark, synced_at FROM sync;
+DROP TABLE sync;
+ALTER TABLE sync_4 RENAME TO sync;
+";
+
 /// A pair of changes merged together, each at its head, and the files they
 /// conflict in, if they do.
 pub type Pair = ((u64, String), (u64, String), Option<Vec<String>>);
@@ -200,15 +220,19 @@ impl Store {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(SCHEMA_2)?;
                 tx.execute_batch(SCHEMA_3)?;
+                tx.execute_batch(SCHEMA_4)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1 | 2 => {
+            1..=3 => {
                 let tx = conn.transaction()?;
                 if version == 1 {
                     tx.execute_batch(SCHEMA_2)?;
                 }
-                tx.execute_batch(SCHEMA_3)?;
+                if version <= 2 {
+                    tx.execute_batch(SCHEMA_3)?;
+                }
+                tx.execute_batch(SCHEMA_4)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -353,8 +377,9 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces `items`, deletes the `removed` numbers of `kind`, and moves
-    /// `kind`'s watermark, all together: if any of it fails, none happens.
+    /// Replaces `items`, deletes the `removed` numbers of `kind`, and marks
+    /// `kind` synced now, all together: if any of it fails, none happens.
+    /// `watermark` moves `kind`'s; without one, it keeps any it had.
     pub fn save_sync(
         &mut self,
         repo: &str,
@@ -371,33 +396,33 @@ impl Store {
                 params![repo, number, text(&kind)],
             )?;
         }
-        if let Some(watermark) = watermark {
-            tx.execute(
-                "INSERT INTO sync (repo, kind, watermark, synced_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (repo, kind) DO UPDATE SET watermark = ?3, synced_at = ?4",
-                params![
-                    repo,
-                    text(&kind),
-                    watermark.to_string(),
-                    Timestamp::now().to_string()
-                ],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO sync (repo, kind, watermark, synced_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (repo, kind) DO UPDATE
+             SET watermark = coalesce(?3, watermark), synced_at = ?4",
+            params![
+                repo,
+                text(&kind),
+                watermark.map(|w| w.to_string()),
+                Timestamp::now().to_string()
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Where the next sync of `kind` starts, or `None` if it was never
-    /// synced.
+    /// Where the next sync of `kind` starts, or `None` if no listing of it
+    /// has seen an item yet.
     pub fn watermark(&self, repo: &str, kind: ItemKind) -> Result<Option<Timestamp>> {
         let watermark: Option<String> = self
             .conn
             .query_row(
                 "SELECT watermark FROM sync WHERE repo = ?1 AND kind = ?2",
                 params![repo, text(&kind)],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         watermark.map(|w| parse_time(&w)).transpose()
     }
 
@@ -914,24 +939,65 @@ mod tests {
     use crate::repo::FileFacts;
 
     #[test]
+    fn a_kind_with_nothing_listed_is_still_synced() {
+        // A repository with no open issues, or with issues turned off.
+        let mut store = Store::in_memory().unwrap();
+        let mark: Timestamp = "2026-11-26T12:00:00Z".parse().unwrap();
+        store
+            .save_sync("o/n", ItemKind::Change, &[], &[], Some(mark))
+            .unwrap();
+        store
+            .save_sync("o/n", ItemKind::Issue, &[], &[], None)
+            .unwrap();
+        assert!(store.synced_at("o/n").unwrap().is_some());
+        assert_eq!(store.watermark("o/n", ItemKind::Issue).unwrap(), None);
+        // A sync without a watermark keeps the one there was.
+        store
+            .save_sync("o/n", ItemKind::Change, &[], &[], None)
+            .unwrap();
+        assert_eq!(
+            store.watermark("o/n", ItemKind::Change).unwrap(),
+            Some(mark)
+        );
+    }
+
+    #[test]
     fn an_older_file_gains_the_caches_and_keeps_its_data() {
+        // Every older version has version 1's `sync`, which needs a
+        // watermark.
+        let sync_1 = "DROP TABLE sync; CREATE TABLE sync (repo TEXT NOT NULL, \
+                      kind TEXT NOT NULL, watermark TEXT NOT NULL, synced_at TEXT NOT NULL, \
+                      PRIMARY KEY (repo, kind)); INSERT INTO sync VALUES \
+                      ('o/n', 'change', '2026-11-26T12:00:00Z', '2026-11-26T12:00:01Z');";
         for (version, dropped) in [
             (
                 1,
                 "DROP TABLE facts; DROP TABLE merges; DROP TABLE conflicts;",
             ),
             (2, "DROP TABLE merges; DROP TABLE conflicts;"),
+            (3, ""),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("snapshot.sqlite");
             Store::open(&path).unwrap().upsert(&candle()).unwrap();
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("{dropped} PRAGMA user_version = {version};"))
-                .unwrap();
+            conn.execute_batch(&format!(
+                "{dropped} {sync_1} PRAGMA user_version = {version};"
+            ))
+            .unwrap();
             drop(conn);
 
             let mut store = Store::open(&path).unwrap();
             assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
+            let mark: Timestamp = "2026-11-26T12:00:00Z".parse().unwrap();
+            assert_eq!(
+                store.watermark("o/n", ItemKind::Change).unwrap(),
+                Some(mark)
+            );
+            store
+                .save_sync("o/n", ItemKind::Issue, &[], &[], None)
+                .unwrap();
+            assert!(store.synced_at("o/n").unwrap().is_some(), "{version}");
             let now: i64 = store
                 .conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
