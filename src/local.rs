@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
-use crate::model::Item;
+use crate::conflicts::{self, Conflicts};
+use crate::model::{Item, ItemState};
 use crate::repo::{Facts, WorkClone};
 use crate::store::Store;
 
@@ -23,6 +24,12 @@ pub struct Gathered {
     pub moved: Vec<u64>,
     /// Changes whose head shares no history with the revision.
     pub unrelated: Vec<u64>,
+    /// Conflicts among the open changes with facts, at the heads they
+    /// describe: a closed change, reported or not, conflicts with none.
+    pub conflicts: Conflicts,
+    /// Why conflicts couldn't be found, e.g. a git too old: then there are
+    /// none.
+    pub conflicts_error: Option<String>,
 }
 
 impl Gathered {
@@ -106,6 +113,8 @@ pub fn gather(
         fetch_error,
         moved: Vec::new(),
         unrelated: Vec::new(),
+        conflicts: Conflicts::default(),
+        conflicts_error: None,
     };
     // (number, head) of each change whose facts are not cached.
     let mut misses = Vec::new();
@@ -146,35 +155,53 @@ pub fn gather(
     gathered
         .facts
         .sort_by_key(|f| order.get(&f.number).copied());
+    let open: HashSet<u64> = changes
+        .iter()
+        .filter(|item| item.state == ItemState::Open)
+        .map(|item| item.number)
+        .collect();
+    let compared: Vec<&Facts> = gathered
+        .facts
+        .iter()
+        .filter(|f| open.contains(&f.number))
+        .collect();
+    // Without them the report still says the rest.
+    match conflicts::find(work, store, repo, rev, &compared) {
+        Ok(found) => gathered.conflicts = found,
+        Err(err) => gathered.conflicts_error = Some(format!("{err:#}")),
+    }
     Ok(gathered)
 }
 
 /// Reads facts for each `(number, head)` from git, on a few threads. `None`
 /// for a head sharing no history with `rev`.
 fn read_all(work: &WorkClone, rev: &str, wanted: &[(u64, String)]) -> Result<Vec<Option<Facts>>> {
-    if wanted.is_empty() {
+    parallel(wanted, |(number, head)| work.facts(*number, head, rev))
+}
+
+/// `f` of each of `items`, in order, on up to 8 threads.
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if items.is_empty() {
         return Ok(Vec::new());
     }
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(8);
-    let chunk = wanted.len().div_ceil(threads);
+    let chunk = items.len().div_ceil(threads);
+    let f = &f;
     std::thread::scope(|scope| {
-        let workers: Vec<_> = wanted
+        let workers: Vec<_> = items
             .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|(number, head)| work.facts(*number, head, rev))
-                        .collect::<Result<Vec<_>>>()
-                })
-            })
+            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Result<Vec<_>>>()))
             .collect();
-        let mut all = Vec::with_capacity(wanted.len());
+        let mut all = Vec::with_capacity(items.len());
         for worker in workers {
             let part = worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("a facts reader panicked"))??;
+                .map_err(|_| anyhow::anyhow!("a worker panicked"))??;
             all.extend(part);
         }
         Ok(all)
@@ -219,6 +246,8 @@ mod tests {
             fetch_error: None,
             moved: Vec::new(),
             unrelated: Vec::new(),
+            conflicts: Conflicts::default(),
+            conflicts_error: None,
         };
         assert_eq!(gathered.unparsed(), [2]);
     }
@@ -281,6 +310,56 @@ mod tests {
         let changes: Vec<&Item> = items.iter().collect();
         let count = |n: usize| fetches.set(fetches.get() + n);
         gather(&setup.work, store, "o/n", url, &setup.main, &changes, count).unwrap()
+    }
+
+    #[test]
+    fn only_open_changes_conflict() {
+        let s = setup();
+        // #2 adds b.rs too, but another one.
+        git(&s.github, &["checkout", "-q", "--detach", &s.main]);
+        write(&s.github, "b.rs", "fn b2() {}\n");
+        let two = commit(&s.github, "two");
+        git(&s.github, &["update-ref", "refs/pull/2/head", &two]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        let mut items = vec![pr(1, &s.one), pr(2, &two)];
+        let open = run(&s, &mut store, &items, &fetches);
+        let pairs: Vec<(u64, u64)> = open.conflicts.pairs.iter().map(|c| c.pair).collect();
+        assert_eq!(pairs, [(1, 2)]);
+        assert_eq!(open.conflicts.pairs[0].files, ["b.rs"]);
+        // Closed, #2 is still gathered, as a reported change is, but
+        // conflicts with nothing, and #1 with nothing either.
+        items[1].state = ItemState::Closed;
+        let closed = run(&s, &mut store, &items, &fetches);
+        assert_eq!(closed.facts.len(), 2);
+        assert_eq!(closed.conflicts, Conflicts::default());
+        assert_eq!(closed.conflicts_error, None);
+    }
+
+    #[test]
+    fn conflicts_that_cant_be_found_leave_the_rest() {
+        let s = setup();
+        // A head with no history in common with main, whose facts the
+        // cache has anyway, so merging it fails.
+        git(&s.github, &["checkout", "-q", "--orphan", "lonely"]);
+        write(&s.github, "z.rs", "fn z() {}\n");
+        let lonely = commit(&s.github, "lonely");
+        git(&s.github, &["update-ref", "refs/pull/3/head", &lonely]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let mut store = Store::in_memory().unwrap();
+        let cached = Facts {
+            number: 3,
+            head: lonely.clone(),
+            ..Default::default()
+        };
+        store.save_facts("o/n", &s.main, &[cached]).unwrap();
+        let fetches = Cell::new(0);
+        let gathered = run(&s, &mut store, &[pr(1, &s.one), pr(3, &lonely)], &fetches);
+        assert_eq!(gathered.facts.len(), 2);
+        assert_eq!(gathered.conflicts, Conflicts::default());
+        let error = gathered.conflicts_error.unwrap();
+        assert!(error.contains("git merge-tree"), "{error}");
     }
 
     #[test]

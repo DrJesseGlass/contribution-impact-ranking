@@ -71,11 +71,21 @@ pub fn text(report: &Report) -> String {
         line(
             &mut out,
             &format!(
-                "       lane {}, {} of {in_lane}",
+                "       lane {}, {} of {in_lane}, score {:.3}",
                 change.lane.name(),
-                change.rank
+                change.rank,
+                change.score
             ),
         );
+        if change.conflicts_with_rev {
+            line(&mut out, &format!("       conflicts with {}", report.rev));
+        }
+        if !change.conflicts.is_empty() {
+            line(
+                &mut out,
+                &format!("       conflicts with {}", numbered(&change.conflicts)),
+            );
+        }
         for check in &change.checks {
             line(
                 &mut out,
@@ -236,11 +246,15 @@ pub fn text(report: &Report) -> String {
         &mut out,
         &format!(
             "among the {} pull requests compared: {} overlapping pairs, \
-             {} duplicate pairs in {} clusters",
+             {} duplicate pairs in {} clusters; {} conflict with {}, and {} pairs of the rest \
+             with each other",
             report.compared,
             report.overlaps.len(),
             report.duplicates.len(),
-            report.clusters.len()
+            report.clusters.len(),
+            report.conflicts.with_rev.len(),
+            report.rev,
+            report.conflicts.pairs.len()
         ),
     );
     let clusters: Vec<String> = report

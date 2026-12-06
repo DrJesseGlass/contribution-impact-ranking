@@ -7,10 +7,12 @@
 //! A change with a type the config marks unbatched (a performance change,
 //! which needs measurements of its own) never goes to the fast lane.
 //!
-//! Within a lane, changes go by value per hour of review: in M1 the votes a
-//! change has and inherits, over its estimated review time. Equal value
-//! goes to the quicker review, then to the older change, and drafts go
-//! last. Two rules then move changes, so the order can be followed: the
+//! Within a lane, changes go by a score, the product of weighted factors
+//! (see [`score`]): the votes a change has and inherits, the other open
+//! changes it conflicts with, and its estimated review time, over which the
+//! rest are divided. Each factor's exponent is in the target's `[rank]`.
+//! An equal score goes to the quicker review, then to the older change,
+//! and drafts go last. Two rules then move changes, so the order can be followed: the
 //! bases a change is stacked on come before it, so a valued head pulls its
 //! bases forward; and the other members of a duplicate cluster follow the
 //! first of them, so copies of the same work are reviewed together. Both
@@ -20,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::config::Rank;
 use crate::scores::Tier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -57,7 +60,7 @@ pub fn lane<'a>(
 }
 
 /// The least a review takes, in hours, so that a change with no effective
-/// lines (only generated files, say) isn't worth infinitely much per hour.
+/// lines (only generated files, say) doesn't score infinitely high.
 pub const MIN_HOURS: f64 = 1.0 / 60.0;
 
 /// What the order reads of a change.
@@ -70,27 +73,36 @@ pub struct Candidate {
     pub votes: u64,
     /// Its estimated review time.
     pub hours: f64,
+    /// How many other open changes it conflicts with.
+    pub conflicts: usize,
     /// The changes it is stacked on.
     pub bases: Vec<u64>,
     /// Its duplicate cluster, by any id the clusters share.
     pub cluster: Option<usize>,
 }
 
+/// A change's score: `(1 + votes)^a x (1 + conflicts)^b / hours^c`, with
+/// `rank`'s exponents. One is added to each count, so that none makes the
+/// product 0; review time counts at least [`MIN_HOURS`].
+pub fn score(votes: u64, conflicts: usize, hours: f64, rank: &Rank) -> f64 {
+    (1.0 + votes as f64).powf(rank.votes) * (1.0 + conflicts as f64).powf(rank.conflicts)
+        / hours.max(MIN_HOURS).powf(rank.hours)
+}
+
 impl Candidate {
-    /// Votes per hour of review.
-    pub fn per_hour(&self) -> f64 {
-        self.votes as f64 / self.hours.max(MIN_HOURS)
+    pub fn score(&self, rank: &Rank) -> f64 {
+        score(self.votes, self.conflicts, self.hours, rank)
     }
 }
 
-/// Each lane's changes, in review order. Bases and cluster members that
-/// aren't candidates are left out.
-pub fn review_order(candidates: &[Candidate]) -> BTreeMap<Lane, Vec<u64>> {
+/// Each lane's changes, in review order, with `rank`'s weights. Bases and
+/// cluster members that aren't candidates are left out.
+pub fn review_order(candidates: &[Candidate], rank: &Rank) -> BTreeMap<Lane, Vec<u64>> {
     let mut sorted: Vec<&Candidate> = candidates.iter().collect();
     sorted.sort_by(|a, b| {
         a.draft
             .cmp(&b.draft)
-            .then(b.per_hour().total_cmp(&a.per_hour()))
+            .then(b.score(rank).total_cmp(&a.score(rank)))
             .then(a.hours.total_cmp(&b.hours))
             .then(a.number.cmp(&b.number))
     });
@@ -199,9 +211,14 @@ mod tests {
             draft: false,
             votes,
             hours,
+            conflicts: 0,
             bases: Vec::new(),
             cluster: None,
         }
+    }
+
+    fn review_order(candidates: &[Candidate]) -> BTreeMap<Lane, Vec<u64>> {
+        super::review_order(candidates, &Rank::default())
     }
 
     fn standard(candidates: &[Candidate]) -> Vec<u64> {
@@ -224,25 +241,58 @@ mod tests {
     }
 
     #[test]
-    fn value_per_hour_then_the_quicker_and_older_change_and_drafts_last() {
+    fn the_score_then_the_quicker_and_older_change_and_drafts_last() {
         let mut draft = candidate(1, 50, 0.1);
         draft.draft = true;
+        let conflicted = |number, conflicts, hours| Candidate {
+            conflicts,
+            ..candidate(number, 0, hours)
+        };
         let order = standard(&[
+            // (1 + 1) / 1 h.
             candidate(10, 1, 1.0),
-            // Ten votes in ten hours are worth one an hour too, but take
-            // longer.
-            candidate(11, 10, 10.0),
-            candidate(12, 3, 0.5),
+            // (1 + 3) / 2 h is as much, but takes longer.
+            candidate(11, 3, 2.0),
+            // 1 / 0.25 h, and (1 + 3 conflicts) / 1 h as much.
+            candidate(12, 0, 0.25),
+            conflicted(13, 3, 1.0),
             draft,
-            candidate(13, 0, 0.2),
-            candidate(14, 0, 0.1),
-            // No effective lines: a minute, not nothing, so three votes in
-            // two minutes are worth more.
-            candidate(15, 1, 0.0),
-            candidate(16, 3, 2.0 / 60.0),
-            candidate(9, 0, 0.1),
+            // No effective lines: a minute, not nothing.
+            candidate(14, 1, 0.0),
+            candidate(15, 0, 0.0),
+            // The same score and review time: the older first.
+            candidate(16, 0, 2.0),
+            candidate(9, 0, 2.0),
         ]);
-        assert_eq!(order, [16, 15, 12, 10, 11, 9, 14, 13, 1]);
+        assert_eq!(order, [14, 15, 12, 13, 10, 11, 9, 16, 1]);
+    }
+
+    #[test]
+    fn each_exponent_weighs_its_factor() {
+        let candidates = [
+            candidate(1, 4, 4.0),
+            Candidate {
+                conflicts: 1,
+                ..candidate(2, 0, 0.5)
+            },
+            candidate(3, 0, 0.1),
+        ];
+        let order = |votes, conflicts, hours| {
+            let rank = Rank {
+                votes,
+                conflicts,
+                hours,
+            };
+            super::review_order(&candidates, &rank).remove(&Lane::Standard)
+        };
+        // 5 / 4, 2 / 0.5 and 1 / 0.1.
+        assert_eq!(order(1.0, 1.0, 1.0).unwrap(), [3, 2, 1]);
+        // Without review time: 5, 2 and 1.
+        assert_eq!(order(1.0, 1.0, 0.0).unwrap(), [1, 2, 3]);
+        // Conflicts alone: 1, 2 and 1, the quicker first.
+        assert_eq!(order(0.0, 1.0, 0.0).unwrap(), [2, 3, 1]);
+        // Squared votes: 25 / 4 against 2 / 0.5.
+        assert_eq!(order(2.0, 1.0, 1.0).unwrap(), [3, 1, 2]);
     }
 
     #[test]
@@ -287,7 +337,7 @@ mod tests {
             other_lane,
             stacked,
             candidate(50, 0, 0.5),
-            candidate(51, 0, 0.1),
+            candidate(51, 0, 1.0),
         ]);
         // #42 leads, then the rest of its cluster in the lane, each after
         // its bases: #50 comes before #44.

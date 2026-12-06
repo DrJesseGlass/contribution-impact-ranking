@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
 use crate::repo::{FACTS_VERSION, Facts};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -124,6 +124,43 @@ CREATE TABLE facts (
 );
 ";
 
+/// Added in version 3, like version 2's in place.
+const SCHEMA_3: &str = "
+-- Each change merged onto a revision with git merge-tree: the files it
+-- changes there, as a JSON array, or NULL when it conflicts with the
+-- revision. A cache, like facts.
+CREATE TABLE merges (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    rev TEXT NOT NULL,
+    files TEXT,
+    PRIMARY KEY (repo, number)
+);
+
+-- Each pair of changes that merge cleanly onto a revision, merged together
+-- (a the lower number): the files they conflict in, as a JSON array, or
+-- NULL when they merge cleanly.
+CREATE TABLE conflicts (
+    repo TEXT NOT NULL,
+    a INTEGER NOT NULL,
+    a_head TEXT NOT NULL,
+    b INTEGER NOT NULL,
+    b_head TEXT NOT NULL,
+    rev TEXT NOT NULL,
+    files TEXT,
+    PRIMARY KEY (repo, a, b)
+);
+";
+
+/// A pair of changes merged together, each at its head, and the files they
+/// conflict in, if they do.
+pub type Pair = ((u64, String), (u64, String), Option<Vec<String>>);
+
+/// A change merged onto a revision at its head, and the files it changes
+/// there, or none when it conflicts with the revision.
+pub type Merge = (u64, String, Option<Vec<String>>);
+
 pub struct Store {
     conn: Connection,
 }
@@ -162,12 +199,16 @@ impl Store {
                 let tx = conn.transaction()?;
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(SCHEMA_2)?;
+                tx.execute_batch(SCHEMA_3)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1 => {
+            1 | 2 => {
                 let tx = conn.transaction()?;
-                tx.execute_batch(SCHEMA_2)?;
+                if version == 1 {
+                    tx.execute_batch(SCHEMA_2)?;
+                }
+                tx.execute_batch(SCHEMA_3)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -207,6 +248,97 @@ impl Store {
             for f in facts {
                 let json = serde_json::to_string(f)?;
                 insert.execute(params![repo, f.number, f.head, rev, FACTS_VERSION, json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Each change merged onto `rev`, by number.
+    pub fn merges(&self, repo: &str, rev: &str) -> Result<HashMap<u64, Merge>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT number, head, files FROM merges WHERE repo = ?1 AND rev = ?2")?;
+        let rows = query.query_map(params![repo, rev], |row| {
+            let files: Option<String> = row.get(2)?;
+            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, files))
+        })?;
+        let mut merges = HashMap::new();
+        for row in rows {
+            let (number, head, files) = row?;
+            // A row that no longer parses is a miss, not an error.
+            let files = match files.map(|text| serde_json::from_str(&text)) {
+                None => None,
+                Some(Ok(files)) => Some(files),
+                Some(Err(_)) => continue,
+            };
+            merges.insert(number, (number, head, files));
+        }
+        Ok(merges)
+    }
+
+    /// Caches merges onto `rev`, replacing what each change had, and drops
+    /// those onto other revisions.
+    pub fn save_merges(&mut self, repo: &str, rev: &str, merges: &[Merge]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM merges WHERE repo = ?1 AND rev <> ?2",
+            params![repo, rev],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO merges (repo, number, head, rev, files)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (number, head, files) in merges {
+                let files = files.as_ref().map(serde_json::to_string).transpose()?;
+                insert.execute(params![repo, number, head, rev, files])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Each pair merged together onto `rev`, by numbers.
+    pub fn pairs(&self, repo: &str, rev: &str) -> Result<HashMap<(u64, u64), Pair>> {
+        let mut query = self.conn.prepare(
+            "SELECT a, a_head, b, b_head, files FROM conflicts WHERE repo = ?1 AND rev = ?2",
+        )?;
+        let rows = query.query_map(params![repo, rev], |row| {
+            let (a, b): (u64, u64) = (row.get(0)?, row.get(2)?);
+            let files: Option<String> = row.get(4)?;
+            Ok(((a, b), ((a, row.get(1)?), (b, row.get(3)?), files)))
+        })?;
+        let mut pairs = HashMap::new();
+        for row in rows {
+            let (key, (a, b, files)) = row?;
+            // A row that no longer parses is a miss, not an error.
+            let files = match files.map(|text| serde_json::from_str(&text)) {
+                None => None,
+                Some(Ok(files)) => Some(files),
+                Some(Err(_)) => continue,
+            };
+            pairs.insert(key, (a, b, files));
+        }
+        Ok(pairs)
+    }
+
+    /// Caches pairs merged together onto `rev`, each lower number first,
+    /// replacing what each pair had, and drops those onto other revisions.
+    pub fn save_pairs(&mut self, repo: &str, rev: &str, pairs: &[Pair]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM conflicts WHERE repo = ?1 AND rev <> ?2",
+            params![repo, rev],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO conflicts (repo, a, a_head, b, b_head, rev, files)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for ((a, a_head), (b, b_head), files) in pairs {
+                let files = files.as_ref().map(serde_json::to_string).transpose()?;
+                insert.execute(params![repo, a, a_head, b, b_head, rev, files])?;
             }
         }
         tx.commit()?;
@@ -782,23 +914,93 @@ mod tests {
     use crate::repo::FileFacts;
 
     #[test]
-    fn a_version_1_file_gains_the_facts_cache_and_keeps_its_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("snapshot.sqlite");
-        Store::open(&path).unwrap().upsert(&candle()).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE facts; PRAGMA user_version = 1;")
-            .unwrap();
-        drop(conn);
+    fn an_older_file_gains_the_caches_and_keeps_its_data() {
+        for (version, dropped) in [
+            (
+                1,
+                "DROP TABLE facts; DROP TABLE merges; DROP TABLE conflicts;",
+            ),
+            (2, "DROP TABLE merges; DROP TABLE conflicts;"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("snapshot.sqlite");
+            Store::open(&path).unwrap().upsert(&candle()).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("{dropped} PRAGMA user_version = {version};"))
+                .unwrap();
+            drop(conn);
 
-        let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
-        let version: i64 = store
-            .conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
+            let now: i64 = store
+                .conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(now, SCHEMA_VERSION);
+            store.save_facts("o/n", "rev", &[facts(7, "head")]).unwrap();
+            store
+                .save_merges("o/n", "rev", &[(7, "head".into(), Some(Vec::new()))])
+                .unwrap();
+            store.save_pairs("o/n", "rev", &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn merges_and_pairs_are_cached_for_one_revision() {
+        let mut store = Store::in_memory().unwrap();
+        let repo = "o/n";
+        let merge = |n: u64, files: Option<&[&str]>| -> Merge {
+            (
+                n,
+                format!("h{n}"),
+                files.map(|files| files.iter().map(|f| f.to_string()).collect()),
+            )
+        };
+        store
+            .save_merges(repo, "rev1", &[merge(7, Some(&["a.rs"])), merge(8, None)])
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        store.save_facts("o/n", "rev", &[facts(7, "head")]).unwrap();
+        let pair = |a: u64, b: u64, files: Option<&[&str]>| -> Pair {
+            (
+                (a, format!("h{a}")),
+                (b, format!("h{b}")),
+                files.map(|files| files.iter().map(|f| f.to_string()).collect()),
+            )
+        };
+        store
+            .save_pairs(
+                repo,
+                "rev1",
+                &[pair(7, 9, Some(&["a.rs", "b.rs"])), pair(7, 10, None)],
+            )
+            .unwrap();
+        let merges = store.merges(repo, "rev1").unwrap();
+        assert_eq!(merges[&7], merge(7, Some(&["a.rs"])));
+        assert_eq!(merges[&8], merge(8, None));
+        assert!(store.merges(repo, "rev2").unwrap().is_empty());
+        assert!(store.merges("o/other", "rev1").unwrap().is_empty());
+        let pairs = store.pairs(repo, "rev1").unwrap();
+        assert_eq!(pairs[&(7, 9)], pair(7, 9, Some(&["a.rs", "b.rs"])));
+        assert_eq!(pairs[&(7, 10)], pair(7, 10, None));
+        // A row that no longer parses is a miss.
+        store
+            .conn
+            .execute("UPDATE conflicts SET files = 'x' WHERE b = 9", [])
+            .unwrap();
+        assert!(!store.pairs(repo, "rev1").unwrap().contains_key(&(7, 9)));
+        store
+            .conn
+            .execute("UPDATE merges SET files = 'x' WHERE number = 7", [])
+            .unwrap();
+        assert!(!store.merges(repo, "rev1").unwrap().contains_key(&7));
+
+        // Another revision replaces them all.
+        store
+            .save_merges(repo, "rev2", &[merge(8, Some(&[]))])
+            .unwrap();
+        store.save_pairs(repo, "rev2", &[]).unwrap();
+        assert!(store.merges(repo, "rev1").unwrap().is_empty());
+        assert!(store.pairs(repo, "rev1").unwrap().is_empty());
+        assert_eq!(store.merges(repo, "rev2").unwrap().len(), 1);
     }
 
     fn facts(number: u64, head: &str) -> Facts {

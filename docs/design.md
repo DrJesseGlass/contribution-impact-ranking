@@ -161,7 +161,7 @@ measured.
    - *Careful lane:* high risk (new backends, autograd core, dispatch).
    - Performance PRs are never batched, because they need isolated
      measurements.
-4. **Within a lane,** sort by value per minute of review time.
+4. **Within a lane,** sort by a score: value over review time.
 
 M1 (step 7) does all of this except choosing within a pair: a cluster's
 members are listed together in each lane, after the first of them, with the
@@ -174,6 +174,17 @@ fast lane. On Candle 402 of the 467 open PRs have no votes, so most of each
 lane is ordered by review time, quick reviews first; and a PR with one vote
 and a minute of review (#3851, a Metal buffer cap) comes before one with 16
 votes and four hours (#2745, DeepSeek V3), as value per minute says.
+
+M3 step 6 replaces value per minute with a score, `(1 + votes)^a x (1 +
+conflicts)^b / hours^c`, the exponents in the target's `[rank]` (1 by
+default; Candle squares votes). Conflicts are the open changes a change
+conflicts with, by `git merge-tree`: a small change that many others
+conflict with is reviewed early, since merging it settles what they share.
+One is added to each count, so a change with no votes is no longer last:
+measured 2026-12-04 on Candle, the first places of the standard lane went
+to fixes of a few minutes that conflict with 9 to 12 others (ONNX ops,
+convolutions and their backward passes), and voted changes of an hour or
+more moved down.
 
 ## Type taxonomy (Candle config)
 
@@ -557,7 +568,8 @@ settle.
 | `fixes` | `fixes` edges: closing references from the source, and what titles, bodies and commit headlines say |
 | `problems` | Issues that are one problem: they share a fix and a rare word in their titles |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
-| `order` | Lanes from the risk tier; review order within each lane: value per hour of review, bases first, clusters together |
+| `order` | Lanes from the risk tier; review order within each lane: a score of votes and conflicts over review hours, bases first, clusters together |
+| `conflicts` | `git merge-tree` of each change onto the revision and of pairs that change a file in common, in a temporary object directory, cached in the snapshot |
 | `checks` | Principle checks per open change, each with its evidence: fixes a closed issue, duplicates an open change opened before it, adds an end point and edits others, too large for one review |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report` |
 | `project` | Projects v2 sync: each open PR of the report as an item on a board, with its fields; creates the fields the board lacks, adds and archives items, and writes only what changed |
@@ -596,8 +608,9 @@ its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
 `kind`, `types`, `title`, `title_not`, `labels`, `authors` and `mentions`,
 `[machines.<name>]` with `cfg` and `paths`, `[size]` with
 `lines_per_hour`, `one_review` and a `weight` and `paths` per class,
-`[risk]` with `careful`, `wide`, `small`, `low_types` and `depended_on`, and
-`[lanes]` with `unbatched`. `check-config` validates it
+`[risk]` with `careful`, `wide`, `small`, `low_types` and `depended_on`,
+`[lanes]` with `unbatched`, and `[rank]` with the exponents `votes`,
+`conflicts` and `hours`. `check-config` validates it
 against a revision of a local clone:
 
 ```sh
@@ -668,7 +681,8 @@ deploying waits on a repository variable.
 | 2 (done) | Projects v2 sync: `sync-project` puts each open PR on a board named by its URL, with the fields Lane and Risk tier (single selects, to group by), Place, Votes and Review hours (numbers, to sort by), and Types, Topics, Checks, Cluster, Stack and Machines (text: a PR can have several, and Projects v2 has no multi-select). It creates the fields the board lacks, adds PRs with `addProjectV2ItemById`, writes a field only when it changed, archives the items of PRs that closed and brings back those reopened; other items and fields are left alone, and `--dry-run` says what would change. It refuses to archive more than half the board's open items, when that is more than 10, unless given `--allow-archive`: a report with few PRs open is likelier broken (an empty snapshot, a renamed repository) than true. `--minutes` stops it sending changes after that long, and the next sync plans from the board as it then is. The workflow runs it last, when the repository variable `PROJECT` names a board, with the secret `PROJECT_TOKEN`, since `GITHUB_TOKEN` can't write to projects (without the secret it warns and skips); off main, as a dry run. It gives the sync 30 minutes, since a first sync of Candle takes 45 and the job has an hour, and a cold build and snapshot take 6 | Every open Candle PR is on the board with its fields, and a second run with nothing changed writes nothing. Measured 2026-12-02 on 492 open PRs, on a public board ([users/DrJesseGlass/projects/2](https://github.com/users/DrJesseGlass/projects/2)): the first sync created 11 fields, added 492 PRs and wrote 3,767 values in 870 requests and 45 minutes, without a retry; the second found nothing to change, in 5 reads and 10 s. A project mutation takes about 0.6 s on GitHub's side (an add 0.8 s), so a request of 25 ran past GitHub's limit of about 10 s and failed with HTTP 502; on a first board, 39 of 491 adds made that way never showed. Requests of 5 take about 3 s. The board's list of items lags the adds: during GitHub's incident of 2026-12-02 it showed none of them until the sync's end. A day's sync is small: on 2026-12-03 one new PR moved 74 others' places, and the sync wrote 83 values in 24 requests and a minute |
 | 3 (done) | Readable without us: the page opens on what to do, the next reviews in each lane, the PRs to ask to split and those that may close (duplicates of earlier work, fixes of closed issues); every term (lane, effective lines, reach, tier) explained where it first appears; each PR's row has a link of its own, which its board item points to. "What to do" shows the first three of each lane and the first five to ask about or that may close, in review order; each list also holds the first of every topic, hidden, so the topic filter shows the right ones, with counts of the topic. Its intro explains the terms it uses and links each to a glossary under it, which states the target's own rules: its careful files, low-risk and unbatched types, thresholds and types. Each row's place links to the row and says why it is there: its votes over its review time and per hour, a draft, after its bases, or following the first of its cluster. `sync-project --page` writes a Report field linking each item to its row; the workflow asks Pages for the page's URL, so a custom domain's is right too. A medium tier says what keeps it from low: shared source, several end points, or an end point other code runs on | Someone who hasn't seen the project, given only the page, says what to review next in each lane, which PRs to ask their authors about, and why a PR they pick ranks where it does. Checked 2026-12-03 with a reader given only the page and the three questions (an agent with no other context, told to use nothing else): it named each lane's next three; PRs to ask about with their evidence (#3551, too large and like #3506; #3838; three fixes of the closed #3582); and why #2745 is second in the careful lane (16 votes over 4.3 h) and #3801 37th (no votes and 45 h, after the first of its cluster). What it found unclear was then fixed: careful files, batches and types unexplained, a rule stated that the config doesn't have, no votes per hour, medium risk without a reason. Two things it questioned are the model's, not the page's: a performance change to a model is low risk and in the fast lane (only `cpu-perf` is never batched), and a cluster pulls its members ahead of PRs with more votes. On the board, the first sync with `--page` created the Report field and wrote its 493 links in 105 requests and 6 minutes; GitHub shows each as a link, which opens the page at its row |
 | 4 | Public: the repository public and Pages on, and the schedule kept alive by a commit of each day's counts (open PRs and issues, each lane, each check), which is also the backlog's history. The repository went public with Pages on 2026-12-01. `count --history <csv>` sets the day's row of a CSV: the day the snapshot was brought up to date (UTC), the commit compared with, open PRs and issues, each lane and each check; a row of the same day is replaced, a column added later is empty in the rows before it, and a snapshot not known to be up to date has no row. The workflow sets the row in the history as main has it when the row is counted, in a step of its own, so that a history it can't read stops only the count, not the page or the board. It keeps the history as an artifact, and a job of its own commits it to main as `github-actions[bot]`: the only job whose token can push, and it runs nothing but git. That job commits on the commit the row was set on and rebases onto main, so a row committed since (by an older run re-run) is kept, or the job stops at the conflict. GitHub turns off a public repository's schedule after 60 days without activity, and the daily commit is that activity | The page is served at its public URL and updated daily, the board updates daily for a week without intervention, and the link goes to Candle's maintainers |
-| 5 | Subtopics: a topic's parts people follow on their own, named for it (`model-abstraction/kv-cache`), listed under it and filtered by like any topic; an item with a subtopic has its topic too, so a topic still shows all its work. A topic rule can match the body, for what titles rarely say. On Candle: KV caches, speculative decoding and RoPE within `model-abstraction`; wrong or missing gradients within `core-training`; and `numerics`, floating-point accuracy (NaN and infinities, precision lost in f16 and bf16, accumulating in f32, rounding, stable forms), where the recent loss and gradient fixes are | The topic filter narrows to each subtopic, and choosing its topic still shows its work; each new topic's members, checked by hand against the snapshot, are about it |
+| 5 (done) | Subtopics: a topic's parts people follow on their own, named for it (`model-abstraction/kv-cache`), listed under it and filtered by like any topic; an item with a subtopic has its topic too, so a topic still shows all its work. A topic rule can match the body, for what titles rarely say. On Candle: KV caches, speculative decoding and RoPE within `model-abstraction`; wrong or missing gradients within `core-training`; and `numerics`, floating-point accuracy (NaN and infinities, precision lost in f16 and bf16, accumulating in f32, rounding, stable forms), where the recent loss and gradient fixes are | The topic filter narrows to each subtopic, and choosing its topic still shows its work; each new topic's members, checked by hand against the snapshot, are about it. Measured 2026-12-04 on 496 open PRs: KV caches 22 PRs and 3 issues, speculative decoding 5 PRs (all by description; #2773 only names it as future work), RoPE 12 and 4, wrong gradients 20 and 5, numerics 23 and 8. By path, KV caches and RoPE took every new backend, which touches `kv_cache.rs` and `rotary_emb.rs` in passing, so they go by title |
+| 6 | A composite rank. Within a lane, changes go by a product of factors, each shown with its value: `(1 + votes)^a x (1 + conflicts)^b / hours^c`, with the exponents in the target's `[rank]`, so a target tunes the order without a blended risk (the tier keeps setting the lane). *Conflicts* counts the open changes it conflicts with: each change is merged onto the revision with `git merge-tree`, and each pair that both merge cleanly and change a file in common, as merged onto the revision (so a file the revision renamed since one branched is at its new path), is merged together, so a small change that many others conflict with is reviewed early, and merging it settles what they share. Changes that share commits (stacks) aren't compared, as for overlaps. A change that doesn't merge cleanly onto the revision says so, and counts no conflicts. Only open changes are compared, so naming a closed one moves no open one. Each change merged onto the revision is a commit on it, so pairs merge with it as their base, which needs git 2.38; if conflicts can't be found, the report warns and counts none. The merges' objects go in a temporary directory, not the work clone, and the results are cached in the snapshot by revision and heads. Exponents are from 0 to 10. Each place shows its factors; each row lists the changes it conflicts with and the files | Each row's place shows its factors, and the order follows their product. Every conflict a row lists is one `git merge-tree` finds, and a change that conflicts with the revision says so. The order's change is measured: which PRs move most, and why |
 
 ### M4: Hugging Face repositories
 
@@ -764,10 +778,13 @@ Candle's shape:
   text, which may be PRs: on Candle 7, one a closed issue (#3028).
 - **Demand decay.** Half-life for thumbs-up on old issues. Needs when each
   thumbs-up was given, which the snapshot doesn't fetch yet.
-- **A composite rank.** Within a lane, review order is value per hour of
-  review. A product of weighted factors would let each target tune it, as
-  `votes^a * reach^b / hours^c` with the exponents in the target's TOML,
-  each factor shown beside the result (principle 2). In a product, a
+- **A composite rank.** M3 step 6 makes review order a product of
+  weighted factors, `(1 + votes)^a x (1 + conflicts)^b / hours^c`, each
+  factor shown beside the result (principle 2). Still open: reach, and
+  unblocking (the PRs stacked on a change, the issues it closes). The
+  thinking that led there: a product of weighted factors would let each
+  target tune it, as `votes^a * reach^b / hours^c` with the exponents in
+  the target's TOML. In a product, a
   constant multiplier on a factor changes no order, so the weights must be
   exponents, or factors of the form `1 + a * log(x)`. Principle 1 is the
   trade-off: reach is risk as well as value, so a product with reach in it
@@ -780,10 +797,16 @@ Candle's shape:
   by function: on Candle, 352 of 496 open PRs overlap another by function,
   but the functions most shared are dispatch functions each op edits in
   its own arm (`simple_eval_` in 737 pairs, `Tensor::backward` in 377),
-  where edits rarely conflict, so 45 PRs of at most 50 effective lines
-  overlap 5 or more others, mostly through those two. Changed lines that
-  overlap, or a conflict `git merge-tree` finds, say which pairs merging
-  one first would settle.
+  so 45 PRs of at most 50 effective lines overlap 5 or more others, mostly
+  through those two. Changed lines that overlap, or a conflict `git
+  merge-tree` finds, say which pairs merging one first would settle. Step 6
+  uses `git merge-tree`, which found that edits in those functions do
+  conflict, though less than they overlap: of 2,453 pairs that change a
+  file in common, both merging cleanly onto main, 309 conflict, and half
+  of those only in test files where each appends its tests
+  (`candle-onnx/tests/ops.rs` in 49 pairs). Whether such a conflict, easy
+  to resolve, should count less (as a test line counts less in effective
+  size) is for maintainers to say.
 - **Graph layout in the browser or in Rust.** elkjs in the browser allows
   expanding ellipses in place. Layout in Rust would give static SVG that
   works without JavaScript and in PR comments, but refolding would mean

@@ -44,6 +44,8 @@ fn report() -> Report {
         fetch_error: None,
         moved: Vec::new(),
         unrelated: Vec::new(),
+        conflicts: git.conflicts,
+        conflicts_error: None,
     };
     Report::build(&Inputs {
         repo: REPO,
@@ -54,6 +56,7 @@ fn report() -> Report {
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        rank: &config.rank,
         items: &items.items,
         numbers: &[],
         gathered: &gathered,

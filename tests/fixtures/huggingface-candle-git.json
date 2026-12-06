@@ -37090,5 +37090,108 @@
         }
       ]
     }
-  ]
+  ],
+  "conflicts": {
+    "with_rev": [
+      2745,
+      2998,
+      3216,
+      3325,
+      3379,
+      3424,
+      3521,
+      3576,
+      3610,
+      3613,
+      3624,
+      3646,
+      3664,
+      3667,
+      3668,
+      3682,
+      3684,
+      3723,
+      3741,
+      3797,
+      3801,
+      3974,
+      4110
+    ],
+    "pairs": [
+      {
+        "pair": [
+          3236,
+          3520
+        ],
+        "files": [
+          "candle-transformers/src/models/qwen2.rs"
+        ]
+      },
+      {
+        "pair": [
+          3526,
+          4059
+        ],
+        "files": [
+          "candle-nn/src/ops.rs"
+        ]
+      },
+      {
+        "pair": [
+          3612,
+          3724
+        ],
+        "files": [
+          "candle-nn/tests/ops.rs"
+        ]
+      },
+      {
+        "pair": [
+          3724,
+          3823
+        ],
+        "files": [
+          "candle-nn/src/ops.rs"
+        ]
+      },
+      {
+        "pair": [
+          3724,
+          4059
+        ],
+        "files": [
+          "candle-nn/src/ops.rs"
+        ]
+      },
+      {
+        "pair": [
+          3823,
+          4059
+        ],
+        "files": [
+          "candle-nn/src/ops.rs"
+        ]
+      },
+      {
+        "pair": [
+          4036,
+          4137
+        ],
+        "files": [
+          "candle-examples/Cargo.toml",
+          "candle-wasm-examples/chat-template/Cargo.toml"
+        ]
+      },
+      {
+        "pair": [
+          4079,
+          4082
+        ],
+        "files": [
+          "candle-core/src/backprop.rs",
+          "candle-core/tests/conv_tests.rs"
+        ]
+      }
+    ]
+  }
 }

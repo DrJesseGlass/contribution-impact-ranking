@@ -349,6 +349,29 @@ impl WorkClone {
         git(&self.path, &all)
     }
 
+    /// A place to merge changes in, with [`Merges`].
+    pub fn merges(&self) -> Result<Merges<'_>> {
+        let alternate = self
+            .path
+            .canonicalize()
+            .with_context(|| format!("{} is not readable", self.path.display()))?
+            .join("objects");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let objects = std::env::temp_dir().join(format!(
+            "contribution-impact-ranking-merges-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&objects)
+            .with_context(|| format!("creating {}", objects.display()))?;
+        Ok(Merges {
+            work: self,
+            alternate,
+            objects,
+        })
+    }
+
     /// Commits in `range`, oldest first, with line counts. Merges have no
     /// counts of their own.
     fn commits(&self, range: &str) -> Result<Vec<CommitFacts>> {
@@ -697,6 +720,132 @@ fn parse_commits(out: &[u8]) -> Vec<CommitFacts> {
         *commit.files.entry(path).or_default() += added + deleted;
     }
     commits
+}
+
+/// Merges with `git merge-tree`, which writes the objects of each merge but
+/// no ref and no work tree. Nothing keeps those objects, so they go in a
+/// temporary directory of their own, removed when this is dropped (or by
+/// the system, if a run is killed): a day's merges of Candle would
+/// otherwise add thousands of loose objects to the work clone.
+pub struct Merges<'a> {
+    work: &'a WorkClone,
+    /// The work clone's objects, which the merges read.
+    alternate: PathBuf,
+    objects: PathBuf,
+}
+
+impl Merges<'_> {
+    /// `head` merged onto `rev`, a commit it shares history with, as a
+    /// commit on `rev` alone, or none when they conflict. The same merge
+    /// makes the same commit.
+    pub fn onto(&self, rev: &str, head: &str) -> Result<Option<String>> {
+        let (tree, conflicts) = self.merge_tree(&[rev, head])?;
+        if conflicts.is_some() {
+            return Ok(None);
+        }
+        let out = self.git(&[
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "-p",
+            rev,
+            "-m",
+            "merged",
+        ])?;
+        if !out.status.success() {
+            bail!(
+                "git commit-tree failed in {}{}",
+                self.work.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
+    }
+
+    /// The files `merged`, a commit from [`Self::onto`], changes on `rev`:
+    /// those of its change, where the revision has them, so at a path the
+    /// revision renamed a file to. A renamed file is at both its paths.
+    pub fn changed(&self, rev: &str, merged: &str) -> Result<Vec<String>> {
+        let out = self.git(&["diff", "--name-only", "-z", "--no-renames", rev, merged])?;
+        if !out.status.success() {
+            bail!(
+                "git diff {rev} {merged} failed in {}{}",
+                self.work.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// The files in which `a` and `b`, commits from [`Self::onto`] with the
+    /// same revision (so it is their merge base), conflict when merged
+    /// together: none when they merge cleanly.
+    pub fn conflicts(&self, a: &str, b: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.merge_tree(&[a, b])?.1)
+    }
+
+    /// git in the work clone, writing objects to the merges' directory.
+    /// Commits are made by a fixed identity at a fixed time.
+    fn git(&self, args: &[&str]) -> Result<Output> {
+        let mut all: Vec<&str> = PINNED.to_vec();
+        all.extend_from_slice(args);
+        command(&self.work.path)
+            .args(&all)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternate)
+            .env("GIT_AUTHOR_NAME", "merges")
+            .env("GIT_AUTHOR_EMAIL", "merges@localhost")
+            .env("GIT_AUTHOR_DATE", "@0 +0000")
+            .env("GIT_COMMITTER_NAME", "merges")
+            .env("GIT_COMMITTER_EMAIL", "merges@localhost")
+            .env("GIT_COMMITTER_DATE", "@0 +0000")
+            .output()
+            .context("failed to run git; is it installed and on PATH?")
+    }
+
+    /// `git merge-tree` with `args`: the tree it writes, and the files that
+    /// conflict, or none when it merges cleanly.
+    fn merge_tree(&self, args: &[&str]) -> Result<(String, Option<Vec<String>>)> {
+        let mut all = vec![
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+        ];
+        all.extend_from_slice(args);
+        let out = self.git(&all)?;
+        let clean = match out.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => bail!(
+                "git merge-tree {} failed in {} (it needs git 2.38 or later){}",
+                args.join(" "),
+                self.work.path.display(),
+                detail(&out.stderr)
+            ),
+        };
+        // The tree, then each conflicted file, each ended by a NUL.
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fields = text.split('\0').filter(|field| !field.is_empty());
+        let tree = fields
+            .next()
+            .context("git merge-tree wrote no tree")?
+            .to_string();
+        let files = fields.map(String::from).collect();
+        Ok((tree, (!clean).then_some(files)))
+    }
+}
+
+impl Drop for Merges<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.objects);
+    }
 }
 
 /// What the local clone says about one change, beyond what the source's API
@@ -1377,6 +1526,74 @@ pub fn gone() {}
             file.cfgs,
             BTreeSet::from(["target_arch=\"aarch64\"".to_string()])
         );
+    }
+
+    #[test]
+    fn merge_tree_finds_conflicts_with_the_revision_and_between_changes() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let lines = |edit: &[(usize, &str)]| {
+            (1..=12)
+                .map(|n| {
+                    let line = edit.iter().find(|(at, _)| *at == n).map_or("", |e| e.1);
+                    format!("line {n}{line}\n")
+                })
+                .collect::<String>()
+        };
+        write(&root, "a.txt", &lines(&[]));
+        write(&root, "b.txt", "b\n");
+        let base = commit(&root, "base");
+        let branch = |name: &str, path: &str, content: &str| {
+            git(&root, &["checkout", "-q", "-b", name, &base]);
+            write(&root, path, content);
+            commit(&root, name)
+        };
+        let x = branch("x", "a.txt", &lines(&[(2, " x")]));
+        let y = branch("y", "a.txt", &lines(&[(2, " y")]));
+        let z = branch("z", "a.txt", &lines(&[(10, " z")]));
+        let w = branch("w", "a.txt", &lines(&[(6, " w")]));
+        // Renames b.txt.
+        git(&root, &["checkout", "-q", "-b", "v", &base]);
+        git(&root, &["mv", "b.txt", "c.txt"]);
+        let v = commit(&root, "v");
+        // Main moves on after the changes branched.
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "a.txt", &lines(&[(6, " main")]));
+        let main = commit(&root, "main moves");
+
+        let path = dir.path().join("work.git");
+        let work = WorkClone::open(&path, &root).unwrap();
+        let loose = || git(&path, &["count-objects"]);
+        let before = loose();
+        let merges = work.merges().unwrap();
+        let tree = |head: &str| merges.onto(&main, head).unwrap();
+        // #w changes the line main changed since.
+        assert_eq!(tree(&w), None);
+        let (tx, ty, tz) = (tree(&x).unwrap(), tree(&y).unwrap(), tree(&z).unwrap());
+        assert_eq!(
+            merges.conflicts(&tx, &ty).unwrap(),
+            Some(vec!["a.txt".to_string()])
+        );
+        assert_eq!(merges.conflicts(&tx, &tz).unwrap(), None);
+        assert_eq!(merges.changed(&main, &tx).unwrap(), ["a.txt"]);
+        // A renamed file is at both its paths.
+        let tv = tree(&v).unwrap();
+        assert_eq!(merges.changed(&main, &tv).unwrap(), ["b.txt", "c.txt"]);
+        // The same merge makes the same tree.
+        assert_eq!(tree(&x), Some(tx));
+        assert!(merges.onto(&main, "no-such-commit").is_err());
+        // The merges' objects are gone with them, and the work clone has
+        // none of them.
+        let objects = merges.objects.clone();
+        assert!(objects.is_dir());
+        // Outside the work clone, which is kept between runs.
+        assert!(!objects.starts_with(path.canonicalize().unwrap()));
+        drop(merges);
+        assert!(!objects.exists());
+        assert_eq!(loose(), before);
     }
 
     #[test]
