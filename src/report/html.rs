@@ -24,6 +24,7 @@ use crate::checks::{self, Check};
 use crate::conflicts::Conflict;
 use crate::fixes::How;
 use crate::order::Lane;
+use crate::repeats::CodeCopy;
 use crate::scores::Tier;
 use crate::topics;
 use crate::views::Views;
@@ -56,6 +57,7 @@ const TABS: &[(&str, &str)] = &[
     ("reach", "Reach map"),
     ("issues", "Issues"),
     ("dependencies", "Dependencies"),
+    ("repeats", "Repeated code"),
 ];
 
 pub fn html(report: &Report, views: &Views) -> Result<String> {
@@ -97,6 +99,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         ("stacks", report.series.len()),
         ("issues", report.issues.len()),
         ("dependencies", report.bumped.len()),
+        ("repeats", report.repeats.pieces.len()),
     ]
     .into();
     let _ = writeln!(
@@ -165,6 +168,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
     );
     issues(&mut out, report);
     dependencies(&mut out, report);
+    repeats(&mut out, report);
     let _ = writeln!(
         out,
         "</main>\n<script type=\"application/json\" id=\"views-data\">{}</script>\n\
@@ -199,6 +203,11 @@ fn tags<'a>(attribute: &str, names: impl IntoIterator<Item = &'a str>) -> String
 /// `1 issue`, `3 issues`.
 fn counted(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", plural(n))
+}
+
+/// `1 family`, `3 families`: [`counted`] for a noun not plural with `s`.
+fn counted_as(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn change_topics(report: &Report, numbers: &[u64]) -> String {
@@ -592,6 +601,8 @@ fn summary(out: &mut String, report: &Report) {
          requests</li>\n\
          <li><a href=\"#stacks\">{} stacks in {} series</a>; <a href=\"#duplicates\">{} duplicate \
          pairs in {} clusters</a>; {} overlapping pairs, among {} pull requests compared</li>\n\
+         <li><a href=\"#repeats\">{}</a> in {} families of copies, which would replace {} lines; \
+         open pull requests edit {}</li>\n\
          <li>End points: {}</li>\n</ul>",
         lanes.join(", "),
         tiers.join(", "),
@@ -607,6 +618,22 @@ fn summary(out: &mut String, report: &Report) {
         report.clusters.len(),
         report.overlaps.len(),
         report.compared,
+        counted_as(
+            report.repeats.pieces.len(),
+            "piece of repeated code",
+            "pieces of repeated code"
+        ),
+        report.repeats.families().count(),
+        report.repeats.replaced(),
+        counted_as(
+            report
+                .repeats
+                .families()
+                .filter(|f| !f.changes.is_empty())
+                .count(),
+            "family",
+            "families"
+        ),
         endpoints.join(", ")
     );
     if !report.warnings.is_empty() {
@@ -969,6 +996,32 @@ fn work(out: &mut String, report: &Report, change: &ChangeReport) {
              request{}</summary><ul>{list}</ul></details>",
             conflicts.len(),
             plural(conflicts.len())
+        ));
+    }
+    let mut list = String::new();
+    let mut edited = 0;
+    for piece in &report.repeats.pieces {
+        for family in piece
+            .families
+            .iter()
+            .filter(|f| f.changes.contains(&change.number))
+        {
+            edited += 1;
+            let _ = write!(
+                list,
+                "<li><a href=\"#{}\"><code>{}</code></a>: {} copies in {}</li>",
+                repeat_id(&piece.name),
+                esc(family.name()),
+                family.copies.len(),
+                counted(family.files(), "file")
+            );
+        }
+    }
+    if edited > 0 {
+        parts.push(format!(
+            "<details><summary>edits <a href=\"#term-repeated-code\">repeated code</a>: {}\
+             </summary><ul>{list}</ul></details>",
+            counted_as(edited, "family", "families")
         ));
     }
     if parts.is_empty() {
@@ -1434,6 +1487,190 @@ fn dependencies(out: &mut String, report: &Report) {
     let _ = writeln!(out, "</section>\n</section>");
 }
 
+fn repeats(out: &mut String, report: &Report) {
+    let repeats = &report.repeats;
+    let settings = &repeats.settings;
+    let skipped = match settings.skip.as_slice() {
+        [] => String::new(),
+        [one] => format!(" outside {}", esc(one)),
+        [rest @ .., last] => format!(" outside {} and {}", esc(&rest.join(", ")), esc(last)),
+    };
+    let unparsed = if repeats.unparsed.is_empty() {
+        String::new()
+    } else {
+        let files: Vec<String> = repeats
+            .unparsed
+            .iter()
+            .map(|f| format!("<code>{}</code>", esc(f)))
+            .collect();
+        format!(
+            " These don't parse, so aren't compared: {}.",
+            files.join(", ")
+        )
+    };
+    let _ = writeln!(
+        out,
+        "<section id=\"repeats\" class=\"tab\">\n<h2>Repeated code: <span class=\"shown\">{}\
+         </span></h2>\n<p class=\"intro\">Code written in several files, in the {} Rust \
+         files{skipped} at <code>{}</code>, alike enough that one shared version may replace it. \
+         Alike in text, copies may still differ in the types their names stand for, as a model \
+         and its quantized copy do, so their one version would be generic over those types. Two \
+         items, functions or types, are copies when they share at least {}% of their sequences of 8 tokens, with the \
+         names of variables and fields, numbers and strings replaced, and keywords, type names \
+         and the names of what they call kept; a function is compared by its body. Items \
+         shorter than {} tokens aren't compared. Copies joined by likeness are a family, which \
+         the most common name names, and families are grouped by the type their items belong \
+         to, the most lines one version would replace first. A shared version is a copy outside \
+         the end points, which the others could call. Under a topic, only the pieces its pull \
+         requests edit are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
+         the {} items compared; one version of each family would replace {} lines. {} \
+         families have a shared version, and open pull requests edit {}.</p>",
+        repeats.pieces.len(),
+        repeats.files,
+        esc(&report.rev),
+        percent(settings.similarity),
+        settings.min_tokens,
+        repeats.families().count(),
+        repeats.families().map(|f| f.copies.len()).sum::<usize>(),
+        repeats.items,
+        repeats.replaced(),
+        repeats
+            .families()
+            .filter(|f| !f.shared().is_empty())
+            .count(),
+        repeats.families().filter(|f| !f.changes.is_empty()).count(),
+    );
+    let blob = |copy: &CodeCopy| {
+        format!(
+            "<a href=\"https://github.com/{}/blob/{}/{}#L{}-L{}\"><code>{}</code>:{}</a>",
+            esc(&report.repository),
+            esc(&report.commit),
+            esc(&copy.file),
+            copy.start,
+            copy.end,
+            esc(&copy.file),
+            copy.start
+        )
+    };
+    for piece in &repeats.pieces {
+        let changes: Vec<u64> = piece
+            .families
+            .iter()
+            .flat_map(|f| f.changes.iter().copied())
+            .collect();
+        let _ = writeln!(
+            out,
+            "<div class=\"entry\"{}>\n<h3 id=\"{}\">{}</h3>\n<p class=\"note\">{}, {} \
+             copies; one version of each would replace {} lines.</p>\n<table class=\"repeats\">\n\
+             <thead><tr><th scope=\"col\">Item</th><th scope=\"col\">Copies</th>\
+             <th scope=\"col\">Lines each</th><th scope=\"col\">Replaced</th>\
+             <th scope=\"col\">Shared version</th><th scope=\"col\">Pull requests editing it\
+             </th></tr></thead>\n<tbody>",
+            change_topics(report, &changes),
+            repeat_id(&piece.name),
+            esc(&piece.name),
+            counted_as(piece.families.len(), "family", "families"),
+            piece.copies(),
+            piece.replaced()
+        );
+        for family in &piece.families {
+            let others = family.other_names();
+            let also = if others.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<String> = others
+                    .iter()
+                    .take(3)
+                    .map(|n| format!("<code>{}</code>", esc(n)))
+                    .collect();
+                let more = others.len().saturating_sub(3);
+                format!(
+                    "<br><small>also {}{}</small>",
+                    shown.join(", "),
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            let copies: Vec<String> = family
+                .copies
+                .iter()
+                .map(|copy| {
+                    let shared = if copy.endpoint.is_none() && !family.shared().is_empty() {
+                        ", shared"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "<li>{} <code>{}</code>, {} lines, {}% alike{shared}</li>",
+                        blob(copy),
+                        esc(&copy.item),
+                        copy.lines(),
+                        percent(copy.similarity)
+                    )
+                })
+                .collect();
+            let lines: Vec<usize> = family.copies.iter().map(|c| c.lines()).collect();
+            let (least, most) = (
+                lines.iter().min().copied().unwrap_or(0),
+                lines.iter().max().copied().unwrap_or(0),
+            );
+            let each = if least == most {
+                least.to_string()
+            } else {
+                format!("{least} to {most}")
+            };
+            let shared: Vec<String> = family.shared().into_iter().map(&blob).collect();
+            let shared = if shared.is_empty() {
+                "none".to_string()
+            } else {
+                shared.join("<br>")
+            };
+            let editing = if family.changes.is_empty() {
+                "none".to_string()
+            } else {
+                links(&family.changes)
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td><code>{}</code>{also}<details><summary>The copies</summary><ul>{}</ul>\
+                 </details></td><td>{} in {}</td><td>{each}</td><td>{}</td><td>{shared}</td>\
+                 <td>{editing}</td></tr>",
+                esc(family.name()),
+                copies.join(""),
+                family.copies.len(),
+                counted(family.files(), "file"),
+                family.replaced()
+            );
+        }
+        let _ = writeln!(out, "</tbody>\n</table>\n</div>");
+    }
+    let _ = writeln!(out, "</section>");
+}
+
+/// The id of a piece of repeated code: `repeat-` and its name, with what
+/// isn't a letter, digit or `_` as `-`, as the page's links need.
+fn repeat_id(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("repeat-{slug}")
+}
+
+/// A share from 0 to 1 as a whole percentage.
+fn percent(share: f64) -> String {
+    format!("{:.0}", share * 100.0)
+}
+
 /// What main's version `now` says of a bump: nothing when the bump is
 /// still to do. Past it is beyond `to` in the bump's direction: newer for
 /// an upgrade, older for a downgrade.
@@ -1789,6 +2026,19 @@ fn glossary(out: &mut String, report: &Report) {
             ),
         ),
         (
+            "repeated-code",
+            "Repeated code",
+            format!(
+                "Code written in several files, alike enough that one shared version may \
+                 replace it, though copies alike in text may differ in the types their names \
+                 stand for. Two functions or types are copies when they share at least {}% of their sequences \
+                 of 8 tokens, with the names of variables and fields, numbers and strings \
+                 replaced, and the names of what they call kept. A shared version is a copy \
+                 outside the end points, which the others could call.",
+                percent(report.repeats.settings.similarity)
+            ),
+        ),
+        (
             "work-graph",
             "Work graph",
             "Stacks hold other pull requests' commits. Duplicates look like the same work, by \
@@ -1878,6 +2128,8 @@ small.topics { color: var(--link); }
 .entry { border-top: 1px solid var(--line); }
 /* Issues on the left and their fixes on the right, each shaded. */
 table.fixes td { width: 50%; padding: 8px 10px; }
+table.repeats td:first-child { width: 45%; }
+table.repeats details ul { margin: 4px 0; padding-left: 1.2em; }
 table.fixes td.issue { background: var(--issue-bg); }
 table.fixes .fix { background: var(--fix-bg); text-align: right; }
 table.fixes td p { margin: 0 0 6px; }

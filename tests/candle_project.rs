@@ -60,6 +60,7 @@ fn report() -> Report {
         items: &items.items,
         numbers: &[],
         gathered: &gathered,
+        repeats: &git.repeats,
     })
 }
 

@@ -545,3 +545,15 @@ unbatched = ["cpu-perf"]
 votes = 2
 conflicts = 1
 hours = 1
+
+# Repeated code (M2 step 1): items in different files that are near-copies,
+# which one shared version could replace. Two items are copies when they
+# share at least `similarity` of their sequences of 8 tokens, with the
+# names of variables and fields, and literals, replaced; keywords, type
+# names and the names of what they call are kept. Items shorter than
+# `min_tokens` are alike by chance. Tests and examples are written to
+# stand alone, and docs and generated code aren't the library's.
+[repeats]
+skip = ["tests", "examples", "docs", "generated"]
+similarity = 0.6
+min_tokens = 40

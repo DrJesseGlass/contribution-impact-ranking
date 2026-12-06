@@ -25,6 +25,7 @@ use crate::manifest::Bump;
 use crate::model::{Item, ItemKind, ItemState};
 use crate::order::{self, Candidate, Lane};
 use crate::problems::{self, Problem};
+use crate::repeats::Repeats;
 use crate::repo::Facts;
 use crate::scores::{self, Own, Risk, Scorer, Size, Votes};
 use crate::topics::Topics;
@@ -68,6 +69,9 @@ pub struct Report {
     pub overlaps: Vec<Overlap>,
     /// What `git merge-tree` says of them, onto the revision and together.
     pub conflicts: Conflicts,
+    /// Code repeated at the revision, each family with the open changes
+    /// that edit a copy.
+    pub repeats: Repeats,
     pub duplicates: Vec<Duplicate>,
     pub clusters: Vec<Vec<u64>>,
     /// The exponents of the factors a change's score multiplies.
@@ -272,6 +276,8 @@ pub struct Inputs<'a> {
     pub numbers: &'a [u64],
     /// Facts for [`related`] changes.
     pub gathered: &'a Gathered,
+    /// Code repeated at the revision.
+    pub repeats: &'a Repeats,
 }
 
 /// Whether `item` is one of the changes to report.
@@ -675,11 +681,31 @@ impl Report {
             series,
             overlaps,
             conflicts: gathered.conflicts.clone(),
+            repeats: {
+                let open: Vec<&Facts> = gathered
+                    .facts
+                    .iter()
+                    .filter(|f| {
+                        changes
+                            .get(&f.number)
+                            .is_some_and(|item| item.state == ItemState::Open)
+                    })
+                    .collect();
+                let mut repeats = inputs.repeats.clone();
+                repeats.edited_by(&open);
+                repeats
+            },
             duplicates,
             clusters,
             rank_weights: *inputs.rank,
             lanes,
-            warnings: warnings(gathered, inputs.rev),
+            warnings: {
+                let mut warnings = warnings(gathered, inputs.rev);
+                if let Some(error) = &inputs.repeats.error {
+                    warnings.push(format!("repeated code wasn't mapped: {error}"));
+                }
+                warnings
+            },
             one_review: scorer.one_review(),
             lines_per_hour: scorer.lines_per_hour(),
             rules: Rules {

@@ -11,7 +11,9 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
+use contribution_impact_ranking::model::{Item, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
+use contribution_impact_ranking::repeats::Repeats;
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
@@ -49,6 +51,15 @@ fn candle_config() -> String {
 
 /// The report of the fixtures with the config `text`.
 fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
+    built_editing(numbers, text, |_, _| {})
+}
+
+/// [`built_from`], with the fixtures changed by `edit` first.
+fn built_editing(
+    numbers: &[u64],
+    text: &str,
+    edit: impl Fn(&mut Vec<Item>, &mut GitFixture),
+) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::parse(text).unwrap();
     let listing =
@@ -57,8 +68,10 @@ fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
     let classifier = Classifier::new(&config, tree).unwrap();
     let scorer = Scorer::new(&config).unwrap();
     let topics = Topics::new(&config, &classifier).unwrap();
-    let items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
-    let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
+    let mut items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    let mut git =
+        GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
+    edit(&mut items.items, &mut git);
     let gathered = Gathered {
         facts: git.facts,
         unfetched: Vec::new(),
@@ -81,6 +94,7 @@ fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
         items: &items.items,
         numbers,
         gathered: &gathered,
+        repeats: &git.repeats,
     });
     let views = Views::build(&report, &items.items, &classifier);
     (report, views)
@@ -404,6 +418,145 @@ fn a_pull_request_keeps_its_place_when_only_some_are_reported() {
         text.contains("lanes: fast 1, standard 1, careful 0\n"),
         "{text}"
     );
+}
+
+#[test]
+fn repeated_code_is_mapped_with_its_copies_and_the_pull_requests_editing_them() {
+    let (report, views) = views();
+    let repeats = &report.repeats;
+    let family = |name: &str| {
+        repeats
+            .families()
+            .find(|f| f.name() == name)
+            .unwrap_or_else(|| panic!("no family {name}"))
+    };
+    // RoPE: each model's own, with no shared version.
+    let new = family("RotaryEmbedding::new");
+    assert_eq!((new.copies.len(), new.files()), (30, 30));
+    assert!(
+        new.copies
+            .iter()
+            .all(|c| c.endpoint.is_some() && c.file.starts_with("candle-transformers/src/models/"))
+    );
+    assert!(new.shared().is_empty());
+    assert_eq!(
+        new.other_names()[0],
+        "DeepSeekV2RotaryEmbedding::new_unscaled"
+    );
+    // #3520 builds the tables in f32 in one of the 30.
+    assert_eq!(new.changes, [3236, 3458, 3520]);
+    assert_eq!(
+        family("RotaryEmbedding::apply_rotary_emb_qkv").copies.len(),
+        23
+    );
+    let rope = &repeats.pieces[3];
+    assert_eq!(rope.name, "RotaryEmbedding");
+    // rotate_half: candle-nn's is the shared version the models' could call.
+    let half = family("rotate_half");
+    assert_eq!(half.copies.len(), 8);
+    let shared: Vec<&str> = half.shared().iter().map(|c| c.file.as_str()).collect();
+    assert_eq!(shared, ["candle-nn/src/rotary_emb.rs"]);
+    assert_eq!(
+        half.replaced(),
+        half.copies[1..].iter().map(|c| c.lines()).sum::<usize>()
+    );
+    // The models' repeat_kv methods call the shared one, so only llama2_c's
+    // and its quantized copy, which repeat another layout, are copies.
+    let kv: Vec<Vec<&str>> = repeats
+        .families()
+        .filter(|f| f.copies.iter().any(|c| c.item.ends_with("::repeat_kv")))
+        .map(|f| f.copies.iter().map(|c| c.file.as_str()).collect())
+        .collect();
+    assert_eq!(
+        kv,
+        [[
+            "candle-transformers/src/models/llama2_c.rs",
+            "candle-transformers/src/models/quantized_llama2_c.rs"
+        ]]
+    );
+    // Tests and examples aren't compared, nor the file of a test module;
+    // the most lines replaced first.
+    assert!(repeats.families().flat_map(|f| &f.copies).all(|c| {
+        !c.file.starts_with("candle-examples")
+            && !c.file.contains("/tests/")
+            && c.file != "candle-metal-kernels/src/tests.rs"
+    }));
+    assert!(
+        repeats
+            .pieces
+            .windows(2)
+            .all(|w| w[0].replaced() >= w[1].replaced())
+    );
+    assert_eq!(
+        (repeats.families().count(), repeats.replaced()),
+        (344, 15443)
+    );
+
+    // The tab: each piece under its topics, each family with its copies
+    // linked at the commit, its shared version, and the pull requests
+    // editing it.
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains("<a href=\"#repeats\">Repeated code <span class=\"count\">162</span>"));
+    assert!(html.contains(
+        "in the 379 Rust files outside tests, examples, docs and generated at \
+         <code>upstream/main</code>, alike enough"
+    ));
+    let piece = part(&html, "<h3 id=\"repeat-RotaryEmbedding\">");
+    let start = html.find("<h3 id=\"repeat-RotaryEmbedding\">").unwrap();
+    let entry = &html[html[..start].rfind("<div class=\"entry\"").unwrap()..start];
+    for topic in &report.change(3520).unwrap().topics {
+        assert!(entry.contains(&topic.name), "{entry}");
+    }
+    assert!(piece.contains("<td>30 in 30 files</td>"), "{piece}");
+    assert!(piece.contains(&format!("{}, {}, {}", link(3236), link(3458), link(3520))));
+    let half = part(&html, "<h3 id=\"repeat-rotate_half\">");
+    let nn = format!(
+        "<a href=\"https://github.com/huggingface/candle/blob/{}/candle-nn/src/rotary_emb.rs\
+         #L583-L588\"><code>candle-nn/src/rotary_emb.rs</code>:583</a>",
+        report.commit
+    );
+    assert!(half.contains(&format!("<td>{nn}</td>")), "{half}");
+    assert!(half.contains(&format!(
+        "<li>{nn} <code>rotate_half</code>, 6 lines, 100% alike, shared</li>"
+    )));
+    // A row says what repeated code it edits, linked to its piece.
+    assert!(row(&html, 3520).contains(
+        "edits <a href=\"#term-repeated-code\">repeated code</a>: 1 family</summary><ul><li>\
+         <a href=\"#repeat-RotaryEmbedding\"><code>RotaryEmbedding::new</code></a>: 30 copies \
+         in 30 files</li></ul>"
+    ));
+    let text = report::text(&report);
+    assert!(text.contains(
+        "repeated code: 344 families of 1200 copies, among the 3920 items compared in 379 \
+         files; one version of each would replace 15443 lines"
+    ));
+    assert!(text.contains("\n  RotaryEmbedding: "));
+    assert!(text.contains("       edits repeated code: RotaryEmbedding::new (30 copies)\n"));
+
+    // Only open pull requests edit it: closed, #3520 is reported, but not
+    // as editing it.
+    let (closed, _) = built_editing(&[3520], &candle_config(), |items, _| {
+        let item = items.iter_mut().find(|i| i.number == 3520).unwrap();
+        item.state = ItemState::Closed;
+    });
+    let new = closed
+        .repeats
+        .families()
+        .find(|f| f.name() == "RotaryEmbedding::new")
+        .unwrap();
+    assert_eq!(new.changes, [3236, 3458]);
+    assert!(closed.change(3520).is_some());
+
+    // A map that couldn't be read is a warning, and the rest is reported.
+    let (failed, _) = built_editing(&[3520], &candle_config(), |_, git| {
+        git.repeats = Repeats::failed("git cat-file failed".into());
+    });
+    assert!(
+        failed
+            .warnings
+            .contains(&"repeated code wasn't mapped: git cat-file failed".to_string())
+    );
+    assert!(failed.repeats.pieces.is_empty() && failed.change(3520).is_some());
 }
 
 #[test]
@@ -1094,7 +1247,8 @@ fn the_page_opens_on_what_to_do_then_the_topics() {
             "stacks",
             "reach",
             "issues",
-            "dependencies"
+            "dependencies",
+            "repeats"
         ]
     );
     let mut at = 0;

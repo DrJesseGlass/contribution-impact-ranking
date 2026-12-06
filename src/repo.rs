@@ -611,6 +611,13 @@ impl WorkClone {
         Ok(())
     }
 
+    /// The contents of each of `paths` at `rev`, or `None` where it is no
+    /// file.
+    pub fn files(&self, rev: &str, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        let specs: Vec<String> = paths.iter().map(|path| format!("{rev}:{path}")).collect();
+        self.blobs(&specs)
+    }
+
     /// The contents of each `<commit>:<path>`, or `None` where there is no
     /// such file, from one `git cat-file --batch`.
     fn blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {

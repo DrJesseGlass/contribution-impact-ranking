@@ -48,8 +48,10 @@ dependencies tab shows the PRs that bump the same dependency together, with
 what main requires now (step 10). A checks tab lists the
 PRs that break a principle, each with its evidence: they fix a closed issue,
 duplicate an open PR opened before them, add an end point and edit others,
-or are too large for one review (step 11). It needs no server, so it can be
-opened from disk:
+or are too large for one review (step 11). A repeated code tab maps the
+code written in several files that one shared version could replace, such
+as the `RotaryEmbedding` each model defines, with the open PRs that edit a
+copy (M2 step 1). It needs no server, so it can be opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \
