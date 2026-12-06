@@ -265,17 +265,13 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
             by_issue.entry(issue).or_default().insert(i);
         }
         for file in &work.facts.files {
-            for item in &file.added_items {
-                by_added
-                    .entry(file_item(base_path(file), item))
-                    .or_default()
-                    .insert(i);
-            }
-            if let Some(change) = &file.change {
-                by_change
-                    .entry((base_path(file), change))
-                    .or_default()
-                    .insert(i);
+            for path in paths(file) {
+                for item in &file.added_items {
+                    by_added.entry(file_item(path, item)).or_default().insert(i);
+                }
+                if let Some(change) = &file.change {
+                    by_change.entry((path, change)).or_default().insert(i);
+                }
             }
         }
         for key in changed_items(work.facts) {
@@ -391,19 +387,21 @@ fn file_item(path: &str, item: &str) -> FileItem {
     }
 }
 
-/// The items a change changes, each once, in a file at its path on the
-/// base.
+/// The items a change changes, in a file at each of its [`paths`].
 fn changed_items(facts: &Facts) -> impl Iterator<Item = FileItem> + '_ {
     facts.files.iter().flat_map(|file| {
-        let path = base_path(file);
-        file.items.iter().map(move |item| file_item(path, item))
+        paths(file).flat_map(move |path| file.items.iter().map(move |item| file_item(path, item)))
     })
 }
 
-/// A file's path on the base: a renamed file is where a change that edits
-/// it in place has it.
-fn base_path(file: &FileFacts) -> &str {
-    file.old_path.as_deref().unwrap_or(&file.path)
+/// A file's paths: a renamed file is at both its old path, where a change
+/// that edits it in place has it, and its new one, where a change that
+/// adds the file has it. Two changes that rename it alike meet at both.
+fn paths(file: &FileFacts) -> impl Iterator<Item = &str> {
+    file.old_path
+        .as_deref()
+        .into_iter()
+        .chain([file.path.as_str()])
 }
 
 fn ordered(a: u64, b: u64) -> (u64, u64) {
@@ -801,32 +799,48 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_file_is_compared_at_its_old_path() {
-        let mut moved = touching(4, "new.rs", &["f"], &[]);
+    fn a_renamed_file_is_compared_at_both_its_paths() {
+        // #4 moves old.rs to new.rs; #5 edits old.rs in place, and #6 adds
+        // a new.rs of its own.
+        let mut moved = touching(4, "new.rs", &["f"], &["f"]);
         moved.files[0].old_path = Some("old.rs".into());
-        let facts = [moved, touching(5, "old.rs", &["f"], &[])];
+        let mut facts = [
+            moved,
+            touching(5, "old.rs", &["f"], &["f"]),
+            touching(6, "new.rs", &["f"], &["f"]),
+        ];
         assert_eq!(
             overlaps(&facts),
-            [Overlap {
-                pair: (4, 5),
-                items: vec![at("old.rs", "f")],
-            }]
+            [
+                Overlap {
+                    pair: (4, 5),
+                    items: vec![at("old.rs", "f")],
+                },
+                Overlap {
+                    pair: (4, 6),
+                    items: vec![at("new.rs", "f")],
+                },
+            ]
         );
-        // The same item added, and the same change, there and in place.
-        let mut facts = facts;
-        for file in facts.iter_mut().map(|f| &mut f.files[0]) {
-            file.added_items = ["f".to_string()].into();
+        // The same item added at each path, and the same change in place.
+        for file in facts[..2].iter_mut().map(|f| &mut f.files[0]) {
             file.change = Some("abc".into());
         }
         assert_eq!(
-            duplicates(&works(&facts, &["moved", "edited"])),
-            [Duplicate {
-                pair: (4, 5),
-                evidence: vec![
-                    Evidence::Adds(at("old.rs", "f")),
-                    Evidence::SameChange("old.rs".into()),
-                ],
-            }]
+            duplicates(&works(&facts, &["moved", "edited", "added"])),
+            [
+                Duplicate {
+                    pair: (4, 5),
+                    evidence: vec![
+                        Evidence::Adds(at("old.rs", "f")),
+                        Evidence::SameChange("old.rs".into()),
+                    ],
+                },
+                Duplicate {
+                    pair: (4, 6),
+                    evidence: vec![Evidence::Adds(at("new.rs", "f"))],
+                },
+            ]
         );
     }
 
