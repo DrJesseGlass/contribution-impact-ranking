@@ -242,6 +242,14 @@ impl Scorer {
         self.lines_per_hour
     }
 
+    /// The classes `path` is in, whatever their weight.
+    pub fn classes_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'static str> + 'a {
+        self.classes
+            .iter()
+            .filter(move |(_, _, paths)| config::matches_within(paths, path))
+            .map(|&(name, _, _)| name)
+    }
+
     /// The class of `path` and its weight: of the classes it is in, the one
     /// that weighs least, and otherwise source.
     pub fn class_of(&self, path: &str) -> (&'static str, f64) {

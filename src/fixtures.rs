@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::conflicts::Conflicts;
 use crate::model::Item;
+use crate::repeats::Repeats;
 use crate::repo::Facts;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +118,9 @@ pub struct GitFixture {
     /// Conflicts among them, onto `rev`.
     #[serde(default)]
     pub conflicts: Conflicts,
+    /// Code repeated at `rev`.
+    #[serde(default)]
+    pub repeats: Repeats,
 }
 
 impl GitFixture {

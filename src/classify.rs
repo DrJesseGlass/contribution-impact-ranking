@@ -221,6 +221,11 @@ impl Classifier {
             .collect()
     }
 
+    /// The base tree.
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
     /// The end points of each kind in the base tree.
     pub fn endpoints(&self) -> BTreeMap<&str, &[String]> {
         self.kinds
