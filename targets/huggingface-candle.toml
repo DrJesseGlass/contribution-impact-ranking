@@ -5,6 +5,8 @@
 #
 # Patterns are globs relative to the repository root, matched against files
 # and directories. `*` stays inside one directory; `**` crosses directories.
+# A pattern that matches a directory holds everything inside it, so
+# `candle-transformers/src/models/*` holds the files of `models/whisper/`.
 # Every pattern must match something at the checked revision.
 
 [repository]

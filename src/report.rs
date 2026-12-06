@@ -8,7 +8,7 @@ mod csv;
 mod html;
 mod text;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use jiff::Timestamp;
@@ -140,6 +140,10 @@ pub struct ChangeReport {
     pub lane: Lane,
     /// Its place in its lane's review order ([`Report::lanes`]), from 1.
     pub rank: usize,
+    /// A draft with a ready change after it in its lane, reported or not:
+    /// a change stacked on it, or its cluster, took it there. Drafts
+    /// otherwise go after ready changes.
+    pub ahead_of_ready: bool,
     /// What its place comes from: see [`order::score`].
     pub score: f64,
     /// The open changes it conflicts with: each merges cleanly onto the
@@ -543,6 +547,7 @@ impl Report {
                 votes,
                 lane,
                 rank: 0,
+                ahead_of_ready: false,
                 score: 0.0,
                 conflicts: {
                     let mut others: Vec<u64> =
@@ -592,10 +597,17 @@ impl Report {
             })
             .collect();
         let lanes = order::review_order(&candidates, inputs.rank);
+        let ready: HashSet<u64> = candidates
+            .iter()
+            .filter(|c| !c.draft)
+            .map(|c| c.number)
+            .collect();
         for numbers in lanes.values() {
             for (i, number) in numbers.iter().enumerate() {
                 if let Some(change) = reports.iter_mut().find(|c| c.number == *number) {
                     change.rank = i + 1;
+                    change.ahead_of_ready =
+                        change.draft && numbers[i + 1..].iter().any(|n| ready.contains(n));
                 }
             }
         }

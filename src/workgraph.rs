@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::model::ItemRef;
-use crate::repo::{CommitFacts, Facts};
+use crate::repo::{CommitFacts, Facts, FileFacts};
 
 /// A change built on other open changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -267,12 +267,15 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
         for file in &work.facts.files {
             for item in &file.added_items {
                 by_added
-                    .entry(file_item(&file.path, item))
+                    .entry(file_item(base_path(file), item))
                     .or_default()
                     .insert(i);
             }
             if let Some(change) = &file.change {
-                by_change.entry((&file.path, change)).or_default().insert(i);
+                by_change
+                    .entry((base_path(file), change))
+                    .or_default()
+                    .insert(i);
             }
         }
         for key in changed_items(work.facts) {
@@ -388,14 +391,19 @@ fn file_item(path: &str, item: &str) -> FileItem {
     }
 }
 
-/// The items a change changes, each once, in a file at the path it has on
-/// the base: a renamed file's items are where a change that edits it in
-/// place has them.
+/// The items a change changes, each once, in a file at its path on the
+/// base.
 fn changed_items(facts: &Facts) -> impl Iterator<Item = FileItem> + '_ {
     facts.files.iter().flat_map(|file| {
-        let path = file.old_path.as_ref().unwrap_or(&file.path);
+        let path = base_path(file);
         file.items.iter().map(move |item| file_item(path, item))
     })
+}
+
+/// A file's path on the base: a renamed file is where a change that edits
+/// it in place has it.
+fn base_path(file: &FileFacts) -> &str {
+    file.old_path.as_deref().unwrap_or(&file.path)
 }
 
 fn ordered(a: u64, b: u64) -> (u64, u64) {
@@ -793,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_file_overlaps_at_its_old_path() {
+    fn a_renamed_file_is_compared_at_its_old_path() {
         let mut moved = touching(4, "new.rs", &["f"], &[]);
         moved.files[0].old_path = Some("old.rs".into());
         let facts = [moved, touching(5, "old.rs", &["f"], &[])];
@@ -802,6 +810,22 @@ mod tests {
             [Overlap {
                 pair: (4, 5),
                 items: vec![at("old.rs", "f")],
+            }]
+        );
+        // The same item added, and the same change, there and in place.
+        let mut facts = facts;
+        for file in facts.iter_mut().map(|f| &mut f.files[0]) {
+            file.added_items = ["f".to_string()].into();
+            file.change = Some("abc".into());
+        }
+        assert_eq!(
+            duplicates(&works(&facts, &["moved", "edited"])),
+            [Duplicate {
+                pair: (4, 5),
+                evidence: vec![
+                    Evidence::Adds(at("old.rs", "f")),
+                    Evidence::SameChange("old.rs".into()),
+                ],
             }]
         );
     }

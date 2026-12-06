@@ -11,6 +11,7 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
+use contribution_impact_ranking::model::Item;
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
@@ -49,6 +50,11 @@ fn candle_config() -> String {
 
 /// The report of the fixtures with the config `text`.
 fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
+    built_edited(numbers, text, |_| {})
+}
+
+/// As [`built_from`], with the fixture's items changed by `edit` first.
+fn built_edited(numbers: &[u64], text: &str, edit: impl FnOnce(&mut [Item])) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::parse(text).unwrap();
     let listing =
@@ -57,7 +63,8 @@ fn built_from(numbers: &[u64], text: &str) -> (Report, Views) {
     let classifier = Classifier::new(&config, tree).unwrap();
     let scorer = Scorer::new(&config).unwrap();
     let topics = Topics::new(&config, &classifier).unwrap();
-    let items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    let mut items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    edit(&mut items.items);
     let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
     let gathered = Gathered {
         facts: git.facts,
@@ -1802,30 +1809,65 @@ fn a_stacked_changes_lines_are_those_of_its_own_commits() {
 
 #[test]
 fn a_draft_says_after_those_ready_only_when_it_is() {
-    let (mut report, views) = views();
-    // A base of #3668 in its lane comes before it, and says so.
+    // A base of #3668 in its lane, and the last two changes of that lane.
+    let report = report();
     let lane = report.change(3668).unwrap().lane;
     let base = [3664, 3665, 3666, 3667]
         .into_iter()
         .find(|n| report.change(*n).unwrap().lane == lane)
         .unwrap();
-    // As a draft, #3668 still takes it ahead of the ready ones after it;
-    // and a draft last in its lane is after every ready one.
-    let last = *report.lanes[&lane].last().unwrap();
+    let last: Vec<u64> = report.lanes[&lane].iter().rev().take(2).copied().collect();
     assert!(!report.change(3668).unwrap().draft);
-    for change in report.changes.iter_mut() {
-        if change.number == base || change.number == last {
-            change.draft = true;
+    // As drafts, #3668 still takes its base ahead of the ready ones after
+    // it, and the last two are after every ready one, one before the other.
+    // A base reported alone says the same, though #3668 and the ready ones
+    // aren't reported.
+    let drafts = |items: &mut [Item]| {
+        for item in items.iter_mut() {
+            if item.number == base || last.contains(&item.number) {
+                item.change.as_mut().unwrap().draft = true;
+            }
+        }
+    };
+    let config = candle_config();
+    for numbers in [&[][..], &[base]] {
+        let (report, views) = built_edited(numbers, &config, drafts);
+        let html = report::html(&report, &views).unwrap();
+        let base_row = row(&html, base);
+        assert!(
+            base_row.contains(&format!("; a draft; before {}, stacked on it", link(3668))),
+            "{base_row}"
+        );
+        assert!(!base_row.contains("after those ready"), "{base_row}");
+        if numbers.is_empty() {
+            let mut at_end: Vec<u64> = report.lanes[&lane].iter().rev().take(2).copied().collect();
+            at_end.sort_unstable();
+            let mut sorted = last.clone();
+            sorted.sort_unstable();
+            assert_eq!(at_end, sorted);
+            for n in &last {
+                assert!(
+                    row(&html, *n).contains("; a draft, so after those ready"),
+                    "#{n}"
+                );
+            }
         }
     }
-    let html = report::html(&report, &views).unwrap();
-    let base_row = row(&html, base);
-    assert!(
-        base_row.contains(&format!("; a draft; before {}, stacked on it", link(3668))),
-        "{base_row}"
-    );
-    assert!(!base_row.contains("after those ready"), "{base_row}");
-    assert!(row(&html, last).contains("; a draft, so after those ready"));
+}
+
+#[test]
+fn a_cluster_member_reported_alone_follows_the_first() {
+    // The fused backward passes: one reported alone still names the first
+    // of them in its lane, which isn't reported.
+    let fused = [3526, 3613, 3724, 3823, 4059];
+    let report = report();
+    let lane = &report.lanes[&report.change(4059).unwrap().lane];
+    let mut in_lane = lane.iter().filter(|n| fused.contains(n));
+    let (first, next) = (*in_lane.next().unwrap(), *in_lane.next().unwrap());
+    let (alone, views) = built(&[next]);
+    let html = report::html(&alone, &views).unwrap();
+    let says = format!("follows {}, first in the lane of its ", link(first));
+    assert!(row(&html, next).contains(&says), "{}", row(&html, next));
 }
 
 #[test]

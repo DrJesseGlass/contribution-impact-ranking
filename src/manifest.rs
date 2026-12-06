@@ -79,8 +79,10 @@ pub fn requirements(text: &str) -> Option<BTreeMap<(String, String), Requirement
 /// The dependencies a change from `before` to `after` bumps: listed in both
 /// with a version, and a different one. A dependency added or removed is
 /// no bump. `now` is the manifest at the revision compared with, if it has
-/// one; a dependency it lists in another table than the bump's has its
-/// version from there. `None` if either side isn't TOML.
+/// one; a dependency it lists in other tables than the bump's has its
+/// version from the first of them: `dependencies`, then `dev-dependencies`
+/// and `build-dependencies`, then a target's. `None` if either side isn't
+/// TOML.
 pub fn bumps(before: &str, after: &str, now: Option<&str>) -> Option<Vec<Bump>> {
     let (before, after) = (requirements(before)?, requirements(after)?);
     let now = now.and_then(requirements).unwrap_or_default();
@@ -97,7 +99,12 @@ pub fn bumps(before: &str, after: &str, now: Option<&str>) -> Option<Vec<Bump>> 
                 now: now
                     .get(key)
                     .filter(|(listed, _)| listed == name)
-                    .or_else(|| now.values().find(|(listed, _)| listed == name))
+                    .or_else(|| {
+                        now.iter()
+                            .filter(|(_, (listed, _))| listed == name)
+                            .min_by_key(|((at, _), _)| table_order(at))
+                            .map(|(_, requirement)| requirement)
+                    })
                     .map(|(_, version)| version.clone()),
             };
             Some((table_order(&key.0), bump))
@@ -211,6 +218,17 @@ mod tests {
                 now: Some("0.8.5".into()),
             }]
         );
+    }
+
+    #[test]
+    fn a_bump_main_lists_elsewhere_has_its_version_from_the_first_table() {
+        // `build-dependencies` sorts first, but `[dependencies]` stands for
+        // the crate.
+        let before = "[dev-dependencies]\nrand = \"0.8\"\n";
+        let after = "[dev-dependencies]\nrand = \"0.9\"\n";
+        let now = "[build-dependencies]\nrand = \"1.0\"\n[dependencies]\nrand = \"2.0\"\n";
+        let found = bumps(before, after, Some(now)).unwrap();
+        assert_eq!(found[0].now.as_deref(), Some("2.0"));
     }
 
     #[test]

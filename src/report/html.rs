@@ -871,15 +871,8 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
     if change.draft {
         // A change stacked on it, or its cluster, can take it ahead of
         // ready ones; the reasons below say which.
-        let later = report
-            .lanes
-            .get(&change.lane)
-            .map_or(&[][..], |lane| &lane[change.rank.min(lane.len())..]);
-        let ahead_of_ready = later
-            .iter()
-            .any(|n| report.change(*n).is_some_and(|c| !c.draft));
         why.push(
-            if ahead_of_ready {
+            if change.ahead_of_ready {
                 "a draft"
             } else {
                 "a draft, so after those ready"
@@ -887,7 +880,12 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
             .to_string(),
         );
     }
-    let in_lane = |n: &u64| report.change(*n).is_some_and(|c| c.lane == change.lane);
+    // Its lane holds every open change, reported or not.
+    let lane = report
+        .lanes
+        .get(&change.lane)
+        .map_or(&[][..], Vec::as_slice);
+    let in_lane = |n: &u64| lane.contains(n);
     let bases: Vec<u64> = report
         .stack(change.number)
         .map(|stack| stack.bases.iter().copied().filter(in_lane).collect())
@@ -908,13 +906,7 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
     let first = change
         .cluster
         .and_then(|i| report.clusters.get(i))
-        .and_then(|members| {
-            members
-                .iter()
-                .copied()
-                .filter(in_lane)
-                .min_by_key(|n| report.change(*n).map_or(usize::MAX, |c| c.rank))
-        });
+        .and_then(|members| lane.iter().copied().find(|n| members.contains(n)));
     // Unless it is a base, said already.
     if let Some(first) = first.filter(|first| *first != change.number && !bases.contains(first)) {
         why.push(format!(
