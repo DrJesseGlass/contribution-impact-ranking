@@ -133,6 +133,25 @@ pub fn text(report: &Report) -> String {
                 &format!("       overlaps {}{more}", numbered(shown)),
             );
         }
+        let repeated: Vec<String> = report
+            .repeats
+            .families()
+            .filter(|f| f.changes.contains(&change.number))
+            .map(|f| format!("{} ({} copies)", f.name(), f.copies.len()))
+            .collect();
+        if !repeated.is_empty() {
+            let more = match repeated.len().saturating_sub(8) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            line(
+                &mut out,
+                &format!(
+                    "       edits repeated code: {}{more}",
+                    repeated[..repeated.len().min(8)].join(", ")
+                ),
+            );
+        }
         for machine in &change.machines {
             *machine_tally.entry(machine).or_default() += 1;
         }
@@ -265,6 +284,40 @@ pub fn text(report: &Report) -> String {
         .collect();
     if !clusters.is_empty() {
         line(&mut out, &format!("clusters: {}", clusters.join("; ")));
+    }
+    let repeats = &report.repeats;
+    line(
+        &mut out,
+        &format!(
+            "repeated code: {} families of {} copies, among the {} items compared in {} files; \
+             one version of each would replace {} lines",
+            repeats.families().count(),
+            repeats.families().map(|f| f.copies.len()).sum::<usize>(),
+            repeats.items,
+            repeats.files,
+            repeats.replaced()
+        ),
+    );
+    for piece in repeats.pieces.iter().take(10) {
+        let families: Vec<String> = piece
+            .families
+            .iter()
+            .take(3)
+            .map(|f| format!("{} {}", f.name(), f.copies.len()))
+            .collect();
+        let more = match piece.families.len().saturating_sub(3) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        line(
+            &mut out,
+            &format!(
+                "  {}: {} lines; {}{more}",
+                piece.name,
+                piece.replaced(),
+                families.join(", ")
+            ),
+        );
     }
     out
 }

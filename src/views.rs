@@ -1380,6 +1380,7 @@ mod tests {
             series: Vec::new(),
             overlaps: Vec::new(),
             conflicts: Default::default(),
+            repeats: Default::default(),
             duplicates: Vec::new(),
             clusters,
             rank_weights: Default::default(),

@@ -48,6 +48,48 @@ pub struct Config {
     pub lanes: Lanes,
     #[serde(default)]
     pub rank: Rank,
+    #[serde(default)]
+    pub repeats: Repeats,
+}
+
+/// Repeated code: items in different files that are near-copies (see
+/// [`crate::repeats`]).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repeats {
+    /// Classes of file (`[size]`) not compared, such as examples written
+    /// to stand alone.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// The share of their sequences of 8 tokens two items must have in
+    /// common to be copies: above 0, and at most 1.
+    #[serde(default = "Repeats::default_similarity")]
+    pub similarity: f64,
+    /// Items with fewer tokens aren't compared, a sequence of 8 repeated in
+    /// one counting once: short ones, and lists such as settings, are alike
+    /// by chance. At least 8.
+    #[serde(default = "Repeats::default_min_tokens")]
+    pub min_tokens: usize,
+}
+
+impl Repeats {
+    fn default_similarity() -> f64 {
+        0.6
+    }
+
+    fn default_min_tokens() -> usize {
+        40
+    }
+}
+
+impl Default for Repeats {
+    fn default() -> Self {
+        Self {
+            skip: Vec::new(),
+            similarity: Self::default_similarity(),
+            min_tokens: Self::default_min_tokens(),
+        }
+    }
 }
 
 /// Review lanes. High risk goes to the careful lane, low risk to the fast
@@ -533,6 +575,24 @@ impl Config {
                 problems.push(problem(format!("rank.{name}"), "must be from 0 to 10"));
             }
         }
+        for (i, name) in self.repeats.skip.iter().enumerate() {
+            if !self.size.classes().any(|(class, _)| class == name) {
+                problems.push(problem(
+                    format!("repeats.skip[{i}]"),
+                    format!("`{name}` is not a class in [size]"),
+                ));
+            }
+        }
+        let similarity = self.repeats.similarity;
+        if !(similarity > 0.0 && similarity <= 1.0) {
+            problems.push(problem(
+                "repeats.similarity",
+                "must be above 0 and at most 1",
+            ));
+        }
+        if self.repeats.min_tokens < 8 {
+            problems.push(problem("repeats.min_tokens", "must be at least 8"));
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -958,7 +1018,11 @@ mod tests {
             [rank]
             votes = -1
             conflicts = nan
-            hours = 400"
+            hours = 400
+            [repeats]
+            skip = [\"tests\", \"examples\"]
+            similarity = 0
+            min_tokens = 7"
         ))
         .unwrap_err();
         assert_eq!(
@@ -977,6 +1041,9 @@ mod tests {
                 "rank.votes",
                 "rank.conflicts",
                 "rank.hours",
+                "repeats.skip[1]",
+                "repeats.similarity",
+                "repeats.min_tokens",
             ]
         );
         // Left out, they weigh nothing less than source and mark nothing.

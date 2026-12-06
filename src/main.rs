@@ -13,6 +13,7 @@ use contribution_impact_ranking::local;
 use contribution_impact_ranking::model::{Item, ItemKind};
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::project::{self, BoardRef, Sync};
+use contribution_impact_ranking::repeats;
 use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
@@ -362,6 +363,7 @@ fn build_report(
             )
         },
     )?;
+    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)?;
     let report = Report::build(&Inputs {
         repo: &repo,
         rev,
@@ -375,6 +377,7 @@ fn build_report(
         items: &items,
         numbers,
         gathered: &gathered,
+        repeats: &repeats,
     });
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
@@ -528,21 +531,26 @@ fn record_facts(
             warnings.join("\n  ")
         );
     }
+    let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
+    let scorer = Scorer::new(&config)?;
+    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)?;
     let recorded = GitFixture {
         repository: repo,
         rev: commit,
         facts: gathered.facts,
         conflicts: gathered.conflicts,
+        repeats,
     };
     recorded.save(out)?;
     println!(
         "{}: facts for {} pull requests, compared with {rev} ({}); {} conflict with it, \
-         and {} pairs with each other",
+         and {} pairs with each other; {} families of repeated code",
         out.display(),
         recorded.facts.len(),
         &recorded.rev[..12],
         recorded.conflicts.with_rev.len(),
-        recorded.conflicts.pairs.len()
+        recorded.conflicts.pairs.len(),
+        recorded.repeats.families().count()
     );
     Ok(ExitCode::SUCCESS)
 }
