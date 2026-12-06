@@ -197,15 +197,32 @@ pub(crate) fn parallel<T: Sync, R: Send>(
             .chunks(chunk)
             .map(|part| scope.spawn(move || part.iter().map(f).collect::<Result<Vec<_>>>()))
             .collect();
+        // Every worker is joined before an error is returned: the scope
+        // would panic on a worker left running that then panics, and lose
+        // the error.
+        let parts: Vec<Result<Vec<R>>> = workers
+            .into_iter()
+            .map(|worker| {
+                worker.join().unwrap_or_else(|panic| {
+                    Err(anyhow::anyhow!("a worker panicked: {}", said(&*panic)))
+                })
+            })
+            .collect();
         let mut all = Vec::with_capacity(items.len());
-        for worker in workers {
-            let part = worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("a worker panicked"))??;
-            all.extend(part);
+        for part in parts {
+            all.extend(part?);
         }
         Ok(all)
     })
+}
+
+/// What a panic said, when it said it in text.
+fn said(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 #[cfg(test)]
@@ -228,6 +245,22 @@ mod tests {
     }
 
     const ABSENT: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn parallel_returns_the_first_error_after_every_worker_ends() {
+        // The first item fails and the last panics, in another worker.
+        let items: Vec<u32> = (0..16).collect();
+        let run = |fail: bool| {
+            parallel(&items, |&n| match n {
+                0 if fail => anyhow::bail!("item 0 failed"),
+                15 => panic!("item 15 panicked"),
+                n => Ok(n),
+            })
+        };
+        assert_eq!(run(true).unwrap_err().to_string(), "item 0 failed");
+        let err = run(false).unwrap_err().to_string();
+        assert_eq!(err, "a worker panicked: item 15 panicked");
+    }
 
     #[test]
     fn changes_with_a_file_that_does_not_parse_are_listed() {

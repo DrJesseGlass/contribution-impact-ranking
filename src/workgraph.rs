@@ -42,29 +42,7 @@ pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
 
 fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
     let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
-    // Only changes sharing a commit or a patch id can be related.
-    let mut holders: HashMap<&str, BTreeSet<usize>> = HashMap::new();
-    for (i, set) in sets.iter().enumerate() {
-        for key in set.shas.iter().chain(&set.patch_ids) {
-            holders.entry(key.as_str()).or_default().insert(i);
-        }
-    }
-    let mut on: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for (b, set) in sets.iter().enumerate() {
-        let candidates: BTreeSet<usize> = set
-            .shas
-            .iter()
-            .chain(&set.patch_ids)
-            .flat_map(|key| holders[key.as_str()].iter().copied())
-            .filter(|&a| a != b)
-            .collect();
-        for a in candidates {
-            if contains(&sets[b], &sets[a]) && !contains(&sets[a], &sets[b]) {
-                on.entry(b).or_default().insert(a);
-            }
-        }
-    }
-
+    let on = stacked_on(&sets);
     on.iter()
         .map(|(&b, all_bases)| {
             // A base of another base is implied.
@@ -99,6 +77,34 @@ fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
         .collect()
 }
 
+/// For each change stacked on others, by index into `sets`, every change it
+/// is stacked on, directly or through others.
+fn stacked_on(sets: &[Commits]) -> BTreeMap<usize, BTreeSet<usize>> {
+    // Only changes sharing a commit or a patch id can be related.
+    let mut holders: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+    for (i, set) in sets.iter().enumerate() {
+        for key in set.shas.iter().chain(&set.patch_ids) {
+            holders.entry(key.as_str()).or_default().insert(i);
+        }
+    }
+    let mut on: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (b, set) in sets.iter().enumerate() {
+        let candidates: BTreeSet<usize> = set
+            .shas
+            .iter()
+            .chain(&set.patch_ids)
+            .flat_map(|key| holders[key.as_str()].iter().copied())
+            .filter(|&a| a != b)
+            .collect();
+        for a in candidates {
+            if contains(&sets[b], &sets[a]) && !contains(&sets[a], &sets[b]) {
+                on.entry(b).or_default().insert(a);
+            }
+        }
+    }
+    on
+}
+
 /// Series: groups of changes connected by stacking, each in number order,
 /// ordered by their first change.
 pub fn series(stacks: &[Stack]) -> Vec<Vec<u64>> {
@@ -130,6 +136,10 @@ pub struct Overlap {
 /// Changes that share commits are not compared: the same commits merge
 /// cleanly, so the items they share predict no conflict. A stack is
 /// reported by [`stacks`], and other shared commits by [`duplicates`].
+/// Two changes stacked on one base share its commits too, so they aren't
+/// compared either, though their own work may overlap: that needs the
+/// items of each one's own commits, which facts don't keep. Candle has no
+/// base with two changes stacked on it.
 pub fn overlaps(facts: &[Facts]) -> Vec<Overlap> {
     let mut by_item: BTreeMap<FileItem, BTreeSet<usize>> = BTreeMap::new();
     for (i, change) in facts.iter().enumerate() {
@@ -190,7 +200,8 @@ pub struct Work<'a> {
 pub enum Evidence {
     /// Both hold this many of the same commits, by SHA or patch id, and
     /// neither is stacked on the other: the same work submitted twice, or
-    /// two changes built on the same unmerged commits.
+    /// two changes built on the same unmerged commits. Commits of an open
+    /// change both are stacked on don't count: they are its work.
     SharedCommits(usize),
     /// Both say they close this issue.
     Closes(ItemRef),
@@ -270,12 +281,24 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
     }
 
     let mut evidence: BTreeMap<(usize, usize), Vec<Evidence>> = BTreeMap::new();
+    let on = stacked_on(&sets);
+    let no_bases = BTreeSet::new();
+    let bases = |i: usize| on.get(&i).unwrap_or(&no_bases);
     for ((a, b), _) in pairs(&by_commit) {
-        let shared = sets[a].commits.iter().filter(|c| sets[b].has(c)).count();
-        evidence
-            .entry((a, b))
-            .or_default()
-            .push(Evidence::SharedCommits(shared));
+        // Two changes stacked on the same base hold its commits, which are
+        // that base's work, not a copy of each other's.
+        let common: Vec<usize> = bases(a).intersection(bases(b)).copied().collect();
+        let shared = sets[a]
+            .commits
+            .iter()
+            .filter(|c| sets[b].has(c) && !common.iter().any(|&base| sets[base].has(c)))
+            .count();
+        if shared > 0 {
+            evidence
+                .entry((a, b))
+                .or_default()
+                .push(Evidence::SharedCommits(shared));
+        }
     }
     for (pair, issues) in pairs(&by_issue) {
         let found = issues
@@ -365,12 +388,13 @@ fn file_item(path: &str, item: &str) -> FileItem {
     }
 }
 
-/// The items a change changes, each once.
+/// The items a change changes, each once, in a file at the path it has on
+/// the base: a renamed file's items are where a change that edits it in
+/// place has them.
 fn changed_items(facts: &Facts) -> impl Iterator<Item = FileItem> + '_ {
     facts.files.iter().flat_map(|file| {
-        file.items
-            .iter()
-            .map(move |item| file_item(&file.path, item))
+        let path = file.old_path.as_ref().unwrap_or(&file.path);
+        file.items.iter().map(move |item| file_item(path, item))
     })
 }
 
@@ -764,6 +788,46 @@ mod tests {
             [Overlap {
                 pair: (1, 2),
                 items: vec![at("ops.rs", "g")],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_renamed_file_overlaps_at_its_old_path() {
+        let mut moved = touching(4, "new.rs", &["f"], &[]);
+        moved.files[0].old_path = Some("old.rs".into());
+        let facts = [moved, touching(5, "old.rs", &["f"], &[])];
+        assert_eq!(
+            overlaps(&facts),
+            [Overlap {
+                pair: (4, 5),
+                items: vec![at("old.rs", "f")],
+            }]
+        );
+    }
+
+    #[test]
+    fn changes_stacked_on_one_base_are_not_copies_of_each_other() {
+        // #2, #3 and #4 are each stacked on #1, so each holds its commits.
+        let base = vec![commit("a1", Some("p1")), commit("a2", Some("p2"))];
+        let on_base = |number, own: Vec<CommitFacts>| {
+            change(number, base.iter().cloned().chain(own).collect())
+        };
+        let facts = [
+            change(1, base.clone()),
+            on_base(2, vec![commit("b", Some("pb")), commit("x", Some("px"))]),
+            on_base(3, vec![commit("c", Some("pc"))]),
+            // And #4 holds #2's `b` too, rebased.
+            on_base(4, vec![commit("b2", Some("pb")), commit("d", Some("pd"))]),
+        ];
+        let found = stacks(&facts);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|stack| stack.bases == [1]), "{found:?}");
+        assert_eq!(
+            duplicates(&works(&facts, &["a", "b", "c", "d"])),
+            [Duplicate {
+                pair: (2, 4),
+                evidence: vec![Evidence::SharedCommits(1)],
             }]
         );
     }

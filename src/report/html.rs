@@ -853,8 +853,9 @@ fn rate(per_hour: f64) -> String {
 }
 
 /// Why a change is at its place in its lane: its score and the factors it
-/// multiplies, and the rules that move it, after its bases and with its
-/// duplicates.
+/// multiplies, and the rules that move it: after its bases, before the
+/// changes stacked on it, and with its duplicates. Drafts go after ready
+/// changes unless one of those rules takes them ahead.
 fn why_place(report: &Report, change: &ChangeReport) -> String {
     let mut why = vec![format!(
         "score {}: {}",
@@ -868,7 +869,23 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
         ));
     }
     if change.draft {
-        why.push("a draft, so after those ready".to_string());
+        // A change stacked on it, or its cluster, can take it ahead of
+        // ready ones; the reasons below say which.
+        let later = report
+            .lanes
+            .get(&change.lane)
+            .map_or(&[][..], |lane| &lane[change.rank.min(lane.len())..]);
+        let ahead_of_ready = later
+            .iter()
+            .any(|n| report.change(*n).is_some_and(|c| !c.draft));
+        why.push(
+            if ahead_of_ready {
+                "a draft"
+            } else {
+                "a draft, so after those ready"
+            }
+            .to_string(),
+        );
     }
     let in_lane = |n: &u64| report.change(*n).is_some_and(|c| c.lane == change.lane);
     let bases: Vec<u64> = report
@@ -881,6 +898,11 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
             links(&bases),
             plural(bases.len())
         ));
+    }
+    // Its place can come from them: a change's bases come before it.
+    let heads: Vec<u64> = change.base_of.iter().copied().filter(in_lane).collect();
+    if !heads.is_empty() {
+        why.push(format!("before {}, stacked on it", links(&heads)));
     }
     // A cluster's members follow the first of them in the lane.
     let first = change
@@ -1292,7 +1314,7 @@ fn issues(out: &mut String, report: &Report) {
                 ""
             };
             let mut notes = vec![
-                size_note(change),
+                size_note(report, change),
                 format!(
                     "{} lane, {} of {}",
                     change.lane.name(),
@@ -1338,7 +1360,8 @@ fn issues(out: &mut String, report: &Report) {
 /// `21 lines, 3 min`, its effective size and review time; with its lines
 /// as changed and by class when some count for less than source, as
 /// vendored kernels do: `0 lines, 1 min (+322 -232: generated 554 at 0)`.
-fn size_note(change: &ChangeReport) -> String {
+/// A stacked change's are those of its own commits, as its size is.
+fn size_note(report: &Report, change: &ChangeReport) -> String {
     let at_least = if change.partial { "at least " } else { "" };
     let note = format!(
         "{at_least}{:.0} lines, {}",
@@ -1353,10 +1376,14 @@ fn size_note(change: &ChangeReport) -> String {
     {
         return note;
     }
+    let (additions, deletions, own) = match report.stack(change.number) {
+        Some(stack) if change.own_commits => {
+            (stack.additions, stack.deletions, " in its own commits")
+        }
+        _ => (change.additions, change.deletions, ""),
+    };
     format!(
-        "{note} (+{} -{}: {})",
-        change.additions,
-        change.deletions,
+        "{note} (+{additions} -{deletions}{own}: {})",
         esc(&describe_classes(&change.size))
     )
 }
@@ -1557,7 +1584,7 @@ fn bump_rows(out: &mut String, report: &Report, bumped: &Bumped, named: bool) {
                 )
             ),
             what.join(""),
-            size_note(change)
+            size_note(report, change)
         );
     }
 }

@@ -669,7 +669,7 @@ impl WorkClone {
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 8;
+pub const FACTS_VERSION: i64 = 9;
 
 /// `git log -z --format=%x01%H %P --numstat`: each commit's header, then
 /// `added<TAB>deleted<TAB>path` per file, every field ending in a NUL. A

@@ -13,7 +13,7 @@ use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::repo::Tree;
-use contribution_impact_ranking::report::{self, Inputs, Report, TopicCount};
+use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
 use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
@@ -1744,6 +1744,88 @@ fn adding_an_end_point_and_editing_others_is_a_reason_to_split() {
         "<span class=\"tally\" data-all=\"{}\"",
         split.len()
     )));
+}
+
+#[test]
+fn the_text_spells_names_from_the_source_in_ascii() {
+    // A path or a name past ASCII, in a field the text prints.
+    let (mut report, _) = views();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3668)
+        .unwrap();
+    change.bumps.push(BumpReport {
+        name: "caf\u{e9}".into(),
+        from: "1".into(),
+        to: "2".into(),
+        now: None,
+        manifests: vec!["d\u{e9}j\u{e0}/Cargo.toml".into()],
+    });
+    let text = report::text(&report);
+    assert!(text.is_ascii());
+    assert!(text.contains("caf? 1 to 2 in d?j?/Cargo.toml"), "{text}");
+}
+
+#[test]
+fn a_stacked_changes_lines_are_those_of_its_own_commits() {
+    // #3668 is stacked on four others; as one that bumps a dependency, the
+    // dependencies tab gives its size and lines.
+    let (mut report, views) = views();
+    let stack = report.stack(3668).unwrap().clone();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3668)
+        .unwrap();
+    assert!(change.own_commits);
+    assert_ne!(change.additions, stack.additions);
+    change.bumps.push(BumpReport {
+        name: "rand".into(),
+        from: "0.8".into(),
+        to: "0.9".into(),
+        now: None,
+        manifests: vec!["Cargo.toml".into()],
+    });
+    report.bumped.push(Bumped {
+        name: "rand".into(),
+        changes: vec![3668],
+        conflicts: Vec::new(),
+    });
+    let html = report::html(&report, &views).unwrap();
+    let lines = format!(
+        "(+{} -{} in its own commits: ",
+        stack.additions, stack.deletions
+    );
+    assert!(html.contains(&lines), "{lines}");
+}
+
+#[test]
+fn a_draft_says_after_those_ready_only_when_it_is() {
+    let (mut report, views) = views();
+    // A base of #3668 in its lane comes before it, and says so.
+    let lane = report.change(3668).unwrap().lane;
+    let base = [3664, 3665, 3666, 3667]
+        .into_iter()
+        .find(|n| report.change(*n).unwrap().lane == lane)
+        .unwrap();
+    // As a draft, #3668 still takes it ahead of the ready ones after it;
+    // and a draft last in its lane is after every ready one.
+    let last = *report.lanes[&lane].last().unwrap();
+    assert!(!report.change(3668).unwrap().draft);
+    for change in report.changes.iter_mut() {
+        if change.number == base || change.number == last {
+            change.draft = true;
+        }
+    }
+    let html = report::html(&report, &views).unwrap();
+    let base_row = row(&html, base);
+    assert!(
+        base_row.contains(&format!("; a draft; before {}, stacked on it", link(3668))),
+        "{base_row}"
+    );
+    assert!(!base_row.contains("after those ready"), "{base_row}");
+    assert!(row(&html, last).contains("; a draft, so after those ready"));
 }
 
 #[test]

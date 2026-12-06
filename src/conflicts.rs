@@ -8,10 +8,13 @@
 //! merge cleanly and change a file in common there is merged together, with
 //! the revision as their base. The files are those each changes merged
 //! onto the revision, not on its own base: a file the revision renamed
-//! since one change branched is at its new path. Pairs that share commits (stacks, copies) aren't
-//! merged, since their shared commits merge cleanly. The results are cached
-//! in the snapshot by revision and heads, so only a new revision or head
-//! is merged again.
+//! since one change branched is at its new path. Pairs that share commits
+//! (stacks, copies) aren't merged: with the revision as their base, a
+//! change would conflict with its base wherever it edits the lines the base
+//! adds, which merging the base first settles. Two changes stacked on one
+//! base aren't merged either, so a conflict between their own work isn't
+//! found; Candle has no such pair. The results are cached in the snapshot
+//! by revision and heads, so only a new revision or head is merged again.
 
 use std::collections::{BTreeSet, HashMap};
 

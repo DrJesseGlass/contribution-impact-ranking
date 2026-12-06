@@ -16,7 +16,7 @@ use anyhow::{Result, bail};
 use globset::GlobMatcher;
 use regex::Regex;
 
-use crate::config::{self, Config, EndpointMatcher, MatchMode, TypeRule, any_match};
+use crate::config::{self, Config, EndpointMatcher, MatchMode, TypeRule, matches_within};
 use crate::model::{ChangedFile, FileStatus, Item};
 use crate::repo::{Facts, Tree};
 
@@ -197,7 +197,7 @@ impl Classifier {
             }
             for (i, machine) in self.machines.iter().enumerate() {
                 let mut paths = std::iter::once(&file.path).chain(&file.old_path);
-                if paths.any(|path| config::matches_within(&machine.paths, path)) {
+                if paths.any(|path| matches_within(&machine.paths, path)) {
                     found.insert(i);
                 }
             }
@@ -340,8 +340,8 @@ impl Classifier {
             config::FileStatus::New => is_new_path(file.status),
             config::FileStatus::Existing => !is_new_path(file.status),
         };
-        let in_paths = |file: &ChangedFile| any_match(&rule.paths, &file.path) && status(file);
-        let allowed = |file: &ChangedFile| any_match(&rule.allow_edits, &file.path);
+        let in_paths = |file: &ChangedFile| matches_within(&rule.paths, &file.path) && status(file);
+        let allowed = |file: &ChangedFile| matches_within(&rule.allow_edits, &file.path);
         let paths_hold = match rule.mode {
             None => true,
             Some(MatchMode::Any) => files.iter().any(in_paths),
@@ -455,6 +455,10 @@ mod tests {
     "#;
 
     fn classifier() -> Classifier {
+        classifier_of(CONFIG)
+    }
+
+    fn classifier_of(config: &str) -> Classifier {
         let tree = Tree::from_files([
             "README.md",
             "core/src/backprop.rs",
@@ -464,7 +468,7 @@ mod tests {
             "models/mod.rs",
             "models/whisper/mod.rs",
         ]);
-        Classifier::new(&Config::parse(CONFIG).unwrap(), tree).unwrap()
+        Classifier::new(&Config::parse(config).unwrap(), tree).unwrap()
     }
 
     fn change(title: &str, files: &[(&str, FileStatus)]) -> Item {
@@ -556,6 +560,24 @@ mod tests {
         );
         let edits: Vec<_> = c.reach.touching("models", Touch::Edits).collect();
         assert_eq!(edits, ["models/whisper"]);
+    }
+
+    #[test]
+    fn a_type_pattern_naming_a_directory_holds_its_files() {
+        // As every other pattern does: `paths` and `allow_edits` name
+        // directories here.
+        let config = format!(
+            "{CONFIG}\n[[types.cpu]]\nmatch = \"all\"\n\
+             paths = [\"core/src/cpu_backend\"]\nallow_edits = [\"models\"]\n"
+        );
+        let c = classifier_of(&config).classify(&change(
+            "Tune the CPU",
+            &[
+                ("core/src/cpu_backend/mod.rs", Modified),
+                ("models/llama.rs", Modified),
+            ],
+        ));
+        assert!(c.has("cpu"), "{c:?}");
     }
 
     #[test]
