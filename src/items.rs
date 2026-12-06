@@ -19,7 +19,8 @@
 //! each add a `mod tests` block are not the same work.
 //!
 //! For finding repeated code, [`units`] gives each item outside tests with
-//! its tokens, the names that vary between copies replaced.
+//! its tokens, the names that vary between copies replaced, and the modules
+//! declared in other files, so that a test module's file is known too.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -51,6 +52,26 @@ pub struct Unit {
     pub tokens: Vec<String>,
 }
 
+/// A module a file declares, `mod name;`, whose code is in another file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    /// The inline modules it is declared in, outermost first.
+    pub within: Vec<String>,
+    pub name: String,
+    /// Its `#[path = ".."]`, if it has one.
+    pub path: Option<String>,
+    /// Declared as a test module (`#[cfg(test)] mod tests;`), or in one.
+    pub test: bool,
+}
+
+/// What [`units`] reads in a file: its items outside tests, and the
+/// modules it declares in other files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Units {
+    pub items: Vec<Unit>,
+    pub modules: Vec<Module>,
+}
+
 /// The items of a Rust source file, or `None` if it doesn't parse.
 pub fn items(source: &str) -> Option<Vec<ItemSpan>> {
     parsed(source, |found, out: &mut Vec<ItemSpan>| {
@@ -64,10 +85,19 @@ pub fn items(source: &str) -> Option<Vec<ItemSpan>> {
 }
 
 /// The items of a Rust source file outside tests (a `#[cfg(test)]` module
-/// or a `#[test]` function) that have code, with their tokens, or `None`
-/// if it doesn't parse. A trait's method without a default body has none.
-pub fn units(source: &str) -> Option<Vec<Unit>> {
-    parsed(source, |found, out: &mut Vec<Unit>| {
+/// or a `#[test]` function) that have code, with their tokens, and the
+/// modules it declares in other files, or `None` if it doesn't parse. A
+/// trait's method without a default body has no code.
+pub fn units(source: &str) -> Option<Units> {
+    let mut modules = Vec::new();
+    let items = parsed(source, |found, out: &mut Vec<Unit>| {
+        if let Some(module) = found.module {
+            modules.push(Module {
+                test: found.test,
+                ..module
+            });
+            return;
+        }
         let Some(code) = found.code else {
             return;
         };
@@ -82,7 +112,8 @@ pub fn units(source: &str) -> Option<Vec<Unit>> {
             end: span.end().line,
             tokens: normalized(code.to_token_stream()),
         });
-    })
+    })?;
+    Some(Units { items, modules })
 }
 
 fn parsed<T>(source: &str, mut keep: impl FnMut(Found, &mut Vec<T>)) -> Option<Vec<T>> {
@@ -103,9 +134,9 @@ fn parsed<T>(source: &str, mut keep: impl FnMut(Found, &mut Vec<T>)) -> Option<V
 /// comments), each group's delimiters as tokens of their own, literals as
 /// `L`, and the names of variables, fields and parameters as `I`. Kept are
 /// keywords and primitive types, type names (UpperCamelCase, by Rust's
-/// naming convention), and the names of what is called: before `(`, `!` or
-/// `::`, or after `::`. Those say what the code does; the rest is what a
-/// copy renames.
+/// naming convention), and the names of what is called: before `(` or
+/// `::`, before `!` and a group (a macro, not `!=`), or after `::`. Those
+/// say what the code does; the rest is what a copy renames.
 pub fn normalized(tokens: TokenStream) -> Vec<String> {
     let mut flat = Vec::new();
     flatten(tokens, &mut flat);
@@ -116,16 +147,12 @@ pub fn normalized(tokens: TokenStream) -> Vec<String> {
     (0..flat.len())
         .map(|i| {
             let (token, ident) = &flat[i];
-            let called = matches!(text(i + 1), "(" | "!")
+            let called = text(i + 1) == "("
+                || (text(i + 1) == "!" && matches!(text(i + 2), "(" | "[" | "{"))
                 || (text(i + 1) == ":" && text(i + 2) == ":")
                 || (i >= 2 && text(i - 1) == ":" && text(i - 2) == ":");
-            if !ident {
-                if token.starts_with(|c: char| c.is_ascii_digit() || c == '"' || c == '\'') {
-                    "L".to_string()
-                } else {
-                    token.clone()
-                }
-            } else if called
+            if !ident
+                || called
                 || KEYWORDS.contains(&token.as_str())
                 || PRIMITIVES.contains(&token.as_str())
                 || token.starts_with(|c: char| c.is_ascii_uppercase())
@@ -138,7 +165,8 @@ pub fn normalized(tokens: TokenStream) -> Vec<String> {
         .collect()
 }
 
-/// Each token, and whether it is a name, skipping attributes.
+/// Each token, and whether it is a name, skipping attributes; a literal of
+/// any kind (`1.0`, `"a"`, `b'a'`, `r#"a"#`) is `L`.
 fn flatten(tokens: TokenStream, out: &mut Vec<(String, bool)>) {
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
@@ -172,7 +200,7 @@ fn flatten(tokens: TokenStream, out: &mut Vec<(String, bool)>) {
             }
             TokenTree::Ident(ident) => out.push((ident.to_string(), true)),
             TokenTree::Punct(p) => out.push((p.as_char().to_string(), false)),
-            TokenTree::Literal(l) => out.push((l.to_string(), false)),
+            TokenTree::Literal(_) => out.push(("L".to_string(), false)),
         }
     }
 }
@@ -187,14 +215,58 @@ struct Found<'a> {
     code: Option<&'a dyn ToTokens>,
     /// In a `#[cfg(test)]` module, or a `#[test]` function.
     test: bool,
+    /// A module declared here whose code is in another file.
+    module: Option<Module>,
 }
 
-/// `#[test]` or `#[cfg(test)]`.
+/// A test, `#[test]` or another crate's (`#[tokio::test]`), or under a
+/// `cfg` that holds only in tests: `#[cfg(test)]`, `#[cfg(all(test, ..))]`.
 fn is_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("test")
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "test")
             || matches!(&attr.meta, syn::Meta::List(list)
-                if list.path.is_ident("cfg") && list.tokens.to_string() == "test")
+                if list.path.is_ident("cfg") && only_in_tests(list.tokens.clone()))
+    })
+}
+
+/// Whether a `cfg` predicate holds only in tests: `test`, or `all(..)` of
+/// one that does.
+fn only_in_tests(predicate: TokenStream) -> bool {
+    let tokens: Vec<TokenTree> = predicate.into_iter().collect();
+    match tokens.as_slice() {
+        [TokenTree::Ident(name)] => name == "test",
+        [TokenTree::Ident(name), TokenTree::Group(args)]
+            if name == "all" && args.delimiter() == Delimiter::Parenthesis =>
+        {
+            let mut parts = vec![Vec::new()];
+            for token in args.stream() {
+                match token {
+                    TokenTree::Punct(p) if p.as_char() == ',' => parts.push(Vec::new()),
+                    token => parts.last_mut().unwrap().push(token),
+                }
+            }
+            parts
+                .into_iter()
+                .any(|part| only_in_tests(part.into_iter().collect()))
+        }
+        _ => false,
+    }
+}
+
+/// The file a module's `#[path = ".."]` names.
+fn path_attr(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| match &attr.meta {
+        syn::Meta::NameValue(pair) if pair.path.is_ident("path") => match &pair.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(path),
+                ..
+            }) => Some(path.value()),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
@@ -222,6 +294,7 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
             node,
             code,
             test: test || is_test(attrs),
+            module: None,
         });
     };
     match item {
@@ -241,7 +314,23 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
             push(name, None, m, Some(m), &m.attrs);
         }
         Item::Mod(m) => match &m.content {
-            None => push(format!("mod {}", m.ident), None, m, None, &m.attrs),
+            None => found(Found {
+                path: format!("{prefix}mod {}", m.ident),
+                owner: format!("mod {}", m.ident),
+                node: m,
+                code: None,
+                test: test || is_test(&m.attrs),
+                module: Some(Module {
+                    within: prefix
+                        .split("::")
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                    name: m.ident.to_string(),
+                    path: path_attr(&m.attrs),
+                    test: false,
+                }),
+            }),
             Some((_, children)) => {
                 let inner = format!("{prefix}{}::", m.ident);
                 let test = test || is_test(&m.attrs);
@@ -271,10 +360,12 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     node: member,
                     code: Some(code),
                     test: test || is_test(attrs),
+                    module: None,
                 });
             }
         }
         Item::Trait(t) => {
+            let test = test || is_test(&t.attrs);
             for member in &t.items {
                 let (name, code, attrs): (String, Option<&dyn ToTokens>, _) = match member {
                     TraitItem::Fn(f) => (
@@ -287,10 +378,18 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     TraitItem::Macro(m) => (call_name(&m.mac), Some(m), &m.attrs),
                     _ => continue,
                 };
-                push(name, Some(&t.ident.to_string()), member, code, attrs);
+                found(Found {
+                    path: format!("{prefix}{}::{name}", t.ident),
+                    owner: t.ident.to_string(),
+                    node: member,
+                    code,
+                    test: test || is_test(attrs),
+                    module: None,
+                });
             }
         }
         Item::ForeignMod(f) => {
+            let test = test || is_test(&f.attrs);
             for member in &f.items {
                 let (name, attrs) = match member {
                     syn::ForeignItem::Fn(f) => (f.sig.ident.to_string(), &f.attrs),
@@ -299,7 +398,14 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     _ => continue,
                 };
                 // Declarations, with no code.
-                push(name, None, member, None, attrs);
+                found(Found {
+                    path: format!("{prefix}{name}"),
+                    owner: name,
+                    node: member,
+                    code: None,
+                    test: test || is_test(attrs),
+                    module: None,
+                });
             }
         }
         // Imports, and what syn keeps as raw tokens.
@@ -549,8 +655,32 @@ impl Fixture {
 mod inner {
     pub struct Block;
 }
+#[cfg(test)]
+trait Fixture {
+    fn make() {}
+}
+#[cfg(all(test, feature = \"cuda\"))]
+mod cuda_tests {
+    fn helper() {}
+}
+#[tokio::test]
+async fn runs() {}
+#[cfg(not(test))]
+fn real() {}
+#[cfg(any(test, feature = \"cuda\"))]
+fn maybe() {}
+#[cfg(test)]
+mod tests_file;
+mod layers;
+mod nested {
+    #[path = \"x/y.rs\"]
+    mod z;
+}
 ";
-        let units = units(source).unwrap();
+        let Units {
+            items: units,
+            modules,
+        } = units(source).unwrap();
         let named: Vec<(&str, &str)> = units
             .iter()
             .map(|u| (u.path.as_str(), u.owner.as_str()))
@@ -563,6 +693,23 @@ mod inner {
                 ("<RmsNorm as Module>::forward", "RmsNorm"),
                 ("Cache::mask", "Cache"),
                 ("inner::Block", "Block"),
+                ("real", "real"),
+                ("maybe", "maybe"),
+            ]
+        );
+        // The modules declared in other files, and whether they're tests.
+        let module = |within: &[&str], name: &str, path: Option<&str>, test| Module {
+            within: within.iter().map(|s| s.to_string()).collect(),
+            name: name.to_string(),
+            path: path.map(String::from),
+            test,
+        };
+        assert_eq!(
+            modules,
+            [
+                module(&[], "tests_file", None, true),
+                module(&[], "layers", None, false),
+                module(&["nested"], "z", Some("x/y.rs"), false),
             ]
         );
         // A method by its body, a type whole.
@@ -578,7 +725,7 @@ mod inner {
 
     #[test]
     fn tokens_keep_what_code_does_and_replace_what_a_copy_renames() {
-        let tokens = |source: &str| units(source).unwrap().remove(0).tokens.join(" ");
+        let tokens = |source: &str| units(source).unwrap().items.remove(0).tokens.join(" ");
         let one = tokens(
             "/// Applies the rotation.
 #[inline]
@@ -616,6 +763,11 @@ fn apply(&self, xs: &Tensor, offset: usize) -> Result<Tensor> {
             tokens("#[derive(Debug)]\npub struct Rope { sin: Tensor, cos: Tensor }"),
             "pub struct Rope { I : Tensor , I : Tensor }"
         );
+        // `!=` isn't a macro's `!`, and every kind of literal is `L`.
+        assert_eq!(
+            tokens("fn f() { if offset != 0 { load(b\"w\", r#\"k\"#, b'x', 1e-6) } }"),
+            "{ if I ! = L { load ( L , L , L , L ) } }"
+        );
     }
 
     #[test]
@@ -628,7 +780,7 @@ extern \"C\" {
     fn launch(n: usize);
 }
 ";
-        let units = units(source).unwrap();
+        let units = units(source).unwrap().items;
         let paths: Vec<&str> = units.iter().map(|u| u.path.as_str()).collect();
         assert_eq!(paths, ["Module::name"]);
         // Every one is still an item, for diffs.

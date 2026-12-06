@@ -4,7 +4,10 @@
 //! Each file at the revision is parsed into items ([`items::units`]), and
 //! each item of at least `min_tokens` tokens is compared with the items of
 //! other files, a sequence repeated within an item counting once: a list of
-//! settings, `name: number` over and over, is short. Two are copies when they share at least `similarity` of
+//! settings, `name: number` over and over, is short. Tests aren't compared:
+//! not the items of a test module, nor the files of a test module declared
+//! in another file (`#[cfg(test)] mod tests;`), nor what those declare.
+//! Two are copies when they share at least `similarity` of
 //! their sequences of [`SEQUENCE`] tokens (the Jaccard similarity of the
 //! two sets), the names a copy renames replaced ([`items::normalized`]).
 //! Copies joined by similarity are a family, and families are grouped by
@@ -18,7 +21,7 @@
 //! `n - ceil(t * n) + 1` of each one's `n`, so only those are indexed. It
 //! finds every pair a comparison of all of them would, and compares few.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use anyhow::Result;
@@ -26,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::Classifier;
 use crate::config;
-use crate::items::{self, Unit};
+use crate::items::{self, Module, Unit, Units};
 use crate::local::parallel;
 use crate::repo::{Facts, WorkClone};
 use crate::scores::Scorer;
@@ -47,6 +50,10 @@ pub struct Repeats {
     pub items: usize,
     /// The most lines one version would replace first.
     pub pieces: Vec<Piece>,
+    /// Why the code couldn't be read, if it couldn't: the report goes on
+    /// without the map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Families whose items belong to one type, or one free function's.
@@ -190,6 +197,16 @@ impl Repeats {
     }
 }
 
+impl Repeats {
+    /// No map, for this reason.
+    pub fn failed(error: String) -> Repeats {
+        Repeats {
+            error: Some(error),
+            ..Default::default()
+        }
+    }
+}
+
 /// The repeated code at `rev`, a commit in `work` whose tree the
 /// classifier has: in the files a parser reads, outside the classes of
 /// file `settings.skip` names.
@@ -204,7 +221,11 @@ pub fn read(
         .tree()
         .entries()
         .filter(|path| parser(path).is_some())
-        .filter(|path| !settings.skip.iter().any(|s| s == scorer.class_of(path).0))
+        .filter(|path| {
+            !scorer
+                .classes_of(path)
+                .any(|class| settings.skip.iter().any(|s| s == class))
+        })
         .collect();
     let blobs = work.files(rev, &paths)?;
     let files: Vec<(String, String)> = paths
@@ -224,12 +245,94 @@ pub fn read(
     })
 }
 
-/// Reads a file's items with their tokens, or `None` if it doesn't parse.
-type Parser = fn(&str) -> Option<Vec<Unit>>;
+/// Reads a file's items with their tokens, and the modules it declares in
+/// other files, or `None` if it doesn't parse.
+type Parser = fn(&str) -> Option<Units>;
 
 /// The parser for a file, by its extension.
 fn parser(path: &str) -> Option<Parser> {
     path.ends_with(".rs").then_some(items::units)
+}
+
+/// The files of test modules declared in `files`, and of the modules
+/// those declare, and so on.
+fn test_files<'a>(
+    files: &'a [(String, String)],
+    parsed: &[Option<Option<Units>>],
+) -> HashSet<&'a str> {
+    let index: HashMap<&str, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| (path.as_str(), i))
+        .collect();
+    let modules = |i: usize| match &parsed[i] {
+        Some(Some(units)) => units.modules.as_slice(),
+        _ => &[],
+    };
+    let mut declared: Vec<String> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (path, _))| {
+            modules(i)
+                .iter()
+                .filter(|m| m.test)
+                .flat_map(move |m| module_files(path, m))
+        })
+        .collect();
+    let mut tests = HashSet::new();
+    let mut next = Vec::new();
+    loop {
+        for path in declared.drain(..) {
+            if let Some(&i) = index.get(path.as_str())
+                && tests.insert(files[i].0.as_str())
+            {
+                next.push(i);
+            }
+        }
+        let Some(i) = next.pop() else {
+            return tests;
+        };
+        declared.extend(modules(i).iter().flat_map(|m| module_files(&files[i].0, m)));
+    }
+}
+
+/// The files a module declared in `file` may be in, as Rust finds them:
+/// `name.rs` or `name/mod.rs` in the directory of `file`'s modules (its own
+/// for `mod.rs`, `lib.rs` and `main.rs`, else one named for it), within the
+/// inline modules it is declared in; or its `#[path]`, from `file`'s
+/// directory, or from that of its modules if declared in an inline one.
+fn module_files(file: &str, module: &Module) -> Vec<String> {
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+    let mut base: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    if module.path.is_none() || !module.within.is_empty() {
+        if !matches!(name, "mod.rs" | "lib.rs" | "main.rs") {
+            base.push(name.strip_suffix(".rs").unwrap_or(name));
+        }
+        base.extend(module.within.iter().map(String::as_str));
+    }
+    let candidates = match &module.path {
+        Some(path) => vec![path.clone()],
+        None => vec![
+            format!("{}.rs", module.name),
+            format!("{}/mod.rs", module.name),
+        ],
+    };
+    candidates
+        .iter()
+        .map(|candidate| {
+            let mut parts = base.clone();
+            for part in candidate.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    part => parts.push(part),
+                }
+            }
+            parts.join("/")
+        })
+        .collect()
 }
 
 /// The repeated code in `files`, `(path, source)`; `endpoint` gives the
@@ -244,6 +347,7 @@ pub fn find(
     let parsed = parallel(files, |(path, source)| {
         Ok(parser(path).map(|parse| parse(source)))
     })?;
+    let tests = test_files(files, &parsed);
     let mut read = 0;
     let mut unparsed = Vec::new();
     // Each item compared, with the file it is in, and its sequences.
@@ -252,11 +356,14 @@ pub fn find(
     // As many sequences as `min_tokens` tokens make, none repeated.
     let least = settings.min_tokens.max(SEQUENCE) + 1 - SEQUENCE;
     for (i, units_of) in parsed.into_iter().enumerate() {
+        if tests.contains(files[i].0.as_str()) {
+            continue;
+        }
         match units_of {
             None => continue,
             Some(None) => unparsed.push(files[i].0.clone()),
             Some(Some(found)) => {
-                for unit in found {
+                for unit in found.items {
                     let set = sequences(&unit.tokens);
                     if set.len() >= least {
                         units.push((i, unit));
@@ -303,7 +410,7 @@ pub fn find(
                     start: unit.start,
                     end: unit.end,
                     tokens: unit.tokens.len(),
-                    similarity: (best[i] * 100.0).round() / 100.0,
+                    similarity: rounded(best[i]),
                     endpoint: endpoint(path),
                 }
             })
@@ -334,6 +441,7 @@ pub fn find(
         unparsed,
         items: units.len(),
         pieces,
+        error: None,
     })
 }
 
@@ -352,6 +460,16 @@ fn sequences(tokens: &[String]) -> Vec<u64> {
     hashes
 }
 
+/// A similarity to the hundredth, as copies show it, but 1 only if the
+/// sequences are the same.
+fn rounded(similarity: f64) -> f64 {
+    if similarity < 1.0 {
+        ((similarity * 100.0).round() / 100.0).min(0.99)
+    } else {
+        1.0
+    }
+}
+
 /// Each pair of sets, by index, lower first, whose Jaccard similarity is
 /// at least `threshold`, with it. Sets are sorted and distinct.
 fn similar_pairs(sets: &[Vec<u64>], threshold: f64) -> Vec<(usize, usize, f64)> {
@@ -367,7 +485,11 @@ fn similar_pairs(sets: &[Vec<u64>], threshold: f64) -> Vec<(usize, usize, f64)> 
         let mut rarest = set.clone();
         rarest.sort_by_key(|h| (frequency[h], *h));
         let n = set.len();
-        let prefix = n + 1 - ((threshold * n as f64).ceil() as usize).clamp(1, n.max(1));
+        // A product that is whole can come out a little over (0.55 x 100
+        // is 55.000000000000014), and rounded up it would make the prefix
+        // one too short.
+        let least = (threshold * n as f64 - 1e-9).ceil() as usize;
+        let prefix = n + 1 - least.clamp(1, n.max(1));
         for &h in rarest.iter().take(prefix) {
             index.entry(h).or_default().push(i);
         }
@@ -489,6 +611,11 @@ mod tests {
             assert!(all.len() >= 5, "{threshold}: only {} pairs", all.len());
             assert_eq!(found, all, "at {threshold}");
         }
+        // Alike by just the threshold, whose product with the size comes
+        // out over 55: 55 of 100, the 45 only the larger has its rarest.
+        let large: Vec<u64> = (0..100).collect();
+        let small: Vec<u64> = (45..100).collect();
+        assert_eq!(similar_pairs(&[large, small], 0.55), [(0, 1, 0.55)]);
     }
 
     fn rope(name: &str, theta: &str, xs: &str, extra: &str) -> String {
@@ -699,8 +826,9 @@ fn mask_b(n: usize, device: &Device) -> Result<Tensor> {
         write(&root, "models/a.rs", &rotate_half("xs"));
         write(&root, "models/b.rs", &rotate_half("q"));
         write(&root, "nn/rotary.rs", &rotate_half("x"));
-        // A test's copy is skipped, and a file no parser reads isn't read.
-        write(&root, "tests/rope.rs", &rotate_half("t"));
+        // An example's copy is skipped, though as a test it weighs less
+        // than as an example, and a file no parser reads isn't read.
+        write(&root, "examples/tests/rope.rs", &rotate_half("t"));
         write(&root, "README.md", &rotate_half("md"));
         let rev = commit(&root, "base");
         let config = Config::parse(
@@ -711,9 +839,12 @@ name = \"n\"
 paths = [\"models/*\"]
 [size.tests]
 weight = 0.25
-paths = [\"tests\"]
+paths = [\"**/tests\"]
+[size.examples]
+weight = 0.5
+paths = [\"examples\"]
 [repeats]
-skip = [\"tests\"]
+skip = [\"examples\"]
 min_tokens = 30
 ",
         )
@@ -737,5 +868,80 @@ min_tokens = 30
                 ("models/b.rs", Some("models/b.rs")),
             ]
         );
+    }
+
+    #[test]
+    fn a_test_modules_files_and_what_they_declare_arent_compared() {
+        let module = |within: &[&str], path: Option<&str>| Module {
+            within: within.iter().map(|s| s.to_string()).collect(),
+            name: "t".to_string(),
+            path: path.map(String::from),
+            test: true,
+        };
+        // Where Rust looks for `mod t;`.
+        let files = |file: &str, within: &[&str], path: Option<&str>| {
+            module_files(file, &module(within, path))
+        };
+        assert_eq!(files("src/lib.rs", &[], None), ["src/t.rs", "src/t/mod.rs"]);
+        assert_eq!(files("lib.rs", &[], None), ["t.rs", "t/mod.rs"]);
+        assert_eq!(
+            files("src/a/mod.rs", &[], None),
+            ["src/a/t.rs", "src/a/t/mod.rs"]
+        );
+        assert_eq!(
+            files("src/ops.rs", &[], None),
+            ["src/ops/t.rs", "src/ops/t/mod.rs"]
+        );
+        assert_eq!(
+            files("src/ops.rs", &["inner"], None),
+            ["src/ops/inner/t.rs", "src/ops/inner/t/mod.rs"]
+        );
+        assert_eq!(files("src/ops.rs", &[], Some("../x/t.rs")), ["x/t.rs"]);
+        assert_eq!(
+            files("src/main.rs", &["inner"], Some("t.rs")),
+            ["src/inner/t.rs"]
+        );
+        assert_eq!(
+            files("src/ops.rs", &["inner"], Some("t.rs")),
+            ["src/ops/inner/t.rs"]
+        );
+
+        // The library's tests in a file of their own, with a helper module.
+        let files: Vec<(String, String)> = [
+            (
+                "src/lib.rs",
+                "mod ops;\n#[cfg(test)]\nmod tests;\n".to_string(),
+            ),
+            ("src/ops.rs", rotate_half("xs")),
+            ("src/other.rs", rotate_half("q")),
+            (
+                "src/tests.rs",
+                "mod helpers;\n".to_string() + &rotate_half("t"),
+            ),
+            ("src/tests/helpers.rs", rotate_half("h")),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.to_string(), source))
+        .collect();
+        let settings = config::Repeats {
+            min_tokens: 30,
+            ..Default::default()
+        };
+        let found = find(&files, &settings, |_| None).unwrap();
+        assert_eq!(found.files, 3);
+        let copies: Vec<&str> = found
+            .families()
+            .flat_map(|f| &f.copies)
+            .map(|c| c.file.as_str())
+            .collect();
+        assert_eq!(copies, ["src/ops.rs", "src/other.rs"]);
+    }
+
+    #[test]
+    fn only_the_same_sequences_are_shown_as_alike_in_full() {
+        assert_eq!(rounded(1.0), 1.0);
+        assert_eq!(rounded(0.996), 0.99);
+        assert_eq!(rounded(0.614), 0.61);
+        assert_eq!(rounded(0.6), 0.6);
     }
 }

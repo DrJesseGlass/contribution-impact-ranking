@@ -1521,8 +1521,8 @@ fn repeats(out: &mut String, report: &Report) {
          shorter than {} tokens aren't compared. Copies joined by likeness are a family, which \
          the most common name names, and families are grouped by the type their items belong \
          to, the most lines one version would replace first. A shared version is a copy outside \
-         the end points, which the others could call. Under a topic, only code its pull \
-         requests edit is shown.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
+         the end points, which the others could call. Under a topic, only the pieces its pull \
+         requests edit are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
          the {} items compared; one version of each family would replace {} lines. {} \
          families have a shared version, and open pull requests edit {}.</p>",
         repeats.pieces.len(),

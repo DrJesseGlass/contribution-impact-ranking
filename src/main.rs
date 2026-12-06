@@ -363,7 +363,10 @@ fn build_report(
             )
         },
     )?;
-    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)?;
+    // The order doesn't need the map, so a map that can't be read is a
+    // warning.
+    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)
+        .unwrap_or_else(|error| repeats::Repeats::failed(format!("{error:#}")));
     let report = Report::build(&Inputs {
         repo: &repo,
         rev,

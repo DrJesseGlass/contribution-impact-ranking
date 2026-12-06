@@ -699,7 +699,13 @@ impl Report {
             clusters,
             rank_weights: *inputs.rank,
             lanes,
-            warnings: warnings(gathered, inputs.rev),
+            warnings: {
+                let mut warnings = warnings(gathered, inputs.rev);
+                if let Some(error) = &inputs.repeats.error {
+                    warnings.push(format!("repeated code wasn't mapped: {error}"));
+                }
+                warnings
+            },
             one_review: scorer.one_review(),
             lines_per_hour: scorer.lines_per_hour(),
             rules: Rules {

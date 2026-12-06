@@ -37205,9 +37205,9 @@
       "similarity": 0.6,
       "min_tokens": 40
     },
-    "files": 380,
+    "files": 379,
     "unparsed": [],
-    "items": 3950,
+    "items": 3920,
     "pieces": [
       {
         "name": "Attention",
@@ -49317,40 +49317,6 @@
         ]
       },
       {
-        "name": "read_to_vec",
-        "families": [
-          {
-            "copies": [
-              {
-                "file": "candle-core/src/quantized/metal.rs",
-                "item": "read_to_vec",
-                "start": 477,
-                "end": 482,
-                "tokens": 50,
-                "similarity": 1.0
-              },
-              {
-                "file": "candle-metal-kernels/src/tests.rs",
-                "item": "read_to_vec",
-                "start": 16,
-                "end": 21,
-                "tokens": 50,
-                "similarity": 1.0
-              },
-              {
-                "file": "candle-core/src/metal_backend/mod.rs",
-                "item": "read_to_vec",
-                "start": 2372,
-                "end": 2377,
-                "tokens": 50,
-                "similarity": 1.0,
-                "endpoint": "candle-core/src/metal_backend"
-              }
-            ]
-          }
-        ]
-      },
-      {
         "name": "DDIMSchedulerConfig",
         "families": [
           {
@@ -49968,6 +49934,32 @@
                 "tokens": 62,
                 "similarity": 1.0,
                 "endpoint": "candle-transformers/src/models/quantized_mpt.rs"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "read_to_vec",
+        "families": [
+          {
+            "copies": [
+              {
+                "file": "candle-core/src/quantized/metal.rs",
+                "item": "read_to_vec",
+                "start": 477,
+                "end": 482,
+                "tokens": 50,
+                "similarity": 1.0
+              },
+              {
+                "file": "candle-core/src/metal_backend/mod.rs",
+                "item": "read_to_vec",
+                "start": 2372,
+                "end": 2377,
+                "tokens": 50,
+                "similarity": 1.0,
+                "endpoint": "candle-core/src/metal_backend"
               }
             ]
           }
