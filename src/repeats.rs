@@ -174,11 +174,14 @@ impl Repeats {
         let mut editing: HashMap<(&str, &str), Vec<u64>> = HashMap::new();
         for change in facts {
             for file in &change.files {
-                for item in &file.items {
-                    editing
-                        .entry((file.path.as_str(), item.as_str()))
-                        .or_default()
-                        .push(change.number);
+                // A file it renames is a copy's by the name it had.
+                for path in std::iter::once(&file.path).chain(&file.old_path) {
+                    for item in &file.items {
+                        editing
+                            .entry((path.as_str(), item.as_str()))
+                            .or_default()
+                            .push(change.number);
+                    }
                 }
             }
         }
@@ -943,5 +946,40 @@ min_tokens = 30
         assert_eq!(rounded(0.996), 0.99);
         assert_eq!(rounded(0.614), 0.61);
         assert_eq!(rounded(0.6), 0.6);
+    }
+
+    #[test]
+    fn a_change_edits_a_copy_in_a_file_it_renames() {
+        let files: Vec<(String, String)> = [("models/a.rs", "xs"), ("models/b.rs", "q")]
+            .into_iter()
+            .map(|(path, name)| (path.to_string(), rotate_half(name)))
+            .collect();
+        let settings = config::Repeats {
+            min_tokens: 30,
+            ..Default::default()
+        };
+        let mut found = find(&files, &settings, |path| Some(path.to_string())).unwrap();
+        let file = |path: &str, old_path: Option<&str>, item: &str| crate::repo::FileFacts {
+            path: path.into(),
+            old_path: old_path.map(String::from),
+            items: [item.to_string()].into(),
+            ..Default::default()
+        };
+        let facts = [
+            // Renames b.rs and edits its copy.
+            Facts {
+                number: 7,
+                files: vec![file("models/c.rs", Some("models/b.rs"), "rotate_half")],
+                ..Default::default()
+            },
+            // Edits another item.
+            Facts {
+                number: 8,
+                files: vec![file("models/a.rs", None, "other")],
+                ..Default::default()
+            },
+        ];
+        found.edited_by(&facts.iter().collect::<Vec<_>>());
+        assert_eq!(found.pieces[0].families[0].changes, [7]);
     }
 }

@@ -85,7 +85,7 @@ pub fn items(source: &str) -> Option<Vec<ItemSpan>> {
 }
 
 /// The items of a Rust source file outside tests (a `#[cfg(test)]` module
-/// or a `#[test]` function) that have code, with their tokens, and the
+/// or file, or a `#[test]` function) that have code, with their tokens, and the
 /// modules it declares in other files, or `None` if it doesn't parse. A
 /// trait's method without a default body has no code.
 pub fn units(source: &str) -> Option<Units> {
@@ -119,8 +119,10 @@ pub fn units(source: &str) -> Option<Units> {
 fn parsed<T>(source: &str, mut keep: impl FnMut(Found, &mut Vec<T>)) -> Option<Vec<T>> {
     let out = syn::parse_file(source).ok().map(|file| {
         let mut out = Vec::new();
+        // A file that is all tests, `#![cfg(test)]`.
+        let test = is_test(&file.attrs);
         for item in &file.items {
-            collect(item, "", false, &mut |found| keep(found, &mut out));
+            collect(item, "", test, &mut |found| keep(found, &mut out));
         }
         out
     });
@@ -768,6 +770,29 @@ fn apply(&self, xs: &Tensor, offset: usize) -> Result<Tensor> {
             tokens("fn f() { if offset != 0 { load(b\"w\", r#\"k\"#, b'x', 1e-6) } }"),
             "{ if I ! = L { load ( L , L , L , L ) } }"
         );
+    }
+
+    #[test]
+    fn a_file_of_tests_has_nothing_to_compare_and_declares_test_modules() {
+        let source = "#![cfg(test)]
+use super::*;
+fn helper(x: usize) -> usize { x + 1 }
+mod more;
+";
+        assert_eq!(
+            units(source).unwrap(),
+            Units {
+                items: Vec::new(),
+                modules: vec![Module {
+                    within: Vec::new(),
+                    name: "more".into(),
+                    path: None,
+                    test: true,
+                }],
+            }
+        );
+        // Its items are still items, for diffs.
+        assert_eq!(items(source).unwrap().len(), 2);
     }
 
     #[test]
