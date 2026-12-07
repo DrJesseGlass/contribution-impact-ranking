@@ -25,7 +25,8 @@ Everything is built in Rust.
 ## Status
 
 Milestone 1 is done. The development path (milestones, M1 steps, and the
-plans for other Hugging Face repositories and the Linux kernel) is in
+plans for Lean, the other Hugging Face repositories, PyTorch and the Linux
+kernel) is in
 [docs/design.md](docs/design.md#milestones). Implemented so far: `check-config`
 (M1 step 1), `record-fixtures` (step 2a), `snapshot` (step 2b), and
 `analyze`, which shows types and reach (step 3) and, from PR heads fetched
