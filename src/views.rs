@@ -48,6 +48,11 @@ pub struct Views {
     pub tree: Vec<TreeNode>,
     /// Crates, their directories, and the end points in them.
     pub code: Vec<CodeNode>,
+    /// The items on the ways PRs reach end points through code, `[file,
+    /// item]`, as [`crate::codegraph::CodeGraph::steps`], and the end
+    /// points reached, for [`Pr::radius`].
+    pub items: Vec<(String, String)>,
+    pub endpoints: Vec<String>,
     /// The work graph and tree of each topic's PRs, for the topic filter.
     pub topics: Vec<TopicView>,
 }
@@ -75,12 +80,18 @@ impl Views {
             .flatten()
             .map(String::as_str)
             .collect();
+        let mut endpoints: Vec<String> = Vec::new();
+        let prs = report
+            .changes
+            .iter()
+            .map(|c| {
+                let mut pr = Pr::of(c, report, &listed);
+                pr.radius = radius(c, report, &mut endpoints);
+                (c.number, pr)
+            })
+            .collect();
         Views {
-            prs: report
-                .changes
-                .iter()
-                .map(|c| (c.number, Pr::of(c, report, &listed)))
-                .collect(),
+            prs,
             issues: report
                 .issues
                 .iter()
@@ -103,6 +114,13 @@ impl Views {
             overlaps: overlaps(report, items),
             tree: tree(report),
             code: code(classifier),
+            items: report
+                .graph
+                .steps
+                .iter()
+                .map(|step| (step.file.clone(), step.item.clone()))
+                .collect(),
+            endpoints,
             topics: report
                 .topics
                 .iter()
@@ -175,6 +193,10 @@ pub struct Pr {
     /// reach map: those it adds, and those it edits that the base has
     /// since removed or renamed.
     pub unlisted: Vec<Placed>,
+    /// The end points it reaches through code, in [`Views::endpoints`],
+    /// each with the way it reaches it, in [`Views::items`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub radius: Vec<(usize, Vec<usize>)>,
 }
 
 /// An end point placed in the code tree: its crate, its directory there
@@ -204,6 +226,37 @@ impl Placed {
     }
 }
 
+/// Each end point a PR reaches through code that its reach lists, in
+/// [`Views::endpoints`], with the way it reaches it, in [`Views::items`]:
+/// from the item it edits to the one in the end point. `endpoints` gains
+/// those it lacks.
+fn radius(
+    change: &ChangeReport,
+    report: &Report,
+    endpoints: &mut Vec<String>,
+) -> Vec<(usize, Vec<usize>)> {
+    let Some(found) = report.graph.of(change.number) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (kind, touched) in &change.reach {
+        for point in &touched.reached {
+            let Some(way) = found.reached.get(kind).and_then(|r| r.get(point)) else {
+                continue;
+            };
+            let at = match endpoints.iter().position(|e| e == point) {
+                Some(at) => at,
+                None => {
+                    endpoints.push(point.clone());
+                    endpoints.len() - 1
+                }
+            };
+            out.push((at, way.clone()));
+        }
+    }
+    out
+}
+
 impl Pr {
     /// `listed` holds the end points of the base tree.
     fn of(change: &ChangeReport, report: &Report, listed: &BTreeSet<&str>) -> Pr {
@@ -219,7 +272,18 @@ impl Pr {
             votes: change.votes.total(),
             lines: change.size.effective.round() as u64,
             minutes: (change.size.hours * 60.0).round() as u64,
-            reach: change.reach.clone(),
+            // The end points reached are in `radius`, by index.
+            reach: change
+                .reach
+                .iter()
+                .map(|(kind, t)| {
+                    let touched = Touched {
+                        reached: Vec::new(),
+                        ..t.clone()
+                    };
+                    (kind.clone(), touched)
+                })
+                .collect(),
             fixes: change
                 .votes
                 .through
@@ -239,6 +303,7 @@ impl Pr {
                         .map(move |path| Placed::of(path, kind))
                 })
                 .collect(),
+            radius: Vec::new(),
         }
     }
 }
@@ -1383,6 +1448,7 @@ mod tests {
             overlaps: Vec::new(),
             conflicts: Default::default(),
             repeats: Default::default(),
+            graph: Default::default(),
             duplicates: Vec::new(),
             clusters,
             rank_weights: Default::default(),
@@ -1649,6 +1715,74 @@ mod tests {
     }
 
     #[test]
+    fn the_ways_prs_reach_end_points_index_tables_they_share() {
+        use crate::codegraph::{CodeGraph, Radius, Step};
+        let step = |file: &str, item: &str| Step {
+            file: file.into(),
+            item: item.into(),
+        };
+        let mut changes = vec![change(1, 0, 0, Tier::Medium), change(2, 0, 0, Tier::Medium)];
+        let reach = |reached: &[&str]| Touched {
+            reached: reached.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        };
+        changes[0]
+            .reach
+            .insert("models".into(), reach(&["m/a.rs", "m/b.rs"]));
+        changes[1].reach.insert("models".into(), reach(&["m/b.rs"]));
+        let mut report = report(changes, Vec::new(), Vec::new());
+        let ways = |list: &[(&str, &[usize])]| {
+            let points = list
+                .iter()
+                .map(|(point, way)| (point.to_string(), way.to_vec()))
+                .collect();
+            BTreeMap::from([("models".to_string(), points)])
+        };
+        report.graph = CodeGraph {
+            steps: vec![
+                step("core/t.rs", "Tensor::matmul"),
+                step("m/a.rs", "A::forward"),
+                step("m/b.rs", "B::forward"),
+                step("core/s.rs", "Shape"),
+            ],
+            changes: vec![
+                Radius {
+                    number: 1,
+                    edited: 1,
+                    // `m/c.rs` is one the PR edits, so its reach doesn't
+                    // list it as reached.
+                    reached: ways(&[("m/a.rs", &[0, 1]), ("m/b.rs", &[0, 2]), ("m/c.rs", &[0])]),
+                },
+                Radius {
+                    number: 2,
+                    edited: 1,
+                    reached: ways(&[("m/b.rs", &[3, 0, 2])]),
+                },
+            ],
+            ..Default::default()
+        };
+        let classifier = Classifier::new(
+            &crate::config::Config::parse(
+                "[repository]\nowner = \"o\"\nname = \"r\"\n[endpoints.models]\npaths = [\"m/*\"]\n",
+            )
+            .unwrap(),
+            crate::repo::Tree::from_files(["m/a.rs", "m/b.rs", "m/c.rs"]),
+        )
+        .unwrap();
+        let views = Views::build(&report, &[], &classifier);
+        assert_eq!(views.endpoints, ["m/a.rs", "m/b.rs"]);
+        assert_eq!(views.items.len(), 4);
+        assert_eq!(
+            views.items[0],
+            ("core/t.rs".to_string(), "Tensor::matmul".to_string())
+        );
+        assert_eq!(views.prs[&1].radius, [(0, vec![0, 1]), (1, vec![0, 2])]);
+        assert_eq!(views.prs[&2].radius, [(1, vec![3, 0, 2])]);
+        // The paths are in `radius` alone.
+        assert!(views.prs[&1].reach["models"].reached.is_empty());
+    }
+
+    #[test]
     fn end_points_the_base_tree_lacks_are_placed_for_the_reach_map() {
         let mut changed = change(1, 0, 0, Tier::Medium);
         changed.reach.insert(
@@ -1657,6 +1791,8 @@ mod tests {
                 added: vec!["m/src/models/new.rs".into()],
                 // `gone` was removed from the base after the PR was opened.
                 edited: vec!["m/src/models/gone".into(), "m/src/models/llama.rs".into()],
+                reached: Vec::new(),
+                gone: 1,
             },
         );
         changed.reach.insert(
@@ -1664,6 +1800,8 @@ mod tests {
             Touched {
                 added: vec!["cli".into()],
                 edited: Vec::new(),
+                reached: Vec::new(),
+                gone: 0,
             },
         );
         let report = report(vec![changed], Vec::new(), Vec::new());
@@ -1795,6 +1933,8 @@ mod tests {
             overlaps: Vec::new(),
             tree: tree(&report),
             code: Vec::new(),
+            items: Vec::new(),
+            endpoints: Vec::new(),
             topics: Vec::new(),
         };
         let json = views.script_json().unwrap();

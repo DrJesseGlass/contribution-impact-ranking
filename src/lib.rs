@@ -3,6 +3,7 @@
 
 pub mod checks;
 pub mod classify;
+pub mod codegraph;
 pub mod config;
 pub mod conflicts;
 pub mod fixes;

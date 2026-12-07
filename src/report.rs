@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::checks::{Check, Checker, Subject};
 use crate::classify::{Classifier, Touch};
+use crate::codegraph::CodeGraph;
 use crate::config::Rank;
 use crate::conflicts::Conflicts;
 use crate::fixes::{Finder, How};
@@ -72,6 +73,9 @@ pub struct Report {
     /// Code repeated at the revision, each family with the open changes
     /// that edit a copy.
     pub repeats: Repeats,
+    /// The code graph at the revision, with the blast radius of each
+    /// reported change: how it reaches each end point.
+    pub graph: CodeGraph,
     pub duplicates: Vec<Duplicate>,
     pub clusters: Vec<Vec<u64>>,
     /// The exponents of the factors a change's score multiplies.
@@ -130,7 +134,8 @@ pub struct ChangeReport {
     pub types: Vec<TypeReport>,
     pub machines: Vec<String>,
     pub topics: Vec<TopicTag>,
-    /// By kind, the end points it adds and edits.
+    /// By kind, the end points it adds and edits, and those it reaches
+    /// through references to the code it edits.
     pub reach: BTreeMap<String, Touched>,
     /// Changed files in no end point.
     pub shared_files: Vec<String>,
@@ -207,6 +212,22 @@ impl ChangeReport {
 pub struct Touched {
     pub added: Vec<String>,
     pub edited: Vec<String>,
+    /// Those whose code refers to code it edits, directly or through
+    /// other code, that it doesn't add or edit: see [`Report::graph`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reached: Vec<String>,
+    /// Of those it edits, how many the revision has since removed or
+    /// renamed.
+    #[serde(skip)]
+    pub gone: usize,
+}
+
+impl Touched {
+    /// Its blast radius in the end points of the revision: those it edits
+    /// that the revision has, and those it reaches.
+    pub fn radius(&self) -> usize {
+        self.edited.len() - self.gone + self.reached.len()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -286,6 +307,8 @@ pub struct Inputs<'a> {
     pub gathered: &'a Gathered,
     /// Code repeated at the revision.
     pub repeats: &'a Repeats,
+    /// The code graph at the revision.
+    pub graph: &'a CodeGraph,
 }
 
 /// Whether `item` is one of the changes to report.
@@ -452,6 +475,7 @@ impl Report {
                 .clone()
         };
         let mut reports = Vec::new();
+        let at_rev = classifier.endpoints();
         for &item in &related_changes {
             let current = gathered.current(item.number);
             let classification = classifier.classify_with(item, current);
@@ -473,10 +497,25 @@ impl Report {
             let mut reach: BTreeMap<String, Touched> = BTreeMap::new();
             for (kind, endpoints) in &classification.reach.endpoints {
                 let touched = reach.entry(kind.clone()).or_default();
+                let listed = at_rev.get(kind.as_str()).copied().unwrap_or_default();
                 for (endpoint, touch) in endpoints {
                     match touch {
                         Touch::Adds => touched.added.push(endpoint.clone()),
-                        Touch::Edits => touched.edited.push(endpoint.clone()),
+                        Touch::Edits => {
+                            touched.gone += usize::from(!listed.contains(endpoint));
+                            touched.edited.push(endpoint.clone());
+                        }
+                    }
+                }
+            }
+            // A moved head's radius is of code the snapshot's files, which
+            // the rest is built from, don't show.
+            let radius = inputs.graph.of(item.number).filter(|_| current.is_some());
+            for (kind, points) in radius.map_or(&BTreeMap::new(), |r| &r.reached) {
+                let touched = reach.entry(kind.clone()).or_default();
+                for point in points.keys() {
+                    if !touched.added.contains(point) && !touched.edited.contains(point) {
+                        touched.reached.push(point.clone());
                     }
                 }
             }
@@ -682,6 +721,10 @@ impl Report {
             }
         }
         let bumped = bumped(&reports);
+        let mut graph = inputs.graph.clone();
+        graph.keep(|number| {
+            reports.iter().any(|c| c.number == number) && gathered.current(number).is_some()
+        });
 
         let mut report = Report {
             repository: repo.to_string(),
@@ -718,6 +761,7 @@ impl Report {
                 repeats.edited_by(&open);
                 repeats
             },
+            graph,
             duplicates,
             clusters,
             rank_weights: *inputs.rank,
@@ -726,6 +770,11 @@ impl Report {
                 let mut warnings = warnings(gathered, inputs.rev);
                 if let Some(error) = &inputs.repeats.error {
                     warnings.push(format!("repeated code wasn't mapped: {error}"));
+                }
+                if let Some(error) = &inputs.graph.error {
+                    warnings.push(format!(
+                        "the code graph wasn't built, so reach is by file: {error}"
+                    ));
                 }
                 warnings
             },

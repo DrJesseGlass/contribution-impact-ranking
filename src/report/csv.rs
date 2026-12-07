@@ -4,8 +4,8 @@
 //! JSON keeps it exactly.
 
 use super::text::{
-    describe_bumps, describe_check, describe_fixes, describe_reach, describe_reasons,
-    describe_topics,
+    describe_bumps, describe_check, describe_fixes, describe_radius, describe_reach,
+    describe_reasons, describe_topics,
 };
 use super::{Report, ascii, numbered};
 use crate::order::Lane;
@@ -24,6 +24,7 @@ const COLUMNS: &[&str] = &[
     "topics",
     "bumps",
     "reach",
+    "radius",
     "tier",
     "lowered",
     "risk_reasons",
@@ -87,6 +88,7 @@ pub fn csv(report: &Report) -> String {
                     describe_topics(&change.topics),
                     describe_bumps(&change.bumps),
                     describe_reach(change),
+                    describe_radius(change, &report.endpoints).unwrap_or_default(),
                     change.risk.tier.name().to_string(),
                     flag(change.risk.lowered),
                     describe_reasons(&change.risk).join("; "),

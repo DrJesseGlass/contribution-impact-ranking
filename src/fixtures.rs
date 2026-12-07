@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::codegraph::CodeGraph;
 use crate::conflicts::Conflicts;
 use crate::model::Item;
 use crate::repeats::Repeats;
@@ -121,6 +122,9 @@ pub struct GitFixture {
     /// Code repeated at `rev`.
     #[serde(default)]
     pub repeats: Repeats,
+    /// The code graph at `rev`, with the facts' changes' blast radius.
+    #[serde(default)]
+    pub graph: CodeGraph,
 }
 
 impl GitFixture {

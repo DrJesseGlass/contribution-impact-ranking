@@ -965,28 +965,43 @@
 
   function reachView() {
     const d = state.pr ? pr(state.pr) : null;
-    const added = new Map(), edited = new Map();
+    const added = new Map(), edited = new Map(), reached = new Map();
     if (d) {
       for (const kind in d.reach) {
         for (const p of d.reach[kind].added) added.set(p, kind);
         for (const p of d.reach[kind].edited) edited.set(p, kind);
       }
+      // Each with its way: from the item the PR edits to the one in it.
+      for (const [e, way] of d.radius || []) reached.set(V.endpoints[e], way.map((i) => V.items[i]));
     }
-    const mark = (path) => (added.has(path) ? '+' : edited.has(path) ? '~' : '');
+    const mark = (path) => (added.has(path) ? '+' : edited.has(path) ? '~' : reached.has(path) ? '>' : '');
     const parts = [];
     if (!d) {
-      parts.push(h('p', { class: 'note' }, 'Choose a pull request in any tab, or find one above, to mark the end points it adds (+) and edits (~).'));
+      parts.push(h('p', { class: 'note' }, 'Choose a pull request in any tab, or find one above, to mark the end points it adds (+) and edits (~), and those it reaches through code (>).'));
     } else {
-      let text = '#' + state.pr + ' adds ' + plural(added.size, 'end point') + ' and edits ' + edited.size;
-      if (d.shared) text += ', and changes ' + plural(d.shared, 'shared file') + ' in no end point';
+      let text = '#' + state.pr + ' adds ' + plural(added.size, 'end point') + ', edits ' + edited.size +
+        ', and reaches ' + reached.size + ' through code';
+      if (d.shared) text += '; it changes ' + plural(d.shared, 'shared file') + ' in no end point';
       parts.push(h('p', { class: 'note' }, text + '. Untouched parts of the code are folded.'));
     }
+    // `Attention::forward uses Tensor::matmul, which uses Shape::elem_count`,
+    // with each item's file in its title.
+    const used = (items) => {
+      const out = [];
+      items.slice().reverse().forEach(([file, item], i) => {
+        if (i) out.push(i === 1 ? ' uses ' : ', which uses ');
+        out.push(h('code', { title: file }, item));
+      });
+      return out;
+    };
     const untouched = d ? 'untouched ' : '';
     function draw(node, key) {
       if (node.path) {
         const m = mark(node.path);
+        const how = m === '+' ? ', added' : m === '~' ? ', edited' : m === '>' ? ', reached: ' : '';
+        const by = m === '>' ? used(reached.get(node.path)) : [];
         return h('li', { class: m ? 'marked' : '' }, h('span', { class: 'mark' }, m), ' ', node.name,
-          h('small', { class: 'inline' }, ' ' + node.kind + (m === '+' ? ', added' : m === '~' ? ', edited' : '')));
+          h('small', { class: 'inline' }, ' ' + node.kind + how, ...by));
       }
       const all = leaves(node);
       const marked = all.filter((l) => mark(l.path));
