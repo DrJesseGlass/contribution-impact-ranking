@@ -72,9 +72,10 @@ reachable from its changed items, reported per kind, e.g. "models 58/128,
 backends 2/6, examples 41/120". In labels, use buckets as nixpkgs does
 (`reach-models: 51-100`).
 
-Other languages (M4): SCIP indexers exist for several languages, and
-tree-sitter can stand in for `syn` at L2. Python comes first, because most of
-the Hugging Face backlog is Python.
+Other languages: Lean comes first (M4), where L1 is the module graph its
+`import` lines give exactly, then Python (M5), because most of the Hugging
+Face backlog is Python. SCIP indexers exist for several languages, and
+tree-sitter can stand in for `syn` at L2.
 
 ### 2. Work graph
 
@@ -98,7 +99,7 @@ that each make the same non-contiguous kernel fix in `conv1d`.
 
 ## Scores
 
-Each score is shown with its parts. Weights are config values, and M6
+Each score is shown with its parts. Weights are config values, and M7
 calibrates them against measured regression history.
 
 **Effective size.** Lines changed, weighted by the class of their file:
@@ -112,7 +113,7 @@ hour, a first guess).
 **Risk.** Blast radius x effective size in shared code x coverage gaps x
 regression history of the touched area. Shown as a tier (low / medium / high)
 plus its parts. M1 has L0 reach, effective size and tests; coverage gaps
-(M5) and regression history (M6) join later. *Shared source* is source in no
+(M6) and regression history (M7) join later. *Shared source* is source in no
 end point (except an addition's registration), in an end point other code
 runs on (Candle's backends), or in a careful file. A test is any change to
 a file under the tests class's paths, or to a Rust item in a `tests`
@@ -261,7 +262,7 @@ almost no labels on open items (5 `dependencies`, 5 `help wanted`, 1
 `bug`), so its topics come from types, paths, titles and authors; a
 repository that labels its work can map labels to topics instead. Proposing
 topics from the data (labels in use, recurring title words, clusters and
-series such as "f16 KV") comes with other repositories, in M4.
+series such as "f16 KV") comes with other repositories, from M4 on.
 
 Candle's 17 topics, from the areas its maintainers and contributors work in
 (measured 2026-11-29 on 467 open PRs and the 107 issues they fix; PRs and
@@ -501,7 +502,7 @@ and a script in the page draws it as SVG and lists. A page opened from disk
 can't fetch a file beside it or load an ES module, so the data and the
 script are both in the page, and the views open from disk, from Pages or
 offline. The views use only the report, so they work unchanged for every
-target and source, including mailing-list series (M8). There is no server,
+target and source, including mailing-list series (M9). There is no server,
 no build step and no library: the layered layout is drawn by hand (layers
 by longest path, long edges routed through a slot in each layer they cross,
 order within a layer by the mean place of each node's neighbours), as are
@@ -603,7 +604,7 @@ settle.
 |---|---|
 | `config` | Load and validate the target's TOML. Fail if a configured path doesn't exist in the repository, as Rust's `tidy` checks `triagebot.toml` |
 | `model` | `Item`: the source-neutral record every later stage reads |
-| `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M8) sits beside it |
+| `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M9) sits beside it |
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
 | `snapshot` | Incremental sync from the source into `store`, and the closed issues open changes close |
@@ -673,27 +674,37 @@ cargo run -- check-config targets/huggingface-candle.toml \
 Sections still to come, added by the step that first reads them:
 
 ```toml
-[hardware]       # M5: concrete machines, each mapped to a [machines] name
+[hardware]       # M6: concrete machines, each mapped to a [machines] name
 "MacBook Air M1 8GB" = "aarch64"
+
+[fork]           # M4: a fork whose fix branches run each issue's example
+repository = "owner/lean4"
+branches = "fix/{issue}"
+
+[issues]         # M4: issues to fix go by (1 + votes)^a x w
+votes = 1        # a, the exponent on votes
+priority = { "P-medium" = 1.0, "P-low" = 0.5 }   # w, a weight per label
 ```
 
 ## Milestones
 
-Order: get Candle right, give it an interface people use, then widen to the
-rest of Hugging Face. Everything after M4 applies to every configured target.
-The long-term goal is the Linux kernel (M8), which needs a mailing-list
-source instead of GitHub.
+Order: get Candle right, give it an interface people use, then widen: to
+Lean, a second language whose backlog is larger than any Hugging Face
+repository's, then to the rest of Hugging Face and PyTorch. Everything
+after M5 applies to every configured target. The long-term goal is the
+Linux kernel (M9), which needs a mailing-list source instead of GitHub.
 
 | # | Milestone | Done when |
 |---|---|---|
 | M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV, with graph views. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
-| M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 can add Python | Blast radius for the snapshot PRs matches a manual check |
+| M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 and M5 can add Lean and Python | Blast radius for the snapshot PRs matches a manual check |
 | M3 | **Interface.** Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention, and a Candle maintainer can act on the report without an explanation from us |
-| M4 | **Other Hugging Face repositories** (see [below](#m4-hugging-face-repositories)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend |
-| M5 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
-| M6 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
-| M7 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
-| M8 | **Linux kernel** (long term; see [below](#m8-linux-kernel-long-term)) | Ranks one subsystem's open patch series from lore.kernel.org |
+| M4 | **Lean** (see [below](#m4-lean)): Mathlib's pull requests, then Lean's issues | Mathlib runs daily from a new TOML file plus a Lean backend (its imports and declarations), and the stacks it finds agree with Mathlib's `blocked-by-other-PR` labels on a sample; of 20 open Lean bugs the report says no longer happen on the latest toolchain, checked by hand, at least 18 are right; a fork's fix branch shows its issue's example failing on nightly and passing on the branch, with what `related` says of it; of the first 20 issues the fixer's order lists, checked by hand, each still fails on nightly with no fix in progress; Batteries works with only a new TOML file |
+| M5 | **Hugging Face and PyTorch** (see [below](#m5-hugging-face-and-pytorch)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend; PyTorch's MPS pull requests are ranked with their `ghstack` stacks found |
+| M6 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
+| M7 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
+| M8 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
+| M9 | **Linux kernel** (long term; see [below](#m9-linux-kernel-long-term)) | Ranks one subsystem's open patch series from lore.kernel.org |
 
 ### M1 steps
 
@@ -727,7 +738,7 @@ changes touch, starting with what is written more than once.
 
 | Step | Scope | Done when |
 |---|---|---|
-| 1 (done) | Repeated code (the DRY map): code written in several files that one shared version could replace, such as the `RotaryEmbedding` Candle's models each define. `repeats` parses each Rust file at the revision with `syn` into items, named as `items` names them, and compares each item of at least `min_tokens` tokens with the items of other files. Two are copies when they share at least `similarity` of their sequences of 8 tokens, with the names of variables and fields, and literals, replaced, and keywords, type names (UpperCamelCase) and the names of what they call kept, since those say what the code does. Test code isn't compared: a test function, or a test module (`#[cfg(test)]`, `#[cfg(all(test, ..))]`), inline or in a file of its own, with the modules that file declares. Copies joined by similarity are a family, and families are grouped by the type they belong to (`RotaryEmbedding::new` and its apply under `RotaryEmbedding`), the most lines one version would replace first. A copy in no end point is a shared version the others could call. Each family lists the open PRs that edit a copy. `[repeats]` names the file classes not compared (Candle's tests and examples, written to stand alone) and the two numbers. The map is a tab of the page, and in the text and JSON; the parsing is language-neutral where it ends, an item's name, lines and tokens, so M4 can add Python | The map lists RoPE's copies: `RotaryEmbedding::new` and its apply, each in more than 20 model files; `rotate_half` in model files and `candle-nn`'s as the shared version; and `repeat_kv` only in llama2_c and its quantized copy, since the other models' call the shared one. Of 20 families sampled across the order, checked by hand, at least 18 are copies of one piece of code. Measured: families, copies and lines, and the time. Measured 2026-12-06 at `upstream/main` (27c71477): 3,920 items of 379 files compared, 344 families of 1,200 copies in 162 pieces, which one version of each would replace 15,443 lines; 9 families have a shared version, and open PRs edit 93. The most lines are in `Attention` (2,012), the models' `Model` (1,635, mostly `prepare_decoder_attention_mask` in 22 files), `DecoderLayer` (1,148) and `RotaryEmbedding` (995: `new` in 30 model files, its apply in 23); #1880, open, extracts RoPE. The map adds 0.5 s to a report from cached facts (0.83 s, the median of five, against main's 0.33 s), and 0.5 MB to the page. Of 20 families sampled evenly across the order, checked with the code by a reader given only the copies and the repository: 19 are the same code, and one, a five-line residual block over two different attentions, isn't worth sharing. Of the 19, one shared version could replace 9 as they are (an MLP, a patch embedding, `masked_fill`); 6 are a model and its quantized copy, alike in text but over different types (`Linear` and `QMatMul`), so their one version would be generic over its weights; 1 is in files that copy a whole model (granite's and llama's), so the module is the copy; and 3 share only part (an attention with a cache and one without, embeddings that number positions differently, a parquet reader of gray and color images). The page says so: alike in text, copies may differ in the types their names stand for |
+| 1 (done) | Repeated code (the DRY map): code written in several files that one shared version could replace, such as the `RotaryEmbedding` Candle's models each define. `repeats` parses each Rust file at the revision with `syn` into items, named as `items` names them, and compares each item of at least `min_tokens` tokens with the items of other files. Two are copies when they share at least `similarity` of their sequences of 8 tokens, with the names of variables and fields, and literals, replaced, and keywords, type names (UpperCamelCase) and the names of what they call kept, since those say what the code does. Test code isn't compared: a test function, or a test module (`#[cfg(test)]`, `#[cfg(all(test, ..))]`), inline or in a file of its own, with the modules that file declares. Copies joined by similarity are a family, and families are grouped by the type they belong to (`RotaryEmbedding::new` and its apply under `RotaryEmbedding`), the most lines one version would replace first. A copy in no end point is a shared version the others could call. Each family lists the open PRs that edit a copy. `[repeats]` names the file classes not compared (Candle's tests and examples, written to stand alone) and the two numbers. The map is a tab of the page, and in the text and JSON; the parsing is language-neutral where it ends, an item's name, lines and tokens, so M4 can add Lean | The map lists RoPE's copies: `RotaryEmbedding::new` and its apply, each in more than 20 model files; `rotate_half` in model files and `candle-nn`'s as the shared version; and `repeat_kv` only in llama2_c and its quantized copy, since the other models' call the shared one. Of 20 families sampled across the order, checked by hand, at least 18 are copies of one piece of code. Measured: families, copies and lines, and the time. Measured 2026-12-06 at `upstream/main` (27c71477): 3,920 items of 379 files compared, 344 families of 1,200 copies in 162 pieces, which one version of each would replace 15,443 lines; 9 families have a shared version, and open PRs edit 93. The most lines are in `Attention` (2,012), the models' `Model` (1,635, mostly `prepare_decoder_attention_mask` in 22 files), `DecoderLayer` (1,148) and `RotaryEmbedding` (995: `new` in 30 model files, its apply in 23); #1880, open, extracts RoPE. The map adds 0.5 s to a report from cached facts (0.83 s, the median of five, against main's 0.33 s), and 0.5 MB to the page. Of 20 families sampled evenly across the order, checked with the code by a reader given only the copies and the repository: 19 are the same code, and one, a five-line residual block over two different attentions, isn't worth sharing. Of the 19, one shared version could replace 9 as they are (an MLP, a patch embedding, `masked_fill`); 6 are a model and its quantized copy, alike in text but over different types (`Linear` and `QMatMul`), so their one version would be generic over its weights; 1 is in files that copy a whole model (granite's and llama's), so the module is the copy; and 3 share only part (an attention with a cache and one without, embeddings that number positions differently, a parquet reader of gray and color images). The page says so: alike in text, copies may differ in the types their names stand for |
 | 2 (done) | Changes and repeated code: a check on a change that adds a copy of repeated or shared code, saying what it copies; a change that replaces copies with a shared version says how many, as a factor of the score with its exponent in `[rank]`. At each open change's head, `repeats` reads the Rust files it adds items to or edits compared items in (one `git cat-file --batch` for all of them), and compares each item it adds with the revision's items in other files; a file the change renames, or the revision moved since it branched (`a.rs` to `a/mod.rs`), is the same file. For each piece of code, a family or an item no family has, it finds the copies the change adds, those it *cuts* (removes from a file it keeps, or leaves with half the lines it had at the change's base or fewer, since the revision may have grown it since), and those *gone* with a file it deletes. Each copy removed pairs with an item added, a move: first a cut with an item added in its own file, then a gone copy, then any other cut, the most alike first. An item added to a test, or to a file not compared (read when the change edits compared code), can only be such a move. Items added and left unpaired break *copies existing code*, whose evidence is each item, the code it is most like (linked), and that code's family and shared version. Cut copies of a family left unpaired are *copies replaced*: a factor `(1 + replaced)^d` of the score, `d` in `[rank] replaced` (1 by default; 0 to 10). Each row lists the copies it replaces, each place shows the factor, and the history counts the check | The check fires on the fixtures that copy code and on none that move it; a change that extracts a shared version counts the copies it replaces. In the fixture, 6 of 46 PRs copy code, each read by hand: wgpu copies Metal's `quantize_onto`, both ROCm PRs CUDA's storage methods and `Map` traits, Granite and #4110's model the rotary embeddings and decoder layers, and Qwen3-Embedding the quantized Qwen3 model at 100%; #3684, which moves `from_gguf` into a new function of its own file, replaces none. Measured 2026-12-06 at `upstream/main` (27c71477) on 496 open PRs: 47 add 311 copies (32 add a model, 12 change a kernel, 4 a backend), alike by 0.86 at the median, 138 of them identical; 4 replace copies. #2346, `masked_fill` under `Tensor`, replaces 11 of 18 and moves from 149th to 6th of the standard lane; #1880, which extracts RoPE, replaces 16 of four families and moves from 317th to 184th; #3447 (2) keeps its place, and #3608 (2) is a draft, so stays among the drafts. The other 276 places that change move by one, as those two pass them. Reading and comparing the changes' files takes a report from cached facts from 0.83 s to about 4.5 s: on a machine under load, 4.6 s (the median of five) against 3.7 s without reading the changes' bases and the files not compared. Most of it is parsing 2,696 files, each change's at its head and base; parsing bases only where a cut is possible, or caching what changes do by head, would save most of that |
 | 3 (done) | The function-level code graph, and blast radius through references. `codegraph` reads every Rust file and `Cargo.toml` at the revision: the crates (L1) from the manifests, by path and through `[workspace.dependencies]`; each item (L2), as `items` names it, with the paths, method calls and macros its code writes and the types its signature names. A path resolves as Rust resolves it, approximately: its own file, its imports, a crate, a module and that module's re-exports, then the one item of its name in the crate. A method call doesn't say its type, so it names the methods of its name of the types in the item's scope: those it names, its own type's fields', those the signatures of the code it calls name (what `build` returns; the `Tensor` that `Func::new` hands its closure), the types an alias stands for, and the traits they implement. Calling a trait's method through generic code (`xs.apply(&self.fc)`) uses the impl of each type in scope. A change's blast radius is the end points of other files reached from the items it edits, through what refers to them; a type or a trait's declaration reached that way passes nothing on, since what holds or names a type runs none of its code. Each kind's radius, edited and reached, is in each row of the text, CSV and page; the reach map marks reached end points `>`, each with its way ("main uses BertModel::forward, which uses ..."). The risk tier is unchanged: it is measured below | The milestone's. Two samples of 15 PRs across the range of radii, each way read by a reader given only the ways and the repository: the first found 65 of 73 hops real and named the false patterns (every method of a trait's impl, a type's holders, variant names, and a path's crate prefix ignored, so `with_tracing`'s `candle_nn::LayerNorm` was its own), all fixed; the second, on the final graph, 81 of 85 hops real, 24 of 28 ways real at every hop, and each false hop's end point reached by another real path. Recall: #3613's `layer_norm` reaches all 90 models whose code has a path to it (27 more than the first graph: wrappers, closures, a function named like its module), of which about a third only through a branch their config never takes (`RmsNorm`'s fallback, norms without a bias), as every path counts; `rotary_emb::rope` every caller grep finds but flux, which defines its own, and five models through others; `with_tracing`'s `Linear` all 44 importers, and two through others. Missed: blanket impls (`impl<M: Module> ModuleT for M`) and values whose type no signature says. Measured 2026-12-07 at `upstream/main` (27c71477): 635 files, 11,180 items, 63,500 edges; 58,074 of 91,130 references name an item of the workspace (the rest are std's and other crates'). 298 of 496 PRs reach end points through code; models reached per PR: none 326, 1 to 10 44, 11 to 50 30, 51 to 100 13, over 100 83, the changes to core and the backends. A report from cached facts takes 5.3 s against main's 5.4 s (medians of five, interleaved, on a machine under load); the page grows from 3.1 to 4.0 MB and `report.json` from 3.1 to 8.6 MB, mostly the ways. Were `wide` to count reached end points, 77 PRs would move from medium to high and the careful lane from 43 to 120; at a weight of 0.25 on reached end points, 54; at 0.1, 4. Reach is bimodal, as a change to core reaches nearly every model, so a weight doesn't tune it; that is left for a later step. L3 (SCIP) would make the resolution exact |
 
@@ -749,7 +760,126 @@ deploying waits on a repository variable.
 | 7 (done) | [Related work](#related-work) for authors and agents: `related` checks a branch of a local clone as the pull request it would open, or open pull requests, and says the open work each relates to and how, with the evidence: stacked on or under, the same work, conflicts (by file), the same issues fixed, the same items changed, the same dependency bumped. For a branch, also where the report would place it and the checks it breaks, so its author can join or split work before opening it. Text, or JSON for agents. `relations` puts the report's edges by pair, for step 8 too | On Candle's backlog, of the duplicate pairs the report finds, checking the later one's head in place of it (`--instead-of`), from its commits alone, finds the earlier; a check from a snapshot whose facts are cached takes a few seconds. Measured 2026-12-07 at `upstream/main` (27c71477) on 496 open pull requests: of the 89 duplicate pairs, the later one's commits and branch name, without its title or body, find the earlier as the same work in 86, and break the duplicates check in the same 86, which names the earlier in each and never a pull request opened after the later one; the other 3 were alike by their pull requests' titles (2) or a "Fixes #N" in the body (1), which the commits don't say, and each still finds the earlier as changing the same items. 11 of the 13 pairs alike only by title are found by the commits' subjects. A check takes 5.7 s for a branch and 5.4 s for an open pull request (medians of five), about what the report takes, as it builds the report. Two local branches of open pull requests, one a commit behind its pull request and one amended since, are each checked in their pull request's place |
 | 8 | Several pull requests at once: a topic, a lane's first N, or chosen ones, drawn as nodes sized by their score, with edges by relation (conflicts, the same items, stacked, the same work), and the set of most value that merges without conflicts, in the order to merge it, with what then needs a rebase | A maintainer reads from it which pull requests to merge together, and in what order, without opening each |
 
-### M4: Hugging Face repositories
+### M4: Lean
+
+Lean comes before the rest of Hugging Face. It is a second language whose
+module imports give L1 exactly; Mathlib's backlog is larger than any
+Hugging Face repository's, and held up by what the work graph is for,
+conflicts and pull requests waiting on others; and Lean itself takes no
+pull requests from outside, so its issues are where outside help counts.
+
+Open backlog on 2026-12-07 (search `total_count`):
+
+| Repository | Language | Open PRs | Open issues |
+|---|---|---|---|
+| leanprover-community/mathlib4 | Lean | 2,989 (760 drafts) | 292 |
+| leanprover/lean4 | Lean, C++ | 769 (424 drafts) | 1,288 |
+| leanprover-community/batteries | Lean | 52 | 25 |
+| leanprover/vscode-lean4 | TypeScript | 13 | 52 |
+
+Plan:
+
+1. **Shared fixes first.** The next-targets research of 2026-12-05 found
+   what any second target needs before its features, and Mathlib needs
+   each: comparing a PR with its own base branch rather than always
+   `--rev`; a workflow with a page, history and board per target, not one
+   wired to Candle; and scale, as merges are cached by revision, so every
+   pair is merged again each day, and the work clone copies the whole
+   object store. Merges cached by heads and the work clone through git
+   alternates come before a daily Mathlib run.
+2. **Mathlib next: the order of its pull requests.** Its labels say where
+   the backlog is stuck: of the open PRs, 1,264 are labeled
+   `merge-conflict`, 707 `awaiting-author`, 561 `blocked-by-other-PR` and
+   335 `WIP` (a PR may have several). It takes pull requests from anyone,
+   and its CI already does part of the work, so the first step is reading
+   what it has: a bot labels a PR `blocked-by-other-PR` from the
+   "- [ ] depends on: #N" lines in its description (`dependent-issues.yml`),
+   another labels a PR that conflicts with master (`PR_summary.yml`), and
+   others report the declarations a PR changes and duplicate declarations
+   (`decls-diff.yml`, `duplicate_decls_report.yml`). The community's
+   `queueboard` lists PRs by review state. What the report adds is how open
+   PRs relate to each other (conflicts between them, not only with master;
+   the same work twice; `related` for authors), reach, and an order. Votes
+   are rare on its PRs, as on every target the research measured (131 of
+   2,989 have any reaction), so the order runs on conflicts and review time
+   until another value signal joins, such as approvals. It needs:
+   - a Lean backend for L1: the module graph from each file's `import`
+     lines (`import Mathlib.Algebra.Group.Basic` is
+     `Mathlib/Algebra/Group/Basic.lean`), exact and cheap. A change's reach
+     is the modules that import its files, directly or not: what it makes
+     Mathlib rebuild, a cost Mathlib watches. End points are its areas, the
+     directories its `t-*` labels name, so reach is counted per area as
+     Candle's is per kind;
+   - L2: declarations (`theorem`, `lemma`, `def`, `instance`, `structure`,
+     `class`, `inductive`, `abbrev`) under their namespaces, found by their
+     keywords, for overlaps and duplicates. Lean's syntax is extensible, so
+     L3 is Lean's own: the `.ilean` files a build writes, which hold each
+     declaration's references (to evaluate);
+   - stacks from its "depends on" lines as well as from shared commits, and
+     lanes that leave out PRs waiting on their author or on another PR;
+   - scale: six times Candle's open PRs, so the pairwise conflicts and the
+     work clone are measured before the first full run.
+3. **Lean's issues then.** lean4 takes pull requests only from the Lean
+   FRO and a small set of regular contributors; others are closed
+   automatically, and its guide asks for an issue instead. Of its 1,288
+   open issues, 736 are labeled `bug` and 177 `RFC`; 972 have a priority
+   (51 `P-high`, 528 `P-medium`, 393 `P-low`) and 146 no label. Its bug
+   template asks for a minimal, self-contained example, with no dependency
+   on Mathlib or Batteries and tested on the latest nightly, and asks
+   readers to add a thumbs-up to the issues that matter to them, which is
+   what votes count: unlike PRs, 483 of its open issues have a reaction
+   (286 of the 736 bugs). So for each open issue, the report says:
+   - **whether it still happens, and whether a fix works.** Each bug's
+     Lean code blocks run on the latest release and nightly toolchains
+     (`elan`), and on each fix branch of a fork (the target's `[fork]`),
+     each in a sandbox (no network, a directory of its own, limits on time
+     and memory), since an example can run anything through `#eval`. A fix
+     branch is named for its issue (`fix/4321`), and read as `related`
+     reads a branch. Its commits don't name the issue: GitHub shows a
+     commit that names an issue on the issue's timeline each time it is
+     pushed, forks included, and a branch rebased onto each release would
+     show there every month. It is built into a toolchain once per head and
+     linked with `elan toolchain link`, and each result is cached by the
+     example and the toolchain's commit.
+     Each result goes beside what the issue says happens: it fails as
+     described, it passes, or it can't run on its own (it needs Mathlib, a
+     file or a project). Together they say what to do: passing on nightly,
+     it is fixed already (to confirm, then close); failing on nightly and
+     passing on a branch, a fix to offer; failing on both, still open.
+     Every runnable example also runs on every branch, so a branch that
+     changes another issue's result says so: a duplicate it fixes too, or a
+     regression. Nothing is posted: a contributor checks each one and
+     comments once, with the nightly it fails on, the cause, and the branch
+     and its test;
+   - for each fix branch, what `related` says of it against lean4's open
+     pull requests: the FRO's work it conflicts with or changes the same
+     declarations as, and its lane and risk, where a change to the kernel
+     (`src/kernel`) is careful. A branch that adds no test says so, and the
+     tests it adds run on nightly too, where they should fail (to check
+     against lean4's test layout);
+   - its duplicates among the issues, by title and by the declarations,
+     tactics and options it names;
+   - the open or merged pull requests that fix it, from closing references;
+   - its place in an order by votes, with its priority label shown.
+
+   That order is the maintainers'. A fixer's is another: the issues an
+   outside fix is most worth making. An issue is a candidate when it is a
+   bug whose example runs on its own and still fails on nightly, no open
+   pull request closes it and no fix branch is offered for it, and the
+   triage team has labeled it `P-medium` or `P-low`, one the FRO may not
+   or doesn't plan to work on, where an outside fix adds most. `P-high`
+   issues are the FRO's to fix, and an issue not yet triaged waits for its
+   label. Candidates go by `(1 + votes)^a x w`, where votes are its
+   thumbs-up and its duplicates', `a` is `votes` in the target's
+   `[issues]`, and `w` is its label's weight in `priority` there;
+   `P-medium` weighs more than `P-low`, as the guide says an outside fix's
+   priority generally follows the label's.
+   Each place shows its parts. A fixer takes candidates from the top, and
+   an issue leaves the list once a branch fixes it.
+4. **Batteries** then needs only a new TOML file, as a Lean repository
+   should after Mathlib.
+
+### M5: Hugging Face and PyTorch
 
 Open backlog on 2026-11-25 (GraphQL `totalCount`):
 
@@ -769,8 +899,8 @@ Open backlog on 2026-11-25 (GraphQL `totalCount`):
 
 `text-generation-inference` is archived.
 
-The large backlogs are all Python, so the second language matters more than
-the second repository. Plan:
+The large backlogs are all Python, so Python matters more than the next
+Rust repository. Plan:
 
 1. **`tokenizers` first.** Rust, so it tests whether the config schema
    generalizes without any new code. Its Python, Node and WASM bindings live
@@ -787,10 +917,17 @@ the second repository. Plan:
      one logical change spread across many files. Weight the generated side as
      `generated` (0) and attribute reach to the source. Verify this in a
      snapshot before designing it.
-3. **`diffusers`, `datasets`, `lerobot`** after that. Each one gets a snapshot
-   like Candle's first, so its fixtures exist before its config does.
+3. **`diffusers`, then PyTorch, then `lerobot` and `datasets`.** Each one
+   gets a snapshot like Candle's first, so its fixtures exist before its
+   config does. PyTorch (4,317 open PRs and 14,908 open issues on
+   2026-12-07) is scoped to one backend: MPS alone is Candle-sized, 123
+   open PRs in the research. It needs stacks made with `ghstack`, whose
+   PRs share no commits (each PR's base tree is the head tree of the one
+   below it, in 64 of 64 sampled), diffs from the base commit, and a filter
+   by path. Its reverts, each with a reason and a class, are the best
+   ground truth found for M7.
 
-### M8: Linux kernel (long term)
+### M9: Linux kernel (long term)
 
 The kernel is the hardest test of running from outside, and the furthest from
 Candle's shape:
@@ -812,7 +949,7 @@ Candle's shape:
   Kconfig, so reach needs a set of reference configs. For L3, `scip-clang`
   (to evaluate) indexes from `compile_commands.json`.
 - **Ground truth for bugs raised.** `Fixes:` trailers are standard (see
-  [prior art](research/prior-art.md#linux-kernel-general-knowledge)), so M6
+  [prior art](research/prior-art.md#linux-kernel-general-knowledge)), so M7
   has years of declared regressions to calibrate against.
 - **Scale.** Far more traffic than any GitHub target. Ingest has to be
   incremental from the first run.
