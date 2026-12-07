@@ -365,8 +365,15 @@ fn build_report(
     )?;
     // The order doesn't need the map, so a map that can't be read is a
     // warning.
-    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)
-        .unwrap_or_else(|error| repeats::Repeats::failed(format!("{error:#}")));
+    let repeats = repeats::read(
+        &work,
+        &commit,
+        &classifier,
+        &scorer,
+        &config.repeats,
+        &gathered.facts,
+    )
+    .unwrap_or_else(|error| repeats::Repeats::failed(format!("{error:#}")));
     let report = Report::build(&Inputs {
         repo: &repo,
         rev,
@@ -536,7 +543,14 @@ fn record_facts(
     }
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
     let scorer = Scorer::new(&config)?;
-    let repeats = repeats::read(&work, &commit, &classifier, &scorer, &config.repeats)?;
+    let repeats = repeats::read(
+        &work,
+        &commit,
+        &classifier,
+        &scorer,
+        &config.repeats,
+        &gathered.facts,
+    )?;
     let recorded = GitFixture {
         repository: repo,
         rev: commit,

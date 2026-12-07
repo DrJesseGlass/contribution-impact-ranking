@@ -50100,6 +50100,998 @@
           }
         ]
       }
+    ],
+    "changes": [
+      {
+        "number": 3379,
+        "adds": [
+          {
+            "file": "candle-core/src/quantized/wgpu.rs",
+            "item": "QWgpuStorage::quantize_onto",
+            "start": 263,
+            "end": 279,
+            "like": {
+              "file": "candle-core/src/quantized/metal.rs",
+              "item": "QMetalStorage::quantize_onto",
+              "start": 201,
+              "end": 220,
+              "tokens": 125,
+              "similarity": 0.61
+            }
+          },
+          {
+            "file": "candle-core/src/quantized/wgpu.rs",
+            "item": "QWgpuStorage::quantize_imatrix_onto",
+            "start": 300,
+            "end": 321,
+            "like": {
+              "file": "candle-core/src/quantized/metal.rs",
+              "item": "QMetalStorage::quantize_imatrix_onto",
+              "start": 175,
+              "end": 199,
+              "tokens": 129,
+              "similarity": 0.62
+            }
+          },
+          {
+            "file": "candle-wasm-tests/src/lib.rs",
+            "item": "to_vec2_round_async",
+            "start": 91,
+            "end": 99,
+            "like": {
+              "file": "candle-core/src/test_utils.rs",
+              "item": "to_vec2_round",
+              "start": 49,
+              "end": 57,
+              "tokens": 78,
+              "similarity": 0.62
+            }
+          },
+          {
+            "file": "candle-wasm-tests/src/lib.rs",
+            "item": "to_vec3_round_async",
+            "start": 101,
+            "end": 113,
+            "like": {
+              "file": "candle-core/src/test_utils.rs",
+              "item": "to_vec3_round",
+              "start": 59,
+              "end": 71,
+              "tokens": 96,
+              "similarity": 0.67
+            }
+          }
+        ]
+      },
+      {
+        "number": 3424,
+        "adds": [
+          {
+            "file": "candle-core/src/rocm_backend/device.rs",
+            "item": "DeviceId::new",
+            "start": 18,
+            "end": 22,
+            "like": {
+              "file": "candle-core/src/tensor.rs",
+              "item": "TensorId::new",
+              "start": 17,
+              "end": 22,
+              "tokens": 47,
+              "similarity": 1.0
+            },
+            "family": {
+              "piece": "DeviceId",
+              "name": "DeviceId::new",
+              "copies": 3,
+              "shared": [
+                {
+                  "file": "candle-core/src/tensor.rs",
+                  "item": "TensorId::new",
+                  "start": 17,
+                  "end": 22,
+                  "tokens": 47,
+                  "similarity": 1.0
+                }
+              ]
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "gemm_config",
+            "start": 123,
+            "end": 209,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "gemm_config",
+              "start": 1402,
+              "end": 1492,
+              "tokens": 701,
+              "similarity": 0.64,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::affine",
+            "start": 1229,
+            "end": 1233,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::affine",
+              "start": 1707,
+              "end": 1711,
+              "tokens": 48,
+              "similarity": 0.67,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::powf",
+            "start": 1235,
+            "end": 1239,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::powf",
+              "start": 1713,
+              "end": 1717,
+              "tokens": 46,
+              "similarity": 0.65,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::elu",
+            "start": 1241,
+            "end": 1245,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::elu",
+              "start": 1719,
+              "end": 1723,
+              "tokens": 46,
+              "similarity": 0.65,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::reduce_op",
+            "start": 1247,
+            "end": 1251,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::reduce_op",
+              "start": 1725,
+              "end": 1729,
+              "tokens": 48,
+              "similarity": 0.67,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::binary_impl",
+            "start": 1383,
+            "end": 1387,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::binary_impl",
+              "start": 1743,
+              "end": 1752,
+              "tokens": 53,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map1::map",
+            "start": 21,
+            "end": 35,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map1::map",
+              "start": 18,
+              "end": 35,
+              "tokens": 328,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map2::map",
+            "start": 49,
+            "end": 63,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2::map",
+              "start": 48,
+              "end": 63,
+              "tokens": 443,
+              "similarity": 0.81,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map3::map",
+            "start": 79,
+            "end": 102,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2::map",
+              "start": 48,
+              "end": 63,
+              "tokens": 443,
+              "similarity": 0.78,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-rocm-kernels/src/kernel.rs",
+            "item": "DType::size_in_bytes",
+            "start": 157,
+            "end": 168,
+            "like": {
+              "file": "candle-metal-kernels/src/lib.rs",
+              "item": "DType::size_in_bytes",
+              "start": 39,
+              "end": 48,
+              "tokens": 54,
+              "similarity": 0.79
+            }
+          }
+        ]
+      },
+      {
+        "number": 3450,
+        "adds": [
+          {
+            "file": "candle-transformers/src/models/granite_docling/config.rs",
+            "item": "TextConfig",
+            "start": 25,
+            "end": 49,
+            "like": {
+              "file": "candle-transformers/src/models/persimmon.rs",
+              "item": "Config",
+              "start": 28,
+              "end": 46,
+              "tokens": 88,
+              "similarity": 0.75,
+              "endpoint": "candle-transformers/src/models/persimmon.rs"
+            },
+            "family": {
+              "piece": "Config",
+              "name": "Config",
+              "copies": 2
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/quantized.rs",
+            "item": "RotaryEmbedding::apply",
+            "start": 60,
+            "end": 68,
+            "like": {
+              "file": "candle-transformers/src/models/deepseek2.rs",
+              "item": "DeepSeekV2RotaryEmbedding::forward",
+              "start": 483,
+              "end": 498,
+              "tokens": 116,
+              "similarity": 0.68,
+              "endpoint": "candle-transformers/src/models/deepseek2.rs"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::apply_rotary_emb_qkv",
+              "copies": 23
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/quantized.rs",
+            "item": "DecoderLayer::new",
+            "start": 241,
+            "end": 253,
+            "like": {
+              "file": "candle-transformers/src/models/phi3.rs",
+              "item": "DecoderLayer::new",
+              "start": 310,
+              "end": 326,
+              "tokens": 107,
+              "similarity": 0.63,
+              "endpoint": "candle-transformers/src/models/phi3.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::new",
+              "copies": 28
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/quantized.rs",
+            "item": "DecoderLayer::forward",
+            "start": 255,
+            "end": 269,
+            "like": {
+              "file": "candle-transformers/src/models/glm4_new.rs",
+              "item": "DecoderLayer::forward",
+              "start": 280,
+              "end": 291,
+              "tokens": 113,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/glm4_new.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::forward",
+              "copies": 46
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/text.rs",
+            "item": "RotaryEmbedding::apply",
+            "start": 50,
+            "end": 57,
+            "like": {
+              "file": "candle-transformers/src/models/mistral.rs",
+              "item": "RotaryEmbedding::apply_rotary_emb_qkv",
+              "start": 138,
+              "end": 150,
+              "tokens": 104,
+              "similarity": 0.65,
+              "endpoint": "candle-transformers/src/models/mistral.rs"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::apply_rotary_emb_qkv",
+              "copies": 23
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/text.rs",
+            "item": "Mlp::new",
+            "start": 196,
+            "end": 207,
+            "like": {
+              "file": "candle-transformers/src/models/helium.rs",
+              "item": "MLP::new",
+              "start": 112,
+              "end": 125,
+              "tokens": 101,
+              "similarity": 0.67,
+              "endpoint": "candle-transformers/src/models/helium.rs"
+            },
+            "family": {
+              "piece": "MLP",
+              "name": "MLP::new",
+              "copies": 6
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/text.rs",
+            "item": "DecoderLayer::new",
+            "start": 230,
+            "end": 246,
+            "like": {
+              "file": "candle-transformers/src/models/phi3.rs",
+              "item": "DecoderLayer::new",
+              "start": 310,
+              "end": 326,
+              "tokens": 107,
+              "similarity": 0.91,
+              "endpoint": "candle-transformers/src/models/phi3.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::new",
+              "copies": 28
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/granite_docling/text.rs",
+            "item": "DecoderLayer::forward",
+            "start": 248,
+            "end": 262,
+            "like": {
+              "file": "candle-transformers/src/models/glm4_new.rs",
+              "item": "DecoderLayer::forward",
+              "start": 280,
+              "end": 291,
+              "tokens": 113,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/glm4_new.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::forward",
+              "copies": 46
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_siglip.rs",
+            "item": "Attention::forward",
+            "start": 36,
+            "end": 53,
+            "like": {
+              "file": "candle-transformers/src/models/pixtral/vision_model.rs",
+              "item": "Attention::forward",
+              "start": 103,
+              "end": 135,
+              "tokens": 274,
+              "similarity": 0.6,
+              "endpoint": "candle-transformers/src/models/pixtral"
+            },
+            "family": {
+              "piece": "Attention",
+              "name": "Attention::forward",
+              "copies": 2
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_siglip.rs",
+            "item": "EncoderLayer::forward",
+            "start": 106,
+            "end": 114,
+            "like": {
+              "file": "candle-transformers/src/models/blip.rs",
+              "item": "EncoderLayer::forward",
+              "start": 222,
+              "end": 231,
+              "tokens": 79,
+              "similarity": 0.79,
+              "endpoint": "candle-transformers/src/models/blip.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::forward",
+              "copies": 46
+            }
+          }
+        ]
+      },
+      {
+        "number": 3458,
+        "adds": [
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "MlpWeights::new",
+            "start": 50,
+            "end": 63,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "MlpWeights::new",
+              "start": 60,
+              "end": 73,
+              "tokens": 94,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "<MlpWeights as Module>::forward",
+            "start": 67,
+            "end": 73,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "<MlpWeights as Module>::forward",
+              "start": 77,
+              "end": 83,
+              "tokens": 67,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "RotaryEmbedding::new",
+            "start": 83,
+            "end": 106,
+            "like": {
+              "file": "candle-transformers/src/models/gemma4/text.rs",
+              "item": "RotaryEmbedding::new",
+              "start": 62,
+              "end": 83,
+              "tokens": 154,
+              "similarity": 0.92,
+              "endpoint": "candle-transformers/src/models/gemma4"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::new",
+              "copies": 30
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "RotaryEmbedding::apply",
+            "start": 108,
+            "end": 115,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "RotaryEmbedding::apply",
+              "start": 135,
+              "end": 143,
+              "tokens": 136,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::apply_rotary_emb_qkv",
+              "copies": 23
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "AttentionWeights::forward",
+            "start": 172,
+            "end": 220,
+            "like": {
+              "file": "candle-transformers/src/models/z_image/text_encoder.rs",
+              "item": "Attention::forward",
+              "start": 271,
+              "end": 318,
+              "tokens": 431,
+              "similarity": 0.61,
+              "endpoint": "candle-transformers/src/models/z_image"
+            },
+            "family": {
+              "piece": "Attention",
+              "name": "Attention::forward",
+              "copies": 3
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "LayerWeights::new",
+            "start": 232,
+            "end": 261,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "LayerWeights::new",
+              "start": 402,
+              "end": 434,
+              "tokens": 104,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            },
+            "family": {
+              "piece": "LayerWeights",
+              "name": "LayerWeights::new",
+              "copies": 2
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "LayerWeights::forward",
+            "start": 263,
+            "end": 270,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "LayerWeights::forward",
+              "start": 436,
+              "end": 443,
+              "tokens": 74,
+              "similarity": 0.84,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            },
+            "family": {
+              "piece": "DecoderLayer",
+              "name": "DecoderLayer::forward",
+              "copies": 46
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_qwen3_embed.rs",
+            "item": "EmbeddingModel::from_gguf",
+            "start": 285,
+            "end": 350,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "ModelWeights::from_gguf",
+              "start": 463,
+              "end": 536,
+              "tokens": 511,
+              "similarity": 0.77,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            },
+            "family": {
+              "piece": "ModelWeights",
+              "name": "ModelWeights::from_gguf",
+              "copies": 2
+            }
+          }
+        ]
+      },
+      {
+        "number": 3801,
+        "adds": [
+          {
+            "file": "candle-core/src/quantized/rocm/kernels.rs",
+            "item": "has_dequantize_kernel",
+            "start": 79,
+            "end": 96,
+            "like": {
+              "file": "candle-core/src/quantized/fast_mmq.rs",
+              "item": "supports",
+              "start": 22,
+              "end": 37,
+              "tokens": 57,
+              "similarity": 0.84
+            },
+            "family": {
+              "piece": "supports",
+              "name": "supports",
+              "copies": 2
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/device.rs",
+            "item": "DeviceId::new",
+            "start": 16,
+            "end": 20,
+            "like": {
+              "file": "candle-core/src/tensor.rs",
+              "item": "TensorId::new",
+              "start": 17,
+              "end": 22,
+              "tokens": 47,
+              "similarity": 1.0
+            },
+            "family": {
+              "piece": "DeviceId",
+              "name": "DeviceId::new",
+              "copies": 3,
+              "shared": [
+                {
+                  "file": "candle-core/src/tensor.rs",
+                  "item": "TensorId::new",
+                  "start": 17,
+                  "end": 22,
+                  "tokens": 47,
+                  "similarity": 1.0
+                }
+              ]
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::affine",
+            "start": 145,
+            "end": 149,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::affine",
+              "start": 1707,
+              "end": 1711,
+              "tokens": 48,
+              "similarity": 0.67,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::powf",
+            "start": 151,
+            "end": 155,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::powf",
+              "start": 1713,
+              "end": 1717,
+              "tokens": 46,
+              "similarity": 0.65,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::elu",
+            "start": 157,
+            "end": 161,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::elu",
+              "start": 1719,
+              "end": 1723,
+              "tokens": 46,
+              "similarity": 0.65,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::reduce_op",
+            "start": 163,
+            "end": 167,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::reduce_op",
+              "start": 1725,
+              "end": 1729,
+              "tokens": 48,
+              "similarity": 0.67,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::cmp",
+            "start": 169,
+            "end": 173,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::cmp",
+              "start": 1731,
+              "end": 1735,
+              "tokens": 53,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::binary_impl",
+            "start": 185,
+            "end": 189,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::binary_impl",
+              "start": 1743,
+              "end": 1752,
+              "tokens": 53,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::where_cond",
+            "start": 191,
+            "end": 195,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::where_cond",
+              "start": 1817,
+              "end": 1828,
+              "tokens": 55,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::gather",
+            "start": 319,
+            "end": 323,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::gather",
+              "start": 2213,
+              "end": 2217,
+              "tokens": 50,
+              "similarity": 0.68,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/mod.rs",
+            "item": "<RocmStorage as BackendStorage>::index_select",
+            "start": 363,
+            "end": 367,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::index_select",
+              "start": 2208,
+              "end": 2212,
+              "tokens": 50,
+              "similarity": 0.68,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/ops_conv.rs",
+            "item": "Im2Col::hw_out",
+            "start": 89,
+            "end": 93,
+            "like": {
+              "file": "candle-nn/examples/cpu_benchmarks.rs",
+              "item": "Im2Col::hw_out",
+              "start": 33,
+              "end": 37,
+              "tokens": 73,
+              "similarity": 1.0
+            },
+            "family": {
+              "piece": "Im2Col",
+              "name": "Im2Col::hw_out",
+              "copies": 3,
+              "shared": [
+                {
+                  "file": "candle-nn/examples/cpu_benchmarks.rs",
+                  "item": "Im2Col::hw_out",
+                  "start": 33,
+                  "end": 37,
+                  "tokens": 73,
+                  "similarity": 1.0
+                }
+              ]
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/ops_conv.rs",
+            "item": "conv_transpose1d",
+            "start": 337,
+            "end": 391,
+            "like": {
+              "file": "candle-core/src/cuda_backend/mod.rs",
+              "item": "<CudaStorage as BackendStorage>::conv_transpose1d",
+              "start": 1952,
+              "end": 2009,
+              "tokens": 313,
+              "similarity": 0.6,
+              "endpoint": "candle-core/src/cuda_backend"
+            },
+            "family": {
+              "piece": "CpuStorage",
+              "name": "<CpuStorage as BackendStorage>::conv_transpose1d",
+              "copies": 2
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map1::map",
+            "start": 27,
+            "end": 41,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map1::map",
+              "start": 18,
+              "end": 35,
+              "tokens": 328,
+              "similarity": 0.76,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map2::map",
+            "start": 55,
+            "end": 70,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2::map",
+              "start": 48,
+              "end": 63,
+              "tokens": 443,
+              "similarity": 0.89,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map2Any::map",
+            "start": 85,
+            "end": 100,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2Any::map",
+              "start": 180,
+              "end": 193,
+              "tokens": 317,
+              "similarity": 0.7,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map1Any::map",
+            "start": 117,
+            "end": 139,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map1Any::map",
+              "start": 150,
+              "end": 167,
+              "tokens": 318,
+              "similarity": 0.69,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map2InPlace::map",
+            "start": 153,
+            "end": 174,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2InPlace::map",
+              "start": 117,
+              "end": 138,
+              "tokens": 365,
+              "similarity": 0.88,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-core/src/rocm_backend/utils.rs",
+            "item": "Map3::map",
+            "start": 191,
+            "end": 218,
+            "like": {
+              "file": "candle-core/src/cuda_backend/utils.rs",
+              "item": "Map2::map",
+              "start": 48,
+              "end": 63,
+              "tokens": 443,
+              "similarity": 0.8,
+              "endpoint": "candle-core/src/cuda_backend"
+            }
+          },
+          {
+            "file": "candle-rocm-kernels/src/lib.rs",
+            "item": "ALL_IDS",
+            "start": 58,
+            "end": 70,
+            "like": {
+              "file": "candle-kernels/src/lib.rs",
+              "item": "ALL_IDS",
+              "start": 21,
+              "end": 33,
+              "tokens": 68,
+              "similarity": 1.0
+            }
+          }
+        ]
+      },
+      {
+        "number": 4110,
+        "adds": [
+          {
+            "file": "candle-transformers/src/models/quantized_muse_glimmer.rs",
+            "item": "RotaryEmbedding::new",
+            "start": 193,
+            "end": 214,
+            "like": {
+              "file": "candle-transformers/src/models/gemma4/text.rs",
+              "item": "RotaryEmbedding::new",
+              "start": 62,
+              "end": 83,
+              "tokens": 154,
+              "similarity": 1.0,
+              "endpoint": "candle-transformers/src/models/gemma4"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::new",
+              "copies": 30
+            }
+          },
+          {
+            "file": "candle-transformers/src/models/quantized_muse_glimmer.rs",
+            "item": "RotaryEmbedding::apply",
+            "start": 216,
+            "end": 227,
+            "like": {
+              "file": "candle-transformers/src/models/quantized_qwen3.rs",
+              "item": "RotaryEmbedding::apply",
+              "start": 135,
+              "end": 143,
+              "tokens": 136,
+              "similarity": 0.82,
+              "endpoint": "candle-transformers/src/models/quantized_qwen3.rs"
+            },
+            "family": {
+              "piece": "RotaryEmbedding",
+              "name": "RotaryEmbedding::apply_rotary_emb_qkv",
+              "copies": 23
+            }
+          }
+        ]
+      }
     ]
   }
 }

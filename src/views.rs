@@ -1332,6 +1332,7 @@ mod tests {
             score: 0.0,
             conflicts: Vec::new(),
             conflicts_with_rev: false,
+            replaced: 0,
             cluster: None,
             base_of: Vec::new(),
             bumps: Vec::new(),

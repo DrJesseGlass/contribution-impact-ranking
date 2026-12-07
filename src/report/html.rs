@@ -24,7 +24,7 @@ use crate::checks::{self, Check};
 use crate::conflicts::Conflict;
 use crate::fixes::How;
 use crate::order::Lane;
-use crate::repeats::CodeCopy;
+use crate::repeats::{Added, CodeCopy};
 use crate::scores::Tier;
 use crate::topics;
 use crate::views::Views;
@@ -122,8 +122,9 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         out,
         "<section id=\"review\" class=\"tab\">\n<h2>Review order</h2>\n<p class=\"intro\">Three \
          queues, each reviewed from the top. Risk decides the lane; within a lane, pull requests \
-         go by a score that votes and conflicts with other pull requests raise and review time \
-         lowers, and a pull request comes after the ones it is stacked on.</p>\n<div id=\"lanes\"></div>"
+         go by a score that votes, conflicts with other pull requests and copies of repeated code \
+         replaced raise, and review time lowers, and a pull request comes after the ones it is \
+         stacked on.</p>\n<div id=\"lanes\"></div>"
     );
     for lane in Lane::ALL {
         lane_table(&mut out, report, lane);
@@ -822,7 +823,8 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
 /// The factors of a change's score that its counts and the target's
 /// exponents leave in, each with its exponent unless that is 1:
 /// `(1 + 2 votes) x (1 + 3 conflicts) over 1.6 h`, or `no votes or
-/// conflicts, over 12 min`.
+/// conflicts, over 12 min`. Copies replaced are named only when there are
+/// some, as few changes replace any.
 fn factors(report: &Report, change: &ChangeReport) -> String {
     let weights = &report.rank_weights;
     let power = |exponent: f64| {
@@ -848,6 +850,13 @@ fn factors(report: &Report, change: &ChangeReport) -> String {
         } else {
             product.push(format!("(1 + {}){}", counted(count, noun), power(exponent)));
         }
+    }
+    if change.replaced > 0 && weights.replaced > 0.0 {
+        product.push(format!(
+            "(1 + {} replaced){}",
+            counted_as(change.replaced, "copy", "copies"),
+            power(weights.replaced)
+        ));
     }
     let text = match (product.is_empty(), none.is_empty()) {
         (false, _) => product.join(" x "),
@@ -1038,6 +1047,47 @@ fn work(out: &mut String, report: &Report, change: &ChangeReport) {
             counted_as(edited, "family", "families")
         ));
     }
+    if let Some(copies) = report
+        .repeats
+        .of(change.number)
+        .filter(|c| !c.replaces.is_empty())
+    {
+        let list: String = copies
+            .replaces
+            .iter()
+            .map(|replaced| {
+                let cuts: Vec<String> = replaced
+                    .cuts
+                    .iter()
+                    .map(|cut| {
+                        let how = if cut.left == 0 {
+                            "removed".to_string()
+                        } else {
+                            format!("cut from {} lines to {}", cut.lines, cut.left)
+                        };
+                        format!(
+                            "<code>{}</code> in <code>{}</code> {how}",
+                            esc(&cut.item),
+                            esc(&cut.file)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<li><a href=\"#{}\"><code>{}</code></a>: {} of {} copies; {}</li>",
+                    repeat_id(&replaced.family.piece),
+                    esc(&replaced.family.name),
+                    replaced.count,
+                    replaced.family.copies,
+                    cuts.join(", ")
+                )
+            })
+            .collect();
+        parts.push(format!(
+            "<details><summary>replaces <a href=\"#term-copies-replaced\">{}</a> of repeated \
+             code</summary><ul>{list}</ul></details>",
+            counted_as(copies.replaced(), "copy", "copies")
+        ));
+    }
     if parts.is_empty() {
         let _ = write!(out, "-");
     }
@@ -1147,6 +1197,12 @@ fn principle(report: &Report, name: &str) -> String {
              doesn't add. An addition is reviewed as a whole of its own, and the other edits \
              are a pull request of their own."
         }
+        "copies-code" => {
+            "It adds a function, method or type like code in another file, which one shared \
+             version could serve: calling the code it copies, or sharing one version of both, \
+             keeps them from drifting apart. Moving code isn't copying it, nor is adding a \
+             shared version that replaces copies."
+        }
         "too-large" => {
             return format!(
                 "It has more effective lines than one review covers, {:.0} here: reviewers find \
@@ -1239,6 +1295,7 @@ fn check_evidence(report: &Report, number: u64, check: &Check) -> String {
             all.join("; ")
         }
         Check::EditsOthers { adds, edits } => esc(&describe_edits(adds, edits)),
+        Check::CopiesCode { copies } => copies_evidence(report, copies),
         Check::TooLarge {
             effective,
             hours,
@@ -1541,9 +1598,11 @@ fn repeats(out: &mut String, report: &Report) {
          the most common name names, and families are grouped by the type their items belong \
          to, the most lines one version would replace first. A shared version is a copy outside \
          the end points, which the others could call. Under a topic, only the pieces its pull \
-         requests edit are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
+         requests edit, copy or replace are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
          the {} items compared; one version of each family would replace {} lines. {} \
-         families have a shared version, and open pull requests edit {}.</p>",
+         families have a shared version, and open pull requests edit {}. Of the open pull \
+         requests, {} copies of repeated code, and {} <a href=\"#check-copies-code\">code in \
+         other files</a>.</p>",
         repeats.pieces.len(),
         repeats.files,
         esc(&report.rev),
@@ -1558,25 +1617,47 @@ fn repeats(out: &mut String, report: &Report) {
             .filter(|f| !f.shared().is_empty())
             .count(),
         repeats.families().filter(|f| !f.changes.is_empty()).count(),
+        match report.changes.iter().filter(|c| c.replaced > 0).count() {
+            1 => "1 replaces".to_string(),
+            n => format!("{n} replace"),
+        },
+        match report
+            .changes
+            .iter()
+            .filter(|c| c.checks.iter().any(|check| check.name() == "copies-code"))
+            .count()
+        {
+            1 => "1 copies".to_string(),
+            n => format!("{n} copy"),
+        },
     );
-    let blob = |copy: &CodeCopy| {
-        format!(
-            "<a href=\"https://github.com/{}/blob/{}/{}#L{}-L{}\"><code>{}</code>:{}</a>",
-            esc(&report.repository),
-            esc(&report.commit),
-            esc(&copy.file),
-            copy.start,
-            copy.end,
-            esc(&copy.file),
-            copy.start
-        )
-    };
+    // The pull requests that copy or replace each piece's code.
+    let mut copying: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for copies in &repeats.changes {
+        let pieces = (copies.adds.iter().filter_map(|a| a.family.as_ref()))
+            .chain(copies.replaces.iter().map(|r| &r.family));
+        for family in pieces {
+            copying
+                .entry(family.piece.as_str())
+                .or_default()
+                .push(copies.number);
+        }
+    }
     for piece in &repeats.pieces {
-        let changes: Vec<u64> = piece
+        let mut changes: Vec<u64> = piece
             .families
             .iter()
             .flat_map(|f| f.changes.iter().copied())
+            .chain(
+                copying
+                    .get(piece.name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
             .collect();
+        changes.sort_unstable();
+        changes.dedup();
         let _ = writeln!(
             out,
             "<div class=\"entry\"{}>\n<h3 id=\"{}\">{}</h3>\n<p class=\"note\">{}, {} \
@@ -1624,7 +1705,7 @@ fn repeats(out: &mut String, report: &Report) {
                     };
                     format!(
                         "<li>{} <code>{}</code>, {} lines, {}% alike{shared}</li>",
-                        blob(copy),
+                        blob(report, copy),
                         esc(&copy.item),
                         copy.lines(),
                         percent(copy.similarity)
@@ -1641,7 +1722,11 @@ fn repeats(out: &mut String, report: &Report) {
             } else {
                 format!("{least} to {most}")
             };
-            let shared: Vec<String> = family.shared().into_iter().map(&blob).collect();
+            let shared: Vec<String> = family
+                .shared()
+                .into_iter()
+                .map(|c| blob(report, c))
+                .collect();
             let shared = if shared.is_empty() {
                 "none".to_string()
             } else {
@@ -1667,6 +1752,57 @@ fn repeats(out: &mut String, report: &Report) {
         let _ = writeln!(out, "</tbody>\n</table>\n</div>");
     }
     let _ = writeln!(out, "</section>");
+}
+
+/// A copy, linked to its lines on GitHub at the commit compared.
+fn blob(report: &Report, copy: &CodeCopy) -> String {
+    format!(
+        "<a href=\"https://github.com/{}/blob/{}/{}#L{}-L{}\"><code>{}</code>:{}</a>",
+        esc(&report.repository),
+        esc(&report.commit),
+        esc(&copy.file),
+        copy.start,
+        copy.end,
+        esc(&copy.file),
+        copy.start
+    )
+}
+
+/// The items a change adds that copy code, each with the code it is most
+/// like, linked, and that code's family or shared version.
+fn copies_evidence(report: &Report, copies: &[Added]) -> String {
+    let items: String = copies
+        .iter()
+        .map(|added| {
+            let like = &added.like;
+            let of = match &added.family {
+                Some(family) => {
+                    let shared = match family.shared.first() {
+                        Some(shared) => format!("; the shared version is {}", blob(report, shared)),
+                        None => String::new(),
+                    };
+                    format!(
+                        ", one of <a href=\"#{}\">{} copies</a>{shared}",
+                        repeat_id(&family.piece),
+                        family.copies
+                    )
+                }
+                None => String::new(),
+            };
+            format!(
+                "<li><code>{}</code> in <code>{}</code>, {}% like <code>{}</code> in {}{of}</li>",
+                esc(&added.item),
+                esc(&added.file),
+                percent(like.similarity),
+                esc(&like.item),
+                blob(report, like)
+            )
+        })
+        .collect();
+    format!(
+        "<details><summary>{} like code in other files</summary><ul>{items}</ul></details>",
+        counted(copies.len(), "item")
+    )
 }
 
 /// The id of a piece of repeated code: `repeat-` and its name, with what
@@ -1918,15 +2054,18 @@ fn glossary(out: &mut String, report: &Report) {
         }
     };
     let score = format!(
-        "(1 + votes){} x (1 + conflicts){} / review hours{}. One is added to each count, so that \
-         none makes it 0, and a review counts at least a minute: a pull request with no votes or \
-         conflicts that takes an hour scores 1. The target sets each factor's exponent, here \
-         votes {}, conflicts {} and review hours {}; one of 0 leaves the factor out",
+        "(1 + votes){} x (1 + conflicts){} x (1 + copies replaced){} / review hours{}. One is added to each count, so that none makes it 0, \
+         and a review counts at least a minute: a pull request with no votes, conflicts or \
+         copies replaced that takes an hour scores 1. The target sets each factor's exponent, \
+         here votes {}, conflicts {}, copies replaced {} and review hours {}; one of 0 leaves \
+         the factor out",
         power(weights.votes),
         power(weights.conflicts),
+        power(weights.replaced),
         power(weights.hours),
         weights.votes,
         weights.conflicts,
+        weights.replaced,
         weights.hours
     );
     let careful = if rules.careful.is_empty() {
@@ -2056,6 +2195,15 @@ fn glossary(out: &mut String, report: &Report) {
                  outside the end points, which the others could call.",
                 percent(report.repeats.settings.similarity)
             ),
+        ),
+        (
+            "copies-replaced",
+            "Copies replaced",
+            "Copies of repeated code a pull request removes, or cuts to half their lines or \
+             fewer, from files it keeps, less the copies of the same code it adds: one that adds \
+             a shared version and has twenty models call it replaces 19, and one that moves code, \
+             to another file, a test or within its own, replaces none. Merged, there is less to keep in step, so they count in its score."
+                .to_string(),
         ),
         (
             "work-graph",

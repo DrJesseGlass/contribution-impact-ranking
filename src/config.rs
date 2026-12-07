@@ -117,6 +117,11 @@ pub struct Rank {
     /// share.
     #[serde(default = "Rank::one")]
     pub conflicts: f64,
+    /// Copies of repeated code it replaces with a shared version (see
+    /// [`crate::repeats::ChangeCopies`]): merged, there is less to keep in
+    /// step.
+    #[serde(default = "Rank::one")]
+    pub replaced: f64,
     /// Its estimated review time.
     #[serde(default = "Rank::one")]
     pub hours: f64,
@@ -133,6 +138,7 @@ impl Default for Rank {
         Self {
             votes: 1.0,
             conflicts: 1.0,
+            replaced: 1.0,
             hours: 1.0,
         }
     }
@@ -568,9 +574,15 @@ impl Config {
         let Rank {
             votes,
             conflicts,
+            replaced,
             hours,
         } = self.rank;
-        for (name, exponent) in [("votes", votes), ("conflicts", conflicts), ("hours", hours)] {
+        for (name, exponent) in [
+            ("votes", votes),
+            ("conflicts", conflicts),
+            ("replaced", replaced),
+            ("hours", hours),
+        ] {
             if !(0.0..=10.0).contains(&exponent) {
                 problems.push(problem(format!("rank.{name}"), "must be from 0 to 10"));
             }
@@ -1018,6 +1030,7 @@ mod tests {
             [rank]
             votes = -1
             conflicts = nan
+            replaced = 10.5
             hours = 400
             [repeats]
             skip = [\"tests\", \"examples\"]
@@ -1040,6 +1053,7 @@ mod tests {
                 "lanes.unbatched[0]",
                 "rank.votes",
                 "rank.conflicts",
+                "rank.replaced",
                 "rank.hours",
                 "repeats.skip[1]",
                 "repeats.similarity",

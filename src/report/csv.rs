@@ -43,6 +43,7 @@ const COLUMNS: &[&str] = &[
     "overlaps",
     "conflicts",
     "conflicts_with_rev",
+    "replaced",
     "score",
     "checks",
     "check_evidence",
@@ -107,6 +108,7 @@ pub fn csv(report: &Report) -> String {
                     report.overlaps_of(*number).count().to_string(),
                     numbered(&change.conflicts),
                     flag(change.conflicts_with_rev),
+                    change.replaced.to_string(),
                     format!("{}", change.score),
                     checks.join(", "),
                     // Evidence holds "; " itself.

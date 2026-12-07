@@ -70,6 +70,9 @@ pub struct Module {
 pub struct Units {
     pub items: Vec<Unit>,
     pub modules: Vec<Module>,
+    /// Its items in tests, which aren't compared, but code a change moves
+    /// there isn't gone.
+    pub tests: Vec<Unit>,
 }
 
 /// The items of a Rust source file, or `None` if it doesn't parse.
@@ -84,12 +87,21 @@ pub fn items(source: &str) -> Option<Vec<ItemSpan>> {
     })
 }
 
-/// The items of a Rust source file outside tests (a `#[cfg(test)]` module
-/// or file, or a `#[test]` function) that have code, with their tokens, and the
-/// modules it declares in other files, or `None` if it doesn't parse. A
-/// trait's method without a default body has no code.
+/// The items of a Rust source file that have code, with their tokens,
+/// those in tests (a `#[cfg(test)]` module or file, or a `#[test]`
+/// function) apart, and the modules it declares in other files, or `None`
+/// if it doesn't parse. A trait's method without a default body has no
+/// code.
 pub fn units(source: &str) -> Option<Units> {
+    units_where(source, &|_, _| true)
+}
+
+/// [`units`], with tokens only for the items `tokens` names, by path and
+/// whether they're in tests: the others have their lines alone, which is
+/// quicker.
+pub fn units_where(source: &str, tokens: &dyn Fn(&str, bool) -> bool) -> Option<Units> {
     let mut modules = Vec::new();
+    let mut tests = Vec::new();
     let items = parsed(source, |found, out: &mut Vec<Unit>| {
         if let Some(module) = found.module {
             modules.push(Module {
@@ -101,19 +113,30 @@ pub fn units(source: &str) -> Option<Units> {
         let Some(code) = found.code else {
             return;
         };
-        if found.test {
-            return;
-        }
         let span = found.node.span();
-        out.push(Unit {
+        let tokens = if tokens(&found.path, found.test) {
+            normalized(code.to_token_stream())
+        } else {
+            Vec::new()
+        };
+        let unit = Unit {
             path: found.path,
             owner: found.owner,
             start: span.start().line,
             end: span.end().line,
-            tokens: normalized(code.to_token_stream()),
-        });
+            tokens,
+        };
+        if found.test {
+            tests.push(unit);
+        } else {
+            out.push(unit);
+        }
     })?;
-    Some(Units { items, modules })
+    Some(Units {
+        items,
+        modules,
+        tests,
+    })
 }
 
 fn parsed<T>(source: &str, mut keep: impl FnMut(Found, &mut Vec<T>)) -> Option<Vec<T>> {
@@ -682,7 +705,20 @@ mod nested {
         let Units {
             items: units,
             modules,
+            tests,
         } = units(source).unwrap();
+        let tested: Vec<&str> = tests.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(
+            tested,
+            [
+                "checks",
+                "tests::helper",
+                "Fixture::build",
+                "Fixture::make",
+                "cuda_tests::helper",
+                "runs"
+            ]
+        );
         let named: Vec<(&str, &str)> = units
             .iter()
             .map(|u| (u.path.as_str(), u.owner.as_str()))
@@ -779,18 +815,19 @@ use super::*;
 fn helper(x: usize) -> usize { x + 1 }
 mod more;
 ";
+        let found = units(source).unwrap();
+        assert!(found.items.is_empty());
         assert_eq!(
-            units(source).unwrap(),
-            Units {
-                items: Vec::new(),
-                modules: vec![Module {
-                    within: Vec::new(),
-                    name: "more".into(),
-                    path: None,
-                    test: true,
-                }],
-            }
+            found.modules,
+            [Module {
+                within: Vec::new(),
+                name: "more".into(),
+                path: None,
+                test: true,
+            }]
         );
+        let tested: Vec<&str> = found.tests.iter().map(|u| u.path.as_str()).collect();
+        assert_eq!(tested, ["helper"]);
         // Its items are still items, for diffs.
         assert_eq!(items(source).unwrap().len(), 2);
     }

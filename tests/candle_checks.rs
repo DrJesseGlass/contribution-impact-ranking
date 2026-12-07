@@ -111,6 +111,12 @@ fn each_check_fires_on_the_fixtures_that_break_it_and_no_others() {
         // models and examples, #3450 two other models, #3458 Gemma 4, and
         // #3974 the quantized Qwen3 model.
         ("edits-others", vec![3325, 3379, 3450, 3458, 3974, 4110]),
+        // Additions that copy code at the revision: wgpu copies Metal's
+        // quantize_onto, ROCm in #3424 and #3801 copies CUDA's storage
+        // methods and Map traits, Granite and #4110's model copy rotary
+        // embeddings and decoder layers, and Qwen3-Embedding copies the
+        // quantized Qwen3 model it builds on.
+        ("copies-code", vec![3379, 3424, 3450, 3458, 3801, 4110]),
         // Over 400 effective lines.
         (
             "too-large",
@@ -297,7 +303,7 @@ fn every_format_shows_the_checks_with_their_evidence() {
     let page = report::html(&limited, &views).unwrap();
     assert!(page.contains("than one review covers, 250 here: "));
     // The nav counts every check broken.
-    assert!(html.contains("<a href=\"#checks\">Checks <span class=\"count\">38</span></a>"));
+    assert!(html.contains("<a href=\"#checks\">Checks <span class=\"count\">44</span></a>"));
     // Each row lists its checks.
     assert!(row(&html, 3458).contains(
         "<li><a href=\"#check-edits-others\">adds an end point and edits others</a>: adds \
@@ -316,7 +322,7 @@ fn every_format_shows_the_checks_with_their_evidence() {
     assert!(!row(&html, 3666).contains("class=\"checks\""));
     // The overview counts them.
     assert!(html.contains(
-        "<li><a href=\"#checks\">38 principle checks broken</a> by 27 pull requests: \
+        "<li><a href=\"#checks\">44 principle checks broken</a> by 27 pull requests: \
          <a href=\"#check-fixes-closed\">fixes a closed issue</a> 3, "
     ));
 
@@ -331,7 +337,8 @@ fn every_format_shows_the_checks_with_their_evidence() {
     ));
     assert!(text.contains(
         "checks: fixes a closed issue 3, duplicates an open pull request 12, adds an end point \
-         and edits others 6, too large for one review 17; 27 pull requests break one or more\n"
+         and edits others 6, copies existing code 6, too large for one review 17; 27 pull requests \
+         break one or more\n"
     ));
 
     let csv = report::csv(&report);

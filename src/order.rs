@@ -9,8 +9,8 @@
 //!
 //! Within a lane, changes go by a score, the product of weighted factors
 //! (see [`score`]): the votes a change has and inherits, the other open
-//! changes it conflicts with, and its estimated review time, over which the
-//! rest are divided. Each factor's exponent is in the target's `[rank]`.
+//! changes it conflicts with, the copies of repeated code it replaces, and
+//! its estimated review time, over which the rest are divided. Each factor's exponent is in the target's `[rank]`.
 //! An equal score goes to the quicker review, then to the older change,
 //! and drafts go last. Two rules then move changes, so the order can be followed: the
 //! bases a change is stacked on come before it, so a valued head pulls its
@@ -75,23 +75,28 @@ pub struct Candidate {
     pub hours: f64,
     /// How many other open changes it conflicts with.
     pub conflicts: usize,
+    /// How many copies of repeated code it replaces.
+    pub replaced: usize,
     /// The changes it is stacked on.
     pub bases: Vec<u64>,
     /// Its duplicate cluster, by any id the clusters share.
     pub cluster: Option<usize>,
 }
 
-/// A change's score: `(1 + votes)^a x (1 + conflicts)^b / hours^c`, with
-/// `rank`'s exponents. One is added to each count, so that none makes the
-/// product 0; review time counts at least [`MIN_HOURS`].
-pub fn score(votes: u64, conflicts: usize, hours: f64, rank: &Rank) -> f64 {
-    (1.0 + votes as f64).powf(rank.votes) * (1.0 + conflicts as f64).powf(rank.conflicts)
+/// A change's score: `(1 + votes)^a x (1 + conflicts)^b x (1 +
+/// replaced)^d / hours^c`, with `rank`'s exponents. One is added to each
+/// count, so that none makes the product 0; review time counts at least
+/// [`MIN_HOURS`].
+pub fn score(votes: u64, conflicts: usize, replaced: usize, hours: f64, rank: &Rank) -> f64 {
+    (1.0 + votes as f64).powf(rank.votes)
+        * (1.0 + conflicts as f64).powf(rank.conflicts)
+        * (1.0 + replaced as f64).powf(rank.replaced)
         / hours.max(MIN_HOURS).powf(rank.hours)
 }
 
 impl Candidate {
     pub fn score(&self, rank: &Rank) -> f64 {
-        score(self.votes, self.conflicts, self.hours, rank)
+        score(self.votes, self.conflicts, self.replaced, self.hours, rank)
     }
 }
 
@@ -212,6 +217,7 @@ mod tests {
             votes,
             hours,
             conflicts: 0,
+            replaced: 0,
             bases: Vec::new(),
             cluster: None,
         }
@@ -276,23 +282,30 @@ mod tests {
                 ..candidate(2, 0, 0.5)
             },
             candidate(3, 0, 0.1),
+            Candidate {
+                replaced: 3,
+                ..candidate(4, 0, 1.0)
+            },
         ];
-        let order = |votes, conflicts, hours| {
+        let order = |votes, conflicts, replaced, hours| {
             let rank = Rank {
                 votes,
                 conflicts,
+                replaced,
                 hours,
             };
             super::review_order(&candidates, &rank).remove(&Lane::Standard)
         };
-        // 5 / 4, 2 / 0.5 and 1 / 0.1.
-        assert_eq!(order(1.0, 1.0, 1.0).unwrap(), [3, 2, 1]);
-        // Without review time: 5, 2 and 1.
-        assert_eq!(order(1.0, 1.0, 0.0).unwrap(), [1, 2, 3]);
-        // Conflicts alone: 1, 2 and 1, the quicker first.
-        assert_eq!(order(0.0, 1.0, 0.0).unwrap(), [2, 3, 1]);
+        // 5 / 4, 2 / 0.5, 1 / 0.1 and 4 / 1, the quicker of the 4s first.
+        assert_eq!(order(1.0, 1.0, 1.0, 1.0).unwrap(), [3, 2, 4, 1]);
+        // Without review time: 5, 2, 1 and 4.
+        assert_eq!(order(1.0, 1.0, 1.0, 0.0).unwrap(), [1, 4, 2, 3]);
+        // Conflicts alone: 1, 2, 1 and 1, the quicker first.
+        assert_eq!(order(0.0, 1.0, 0.0, 0.0).unwrap(), [2, 3, 4, 1]);
+        // Copies replaced alone: 4 for the one that replaces 3.
+        assert_eq!(order(0.0, 0.0, 1.0, 0.0).unwrap(), [4, 3, 2, 1]);
         // Squared votes: 25 / 4 against 2 / 0.5.
-        assert_eq!(order(2.0, 1.0, 1.0).unwrap(), [3, 1, 2]);
+        assert_eq!(order(2.0, 1.0, 1.0, 1.0).unwrap(), [3, 1, 2, 4]);
     }
 
     #[test]

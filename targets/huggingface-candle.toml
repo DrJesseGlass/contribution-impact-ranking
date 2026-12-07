@@ -534,18 +534,21 @@ depended_on = ["backends"]
 unbatched = ["cpu-perf"]
 
 # The order within a lane (M3 step 6): pull requests go by a score,
-# (1 + votes)^votes x (1 + conflicts)^conflicts / hours^hours, these being
-# the exponents; one of 0 leaves its factor out. Votes are thumbs-up, own
-# and through the issues a pull request fixes. Conflicts are the open pull
-# requests it conflicts with, each merged onto the revision with git
-# merge-tree: merging it first settles what they share. Hours are its
-# estimated review time. Votes are squared: at 1, a vote only doubles a
+# (1 + votes)^votes x (1 + conflicts)^conflicts x (1 + replaced)^replaced
+# / hours^hours, these being the exponents; one of 0 leaves its factor
+# out. Votes are thumbs-up, own and through the issues a pull request
+# fixes. Conflicts are the open pull requests it conflicts with, each
+# merged onto the revision with git merge-tree: merging it first settles
+# what they share. Replaced are the copies of repeated code it replaces
+# with a shared version (M2 step 2): merged, there is less to keep in
+# step. Hours are its estimated review time. Votes are squared: at 1, a vote only doubles a
 # score, and on 2026-12-04 the median voted pull request was halfway down
 # the standard lane (171 of 348); squared it is at 101, and the lane's
 # first 20 hold 8 voted ones and 14 that conflict with 3 or more others.
 [rank]
 votes = 2
 conflicts = 1
+replaced = 1
 hours = 1
 
 # Repeated code (M2 step 1): items in different files that are near-copies,

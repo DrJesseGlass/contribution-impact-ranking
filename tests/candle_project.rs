@@ -137,7 +137,7 @@ fn each_pull_request_holds_its_lane_place_and_evidence() {
     assert_eq!(stray[TYPES], text("model-add"));
     assert_eq!(
         stray[CHECKS],
-        text("adds an end point and edits others, too large for one review")
+        text("adds an end point and edits others, copies existing code, too large for one review")
     );
     assert_eq!(stray[HOURS], Value::Number(1.8));
     // Its own 2 thumbs-up and #344's 37.

@@ -51,7 +51,10 @@ duplicate an open PR opened before them, add an end point and edit others,
 or are too large for one review (step 11). A repeated code tab maps the
 code written in several files that one shared version could replace, such
 as the `RotaryEmbedding` each model defines, with the open PRs that edit a
-copy (M2 step 1). It needs no server, so it can be opened from disk:
+copy (M2 step 1). A PR that adds a copy of code in another file breaks a
+check that names what it copies, and one that replaces copies with a shared
+version scores higher for each copy it replaces (M2 step 2). It needs no
+server, so it can be opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \

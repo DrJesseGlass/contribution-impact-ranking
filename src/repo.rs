@@ -614,7 +614,16 @@ impl WorkClone {
     /// The contents of each of `paths` at `rev`, or `None` where it is no
     /// file.
     pub fn files(&self, rev: &str, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
-        let specs: Vec<String> = paths.iter().map(|path| format!("{rev}:{path}")).collect();
+        let specs: Vec<(&str, &str)> = paths.iter().map(|&path| (rev, path)).collect();
+        self.files_at(&specs)
+    }
+
+    /// The contents of each `(rev, path)`, or `None` where it is no file.
+    pub fn files_at(&self, specs: &[(&str, &str)]) -> Result<Vec<Option<Vec<u8>>>> {
+        let specs: Vec<String> = specs
+            .iter()
+            .map(|(rev, path)| format!("{rev}:{path}"))
+            .collect();
         self.blobs(&specs)
     }
 
