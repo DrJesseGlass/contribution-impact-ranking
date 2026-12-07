@@ -542,6 +542,49 @@ daily, they would grow the repository without bound. Committing the day's
 counts instead keeps the workflow alive and gives a history of the backlog
 (M3 step 4).
 
+## Related work
+
+The report answers for the backlog as a whole. An author, or an agent
+about to open a pull request, needs one answer quickly: what open work
+does this touch? `related` gives it, for a branch of a local clone or for
+open pull requests, as text or as JSON (`--json`).
+
+A branch is checked as the pull request it would open: its commits since
+the merge base with the revision, and its diff, are a change numbered 0
+that goes through the report like any other. So it is placed in a lane,
+scored, given a risk tier, checked, and compared with every open pull
+request for conflicts (`git merge-tree`), duplicates, overlaps and reach.
+Its title and body are what GitHub fills in: the commit's subject, or for
+several commits the branch's name, and the commit messages, where
+"Fixes #12" links #12 as GitHub would; `--title` and `--body` give the ones
+it will have. A branch whose head is already an open pull request's is that
+pull request. A pull request's own branch with commits on top of its head
+(the same name, and its head in the branch's history), or one given a new
+title or body, is checked in that pull request's place, so its own pull
+request isn't other work to it: it is that pull request but for its
+commits, with its title, body and age unless given, its author, labels,
+votes and draft state, and the issues GitHub links it to unless given a
+body. The heads of the pull requests it may be are fetched first, as the
+report would, if the work clone lacks them.
+A branch is no pull request, so its facts and merges aren't cached in the
+snapshot.
+
+Every relation is already in the report; `relations` puts them by pair,
+weightiest first: one is stacked on the other, they look like the same
+work (with the evidence), they conflict (in which files), they fix the
+same issue, they change the same items, or they bump the same dependency
+(in the same manifest, which conflicts). For each change asked about,
+`related` says where it would be placed and what it would be told (its
+checks, size, reach and blast radius), then each open pull request it
+relates to, those it relates to most weightily first and then in review
+order, with its lane, place, votes and review time.
+
+`--instead-of N` checks #N's head as if #N weren't open yet: opened when
+#N was, titled from its branch as GitHub would, and without #N's title,
+body, votes, labels or links, what its author would have been told before
+opening it. That is
+how the command is measured on the backlog's duplicates.
+
 ## LLM use (optional, last)
 
 - Only where rules can't decide: ambiguous types, perf claims written as
@@ -703,6 +746,8 @@ deploying waits on a repository variable.
 | 4 | Public: the repository public and Pages on, and the schedule kept alive by a commit of each day's counts (open PRs and issues, each lane, each check), which is also the backlog's history. The repository went public with Pages on 2026-12-01. `count --history <csv>` sets the day's row of a CSV: the day the snapshot was brought up to date (UTC), the commit compared with, open PRs and issues, each lane and each check; a row of the same day is replaced, a column added later is empty in the rows before it, and a snapshot not known to be up to date has no row. The workflow sets the row in the history as main has it when the row is counted, in a step of its own, so that a history it can't read stops only the count, not the page or the board. It keeps the history as an artifact, and a job of its own commits it to main as `github-actions[bot]`: the only job whose token can push, and it runs nothing but git. That job commits on the commit the row was set on and rebases onto main, so a row committed since (by an older run re-run) is kept, or the job stops at the conflict. GitHub turns off a public repository's schedule after 60 days without activity, and the daily commit is that activity | The page is served at its public URL and updated daily, the board updates daily for a week without intervention, and the link goes to Candle's maintainers |
 | 5 (done) | Subtopics: a topic's parts people follow on their own, named for it (`model-abstraction/kv-cache`), listed under it and filtered by like any topic; an item with a subtopic has its topic too, so a topic still shows all its work. A topic rule can match the body, for what titles rarely say. On Candle: KV caches, speculative decoding and RoPE within `model-abstraction`; wrong or missing gradients within `core-training`; and `numerics`, floating-point accuracy (NaN and infinities, precision lost in f16 and bf16, accumulating in f32, rounding, stable forms), where the recent loss and gradient fixes are | The topic filter narrows to each subtopic, and choosing its topic still shows its work; each new topic's members, checked by hand against the snapshot, are about it. Measured 2026-12-04 on 496 open PRs: KV caches 22 PRs and 3 issues, speculative decoding 5 PRs (all by description; #2773 only names it as future work), RoPE 12 and 4, wrong gradients 20 and 5, numerics 23 and 8. By path, KV caches and RoPE took every new backend, which touches `kv_cache.rs` and `rotary_emb.rs` in passing, so they go by title |
 | 6 (done) | A composite rank. Within a lane, changes go by a product of factors, each shown with its value: `(1 + votes)^a x (1 + conflicts)^b / hours^c`, with the exponents in the target's `[rank]`, so a target tunes the order without a blended risk (the tier keeps setting the lane). *Conflicts* counts the open changes it conflicts with: each change is merged onto the revision with `git merge-tree`, and each pair that both merge cleanly and change a file in common, as merged onto the revision (so a file the revision renamed since one branched is at its new path), is merged together, so a small change that many others conflict with is reviewed early, and merging it settles what they share. Changes that share commits (stacks) aren't compared, as for overlaps. A change that doesn't merge cleanly onto the revision says so, and counts no conflicts. Only open changes are compared, so naming a closed one moves no open one. Each change merged onto the revision is a commit on it, so pairs merge with it as their base, which needs git 2.38; if conflicts can't be found, the report warns and counts none. The merges' objects go in a temporary directory, not the work clone, and the results are cached in the snapshot by revision and heads. Exponents are from 0 to 10. Each place shows its factors; each row lists the changes it conflicts with and the files | Each row's place shows its factors, and the order follows their product. Every conflict a row lists is one `git merge-tree` finds, and a change that conflicts with the revision says so. The order's change is measured: which PRs move most, and why. Measured 2026-12-04 on 496 open PRs: 155 conflict with main (16 of 16 checked agree with GitHub's mergeable state), and 309 pairs of the rest conflict, half only in test files where each appends its tests. From an empty cache the merges take 17.5 s, from the cache 0.45 s. With votes squared (`votes = 2`: at 1, one vote only doubles a score, and the median voted PR sat at 171 of the standard lane's 348; at 2, at 101), 31 of 496 PRs keep their place: small changes many others conflict with move up (#4167 from 168 to 34, with 12 conflicts), and those with a vote or two and an hour or more of review move down (#3462 from 55 to 310), which before went ahead of every unvoted PR |
+| 7 (done) | [Related work](#related-work) for authors and agents: `related` checks a branch of a local clone as the pull request it would open, or open pull requests, and says the open work each relates to and how, with the evidence: stacked on or under, the same work, conflicts (by file), the same issues fixed, the same items changed, the same dependency bumped. For a branch, also where the report would place it and the checks it breaks, so its author can join or split work before opening it. Text, or JSON for agents. `relations` puts the report's edges by pair, for step 8 too | On Candle's backlog, of the duplicate pairs the report finds, checking the later one's head in place of it (`--instead-of`), from its commits alone, finds the earlier; a check from a snapshot whose facts are cached takes a few seconds. Measured 2026-12-07 at `upstream/main` (27c71477) on 496 open pull requests: of the 89 duplicate pairs, the later one's commits and branch name, without its title or body, find the earlier as the same work in 86, and break the duplicates check in the same 86, which names the earlier in each and never a pull request opened after the later one; the other 3 were alike by their pull requests' titles (2) or a "Fixes #N" in the body (1), which the commits don't say, and each still finds the earlier as changing the same items. 11 of the 13 pairs alike only by title are found by the commits' subjects. A check takes 5.7 s for a branch and 5.4 s for an open pull request (medians of five), about what the report takes, as it builds the report. Two local branches of open pull requests, one a commit behind its pull request and one amended since, are each checked in their pull request's place |
+| 8 | Several pull requests at once: a topic, a lane's first N, or chosen ones, drawn as nodes sized by their score, with edges by relation (conflicts, the same items, stacked, the same work), and the set of most value that merges without conflicts, in the order to merge it, with what then needs a rebase | A maintainer reads from it which pull requests to merge together, and in what order, without opening each |
 
 ### M4: Hugging Face repositories
 

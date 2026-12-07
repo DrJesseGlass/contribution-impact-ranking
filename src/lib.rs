@@ -17,6 +17,8 @@ pub mod model;
 pub mod order;
 pub mod problems;
 pub mod project;
+pub mod proposed;
+pub mod relations;
 pub mod repeats;
 pub mod repo;
 pub mod report;

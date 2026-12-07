@@ -7,6 +7,7 @@ use anyhow::Result;
 
 use crate::conflicts::{self, Conflicts};
 use crate::model::{Item, ItemState};
+use crate::proposed;
 use crate::repo::{Facts, WorkClone};
 use crate::store::Store;
 
@@ -59,7 +60,7 @@ impl Gathered {
 }
 
 /// The local ref a change's head is fetched to.
-fn head_ref(number: u64) -> String {
+pub fn head_ref(number: u64) -> String {
     format!("refs/pull/{number}")
 }
 
@@ -138,7 +139,14 @@ pub fn gather(
         }
     }
     let read = read_all(work, rev, &misses)?;
-    let found: Vec<Facts> = read.iter().flatten().cloned().collect();
+    // A branch checked as the pull request it would be isn't one: its
+    // facts aren't kept.
+    let found: Vec<Facts> = read
+        .iter()
+        .flatten()
+        .filter(|f| f.number != proposed::NUMBER)
+        .cloned()
+        .collect();
     store.save_facts(repo, rev, &found)?;
     for ((number, _), facts) in misses.iter().zip(read) {
         match facts {
@@ -393,6 +401,24 @@ mod tests {
         assert_eq!(gathered.conflicts, Conflicts::default());
         let error = gathered.conflicts_error.unwrap();
         assert!(error.contains("git merge-tree"), "{error}");
+    }
+
+    #[test]
+    fn a_branch_checked_as_a_pull_request_has_its_facts_read_not_cached() {
+        let s = setup();
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        run(&s, &mut store, &[pr(1, &s.one)], &fetches);
+        // The branch's head is in the work clone already.
+        let gathered = run(&s, &mut store, &[pr(proposed::NUMBER, &s.one)], &fetches);
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(gathered.facts.len(), 1);
+        assert_eq!(gathered.facts[0].number, proposed::NUMBER);
+        let cached = store
+            .facts("o/n", proposed::NUMBER, &s.one, &s.main)
+            .unwrap();
+        assert_eq!(cached, None);
+        assert!(store.facts("o/n", 1, &s.one, &s.main).unwrap().is_some());
     }
 
     #[test]

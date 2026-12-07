@@ -7,11 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::items;
 use crate::manifest::{self, Bump};
+use crate::model::{ChangedFile, FileStatus};
 
 /// Every path in a commit's tree: the files, plus the directories that
 /// contain them. Paths are relative to the repository root and use `/`.
@@ -89,6 +91,28 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String> {
     }
     let commit = String::from_utf8(out.stdout).context("git rev-parse printed non-UTF-8")?;
     Ok(commit.trim().to_string())
+}
+
+/// The local branch `spec` names in `repo`: itself if it is one, or for
+/// `HEAD`, the branch checked out. `None` for a commit, a tag or a
+/// detached HEAD.
+pub fn branch_name(repo: &Path, spec: &str) -> Result<Option<String>> {
+    if spec.starts_with('-') {
+        bail!("revision `{spec}` starts with `-`");
+    }
+    let out = match spec {
+        "HEAD" => run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?,
+        _ => {
+            // An exact ref: `topic~1` resolves, but isn't a branch.
+            let full = format!("refs/heads/{spec}");
+            let out = run(repo, &["show-ref", "--verify", "--quiet", &full])?;
+            return Ok(out.status.success().then(|| spec.to_string()));
+        }
+    };
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
 /// Lists every file in `commit`'s tree, without checking anything out.
@@ -311,20 +335,9 @@ impl WorkClone {
     /// `rev`: its commits since the merge base, with patch ids, and its diff.
     /// `None` if `head` shares no history with `rev`.
     pub fn facts(&self, number: u64, head: &str, rev: &str) -> Result<Option<Facts>> {
-        let mut args: Vec<&str> = PINNED.to_vec();
-        args.extend(["merge-base", rev, head]);
-        let out = run(&self.path, &args)?;
-        if no_common_ancestor(&out) {
+        let Some(base) = self.merge_base(rev, head)? else {
             return Ok(None);
-        }
-        if !out.status.success() {
-            bail!(
-                "git merge-base {rev} {head} failed in {}{}",
-                self.path.display(),
-                detail(&out.stderr)
-            );
-        }
-        let base = String::from_utf8(out.stdout)?.trim().to_string();
+        };
         let range = format!("{base}..{head}");
         let mut commits = self.commits(&range)?;
         let ids = self.patch_ids(&range)?;
@@ -341,6 +354,124 @@ impl WorkClone {
             commits,
             files,
         }))
+    }
+
+    /// `head` as the pull request it would open against `rev`: its commits
+    /// since their merge base, with their messages, and the files it
+    /// changes, with the lines it adds and deletes in each. `None` if `head`
+    /// shares no history with `rev`.
+    pub fn branch(&self, head: &str, rev: &str) -> Result<Option<Branch>> {
+        let Some(base) = self.merge_base(rev, head)? else {
+            return Ok(None);
+        };
+        let range = format!("{base}..{head}");
+        let log = self.git(&[
+            "log",
+            "--reverse",
+            "--no-color",
+            "-z",
+            "--format=%H%x1f%at%x1f%B",
+            &range,
+        ])?;
+        let mut commits = Vec::new();
+        for record in log.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let record = String::from_utf8_lossy(record);
+            let mut fields = record.splitn(3, '\x1f');
+            let (Some(sha), Some(at), Some(message)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                bail!("git log of {range} printed an unexpected record");
+            };
+            let at: i64 = at.trim().parse().context("a commit's author time")?;
+            let message = message.trim();
+            let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
+            commits.push(BranchCommit {
+                sha: sha.trim().to_string(),
+                subject: subject.trim().to_string(),
+                body: body.trim().to_string(),
+                authored_at: Timestamp::from_second(at)?,
+            });
+        }
+        let named = named(&self.git(&[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            &base,
+            head,
+        ])?)?;
+        let lines = parse_numstat(&self.git(&[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            &base,
+            head,
+        ])?)?;
+        let files = named
+            .into_iter()
+            .map(|named| {
+                let (additions, deletions) = lines.get(&named.path).copied().unwrap_or((0, 0));
+                ChangedFile {
+                    status: match named.status {
+                        b'A' => FileStatus::Added,
+                        b'D' => FileStatus::Deleted,
+                        b'R' => FileStatus::Renamed,
+                        b'C' => FileStatus::Copied,
+                        b'T' => FileStatus::Changed,
+                        _ => FileStatus::Modified,
+                    },
+                    path: named.path,
+                    additions,
+                    deletions,
+                }
+            })
+            .collect();
+        Ok(Some(Branch {
+            base,
+            commits,
+            files,
+        }))
+    }
+
+    /// Whether `ancestor` is `head` or one of its ancestors. False when the
+    /// work clone lacks either.
+    pub fn is_ancestor(&self, ancestor: &str, head: &str) -> Result<bool> {
+        let mut args: Vec<&str> = PINNED.to_vec();
+        args.extend(["merge-base", "--is-ancestor", ancestor, head]);
+        let out = run(&self.path, &args)?;
+        Ok(out.status.success())
+    }
+
+    /// Whether `a` and `b` share a commit `rev` lacks: one is the other
+    /// with commits added, or both are another with some changed. False
+    /// when the work clone lacks either.
+    pub fn share_work(&self, a: &str, b: &str, rev: &str) -> Result<bool> {
+        let Ok(Some(base)) = self.merge_base(a, b) else {
+            return Ok(false);
+        };
+        Ok(!self.is_ancestor(&base, rev)?)
+    }
+
+    /// The merge base of `rev` and `head`, or `None` if they share no
+    /// history.
+    fn merge_base(&self, rev: &str, head: &str) -> Result<Option<String>> {
+        let mut args: Vec<&str> = PINNED.to_vec();
+        args.extend(["merge-base", rev, head]);
+        let out = run(&self.path, &args)?;
+        if no_common_ancestor(&out) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            bail!(
+                "git merge-base {rev} {head} failed in {}{}",
+                self.path.display(),
+                detail(&out.stderr)
+            );
+        }
+        Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
     }
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -864,6 +995,27 @@ impl Drop for Merges<'_> {
     }
 }
 
+/// A branch not yet a pull request, as [`WorkClone::branch`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    /// The merge base of its head and the revision.
+    pub base: String,
+    /// `base..head`, oldest first.
+    pub commits: Vec<BranchCommit>,
+    /// `git diff base head`, with renames.
+    pub files: Vec<ChangedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchCommit {
+    pub sha: String,
+    /// The first line of its message.
+    pub subject: String,
+    /// The rest of it.
+    pub body: String,
+    pub authored_at: Timestamp,
+}
+
 /// What the local clone says about one change, beyond what the source's API
 /// reports: its commits with patch ids, and facts from its diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,9 +1194,18 @@ fn unquote(quoted: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// One file of `git diff --name-status -z`.
+struct Named {
+    /// Its status letter: `M`, `A`, `D`, `R`, `C` or `T`.
+    status: u8,
+    /// Where a renamed or copied file came from.
+    from: Option<String>,
+    path: String,
+}
+
 /// Parses `git diff --name-status -z`: a status, then one path, or two (from
 /// and to) for a rename or copy.
-fn parse_name_status(out: &[u8]) -> Result<Vec<FileFacts>> {
+fn named(out: &[u8]) -> Result<Vec<Named>> {
     let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty());
     let mut files = Vec::new();
     while let Some(status) = fields.next() {
@@ -1055,20 +1216,57 @@ fn parse_name_status(out: &[u8]) -> Result<Vec<FileFacts>> {
                 .context("git diff --name-status ended early")?;
             Ok(String::from_utf8_lossy(field).into_owned())
         };
-        // A copy leaves its source as it was, so only a rename records it.
+        let status = status.first().copied().unwrap_or(b'M');
         let first = path()?;
-        let (old_path, path) = match status.first() {
-            Some(b'R') => (Some(first), path()?),
-            Some(b'C') => (None, path()?),
+        let (from, path) = match status {
+            b'R' | b'C' => (Some(first), path()?),
             _ => (None, first),
         };
-        files.push(FileFacts {
-            path,
-            old_path,
-            ..FileFacts::default()
-        });
+        files.push(Named { status, from, path });
     }
     Ok(files)
+}
+
+/// [`named`] as facts: a copy leaves its source as it was, so only a
+/// rename records it.
+fn parse_name_status(out: &[u8]) -> Result<Vec<FileFacts>> {
+    Ok(named(out)?
+        .into_iter()
+        .map(|named| FileFacts {
+            old_path: named.from.filter(|_| named.status == b'R'),
+            path: named.path,
+            ..FileFacts::default()
+        })
+        .collect())
+}
+
+/// Parses `git diff --numstat -z`: lines added and deleted by path, the
+/// path a rename leaves. A binary file counts none.
+fn parse_numstat(out: &[u8]) -> Result<HashMap<String, (u64, u64)>> {
+    let mut fields = out.split(|&b| b == 0);
+    let mut lines = HashMap::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let field = String::from_utf8_lossy(field);
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            bail!("git diff --numstat printed an unexpected line");
+        };
+        // A rename's paths follow, from and to.
+        let path = if path.is_empty() {
+            fields.next().context("git diff --numstat ended early")?;
+            let to = fields.next().context("git diff --numstat ended early")?;
+            String::from_utf8_lossy(to).into_owned()
+        } else {
+            path.to_string()
+        };
+        let count = |n: &str| n.parse().unwrap_or(0);
+        lines.insert(path, (count(added), count(deleted)));
+    }
+    Ok(lines)
 }
 
 /// The cfg predicates on a line that name a machine or a feature, e.g.
@@ -1542,6 +1740,88 @@ pub fn gone() {}
             file.cfgs,
             BTreeSet::from(["target_arch=\"aarch64\"".to_string()])
         );
+    }
+
+    #[test]
+    fn a_branch_reads_as_the_pull_request_it_would_open() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let ten: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        write(&root, "a.txt", "a\nb\n");
+        write(&root, "b.txt", &ten);
+        write(&root, "gone.txt", "x\n");
+        let base = commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "topic"]);
+        write(&root, "a.txt", "a\nB\nc\n");
+        write(&root, "c.txt", "1\n2\n3\n");
+        commit(&root, "Add c\n\nFixes #12.\nSecond line.");
+        git(&root, &["mv", "b.txt", "d.txt"]);
+        write(&root, "d.txt", &ten.replace("line 5", "line five"));
+        git(&root, &["rm", "-q", "gone.txt"]);
+        let head = commit(&root, "Move b");
+        // Main moves on: the branch is still read from the merge base.
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "e.txt", "e\n");
+        let main = commit(&root, "main moves");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+
+        let branch = work.branch(&head, &main).unwrap().unwrap();
+        assert_eq!(branch.base, base);
+        let commits: Vec<(&str, &str)> = branch
+            .commits
+            .iter()
+            .map(|c| (c.subject.as_str(), c.body.as_str()))
+            .collect();
+        assert_eq!(
+            commits,
+            [("Add c", "Fixes #12.\nSecond line."), ("Move b", "")]
+        );
+        assert_eq!(branch.commits[1].sha, head);
+        assert!(work.is_ancestor(&branch.commits[0].sha, &head).unwrap());
+        assert!(work.is_ancestor(&head, &head).unwrap());
+        assert!(!work.is_ancestor(&head, &main).unwrap());
+        let absent = "0000000000000000000000000000000000000000";
+        assert!(!work.is_ancestor(absent, &head).unwrap());
+        // The branch's two commits share work; each with main doesn't.
+        assert!(
+            work.share_work(&branch.commits[0].sha, &head, &main)
+                .unwrap()
+        );
+        assert!(!work.share_work(&main, &head, &main).unwrap());
+        assert!(!work.share_work(absent, &head, &main).unwrap());
+        let files: Vec<(&str, FileStatus, u64, u64)> = branch
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status, f.additions, f.deletions))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("a.txt", FileStatus::Modified, 2, 1),
+                ("c.txt", FileStatus::Added, 3, 0),
+                ("d.txt", FileStatus::Renamed, 1, 1),
+                ("gone.txt", FileStatus::Deleted, 0, 1),
+            ]
+        );
+        // Its name: a local branch, or the one HEAD is on.
+        assert_eq!(branch_name(&root, "HEAD").unwrap().as_deref(), Some("main"));
+        assert_eq!(
+            branch_name(&root, "topic").unwrap().as_deref(),
+            Some("topic")
+        );
+        assert_eq!(branch_name(&root, &head).unwrap(), None);
+        assert_eq!(branch_name(&root, "topic~1").unwrap(), None);
+        git(&root, &["checkout", "-q", "--detach", &head]);
+        assert_eq!(branch_name(&root, "HEAD").unwrap(), None);
+        // None for a head that shares no history.
+        git(&root, &["checkout", "-q", "--orphan", "other"]);
+        write(&root, "z.txt", "z\n");
+        let other = commit(&root, "other");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        assert_eq!(work.branch(&other, &main).unwrap(), None);
     }
 
     #[test]

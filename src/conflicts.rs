@@ -22,6 +22,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::local::parallel;
+use crate::proposed;
 use crate::repo::{Facts, WorkClone};
 use crate::store::{Merge, Pair, Store};
 use crate::workgraph;
@@ -94,7 +95,7 @@ pub fn find(
         .zip(&made)
         .map(|(f, made)| (f.number, f.head.clone(), made.as_ref().map(|m| m.1.clone())))
         .collect();
-    store.save_merges(repo, rev, &rows)?;
+    store.save_merges(repo, rev, &kept(&rows))?;
     // Each change merged onto the revision, as a commit on it.
     let mut onto: HashMap<u64, String> = HashMap::new();
     for ((number, _, files), made) in rows.into_iter().zip(made) {
@@ -148,7 +149,7 @@ pub fn find(
             }
         }
     }
-    store.save_merges(repo, rev, &wrong)?;
+    store.save_merges(repo, rev, &kept(&wrong))?;
     misses.retain(|(a, b)| onto.contains_key(a) && onto.contains_key(b));
     let merged = parallel(&misses, |(a, b)| merges.conflicts(&onto[a], &onto[b]))?;
     let rows: Vec<Pair> = misses
@@ -162,7 +163,12 @@ pub fn find(
             )
         })
         .collect();
-    store.save_pairs(repo, rev, &rows)?;
+    let pairs_kept: Vec<Pair> = rows
+        .iter()
+        .filter(|((a, _), (b, _), _)| ![*a, *b].contains(&proposed::NUMBER))
+        .cloned()
+        .collect();
+    store.save_pairs(repo, rev, &pairs_kept)?;
     for (pair, files) in misses.into_iter().zip(merged) {
         pairs.extend(files.map(|files| Conflict { pair, files }));
     }
@@ -177,6 +183,16 @@ pub fn find(
         .collect();
     with_rev.sort_unstable();
     Ok(Conflicts { with_rev, pairs })
+}
+
+/// Of `merges`, those to keep in the cache: not a branch checked as the
+/// pull request it would be, which isn't one.
+fn kept(merges: &[Merge]) -> Vec<Merge> {
+    merges
+        .iter()
+        .filter(|(number, _, _)| *number != proposed::NUMBER)
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -237,6 +253,37 @@ mod tests {
         // From the cache too.
         let again = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         assert_eq!(again, found);
+    }
+
+    #[test]
+    fn a_branch_checked_as_a_pull_request_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "b.txt", &lines(&[]));
+        let main = commit(&root, "base");
+        let branch = |name: &str| {
+            git(&root, &["checkout", "-q", "-B", name, &main]);
+            write(&root, "b.txt", &lines(&[(2, name)]));
+            commit(&root, name)
+        };
+        let heads = [branch("zero"), branch("one")];
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = [
+            work.facts(proposed::NUMBER, &heads[0], &main)
+                .unwrap()
+                .unwrap(),
+            work.facts(1, &heads[1], &main).unwrap().unwrap(),
+        ];
+        let mut store = Store::in_memory().unwrap();
+        let found = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
+        assert_eq!(found.pairs.len(), 1);
+        assert_eq!(found.pairs[0].pair, (0, 1));
+        // #1's merge is kept; the branch's, and the pair with it, aren't.
+        let merges = store.merges("o/n", &main).unwrap();
+        assert_eq!(merges.keys().copied().collect::<Vec<u64>>(), [1]);
+        assert!(store.pairs("o/n", &main).unwrap().is_empty());
     }
 
     #[test]

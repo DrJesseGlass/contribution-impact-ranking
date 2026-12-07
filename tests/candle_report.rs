@@ -4,18 +4,21 @@
 //! every tab.
 //! See `tests/candle_stacks.rs` for re-recording the git fixture.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::codegraph::CodeGraph;
 use contribution_impact_ranking::config::Config;
-use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
+use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
+use contribution_impact_ranking::proposed::{self, Proposal};
+use contribution_impact_ranking::relations::{self, Related, Relation, Relations};
 use contribution_impact_ranking::repeats::{ChangeCopies, Cut, FamilyRef, Repeats, Replaced};
-use contribution_impact_ranking::repo::Tree;
+use contribution_impact_ranking::repo::{Branch, BranchCommit, Tree};
 use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
 use contribution_impact_ranking::topics::{self, Topics};
@@ -2452,4 +2455,250 @@ fn a_days_counts_are_the_reports() {
         ..report
     };
     assert!(history::counts(&unsynced, &fixture.items).is_err());
+}
+
+/// The kind of each relation, as JSON names it, which is its `kind()`.
+fn kinds(relations: &[Relation]) -> Vec<String> {
+    relations
+        .iter()
+        .map(|r| {
+            let named = serde_json::to_value(r).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(named, r.kind());
+            named
+        })
+        .collect()
+}
+
+#[test]
+fn relations_say_how_each_pair_of_open_changes_relates() {
+    let report = report();
+    let relations = Relations::new(&report);
+    // #3668 holds the commits of four, which merge first: they come first.
+    let of = relations.of(3668, &report);
+    let stacked: BTreeSet<u64> = of[..4].iter().map(|&(n, _)| n).collect();
+    assert_eq!(stacked, BTreeSet::from([3664, 3665, 3666, 3667]));
+    assert!(of[..4].iter().all(|(_, r)| *r == [Relation::StackedOn]));
+    assert_eq!(relations.between(3664, 3668), [Relation::BaseOf]);
+    // Weightiest first: the same work, then where they conflict.
+    assert_eq!(
+        kinds(relations.between(4082, 4079)),
+        [
+            "duplicates",
+            "conflicts",
+            "fix-same-issues",
+            "change-same-items"
+        ]
+    );
+    assert_eq!(
+        relations.between(3520, 3521),
+        [Relation::FixSameIssues { issues: vec![3515] }]
+    );
+    // Bumps in the same manifests change the same line.
+    let Some(Relation::BumpSameDependency { name, manifests }) =
+        relations.between(4036, 4137).last()
+    else {
+        panic!("{:?}", relations.between(4036, 4137));
+    };
+    assert_eq!(name, "minijinja");
+    assert!(manifests.contains(&"candle-examples/Cargo.toml".to_string()));
+    // One relation per dependency, though a change takes it to one
+    // version in one manifest and another in the next.
+    let (split, _) = built_editing(&[], &candle_config(), |_, git| {
+        let facts = git.facts.iter_mut().find(|f| f.number == 4137).unwrap();
+        let file = facts
+            .files
+            .iter_mut()
+            .find(|f| f.path == "candle-wasm-examples/chat-template/Cargo.toml")
+            .unwrap();
+        file.bumps[0].to = "4".into();
+    });
+    assert_eq!(split.change(4137).unwrap().bumps.len(), 2);
+    let bumps: Vec<Relation> = Relations::new(&split)
+        .between(4036, 4137)
+        .iter()
+        .filter(|r| r.kind() == "bump-same-dependency")
+        .cloned()
+        .collect();
+    assert_eq!(
+        bumps,
+        [Relation::BumpSameDependency {
+            name: "minijinja".into(),
+            manifests: vec![
+                "candle-examples/Cargo.toml".into(),
+                "candle-wasm-examples/chat-template/Cargo.toml".into()
+            ]
+        }]
+    );
+    assert!(relations.between(3668, 3612).is_empty());
+    // Each relation is seen from both sides.
+    for change in &report.changes {
+        for (other, from_here) in relations.of(change.number, &report) {
+            assert_ne!(other, change.number);
+            let mirrored: Vec<Relation> = relations
+                .between(other, change.number)
+                .iter()
+                .map(|r| match r {
+                    Relation::StackedOn => Relation::BaseOf,
+                    Relation::BaseOf => Relation::StackedOn,
+                    r => r.clone(),
+                })
+                .collect();
+            let mut from_here = from_here.to_vec();
+            let weight = |r: &Relation| kinds(std::slice::from_ref(r));
+            from_here.sort_by_key(weight);
+            let mut mirrored = mirrored;
+            mirrored.sort_by_key(weight);
+            assert_eq!(from_here, mirrored, "#{} and #{other}", change.number);
+        }
+    }
+
+    // As text: where it stands, then each it relates to, with how.
+    let related = Related::new(&report, &relations, &[4082], None);
+    let text = report::related_text(&related, &report);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("#4082 Add backward pass for conv_transpose1d "));
+    assert!(lines[1].starts_with("  lane "), "{text}");
+    assert!(text.contains("\n    #4079 Add backward pass for conv_transpose1d, and fix"));
+    assert!(
+        text.contains(" open pull requests relate to it: 1 may be the same work, 1 conflict with it, 1 fix the same issues, "),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n      the same work? both close #4064"),
+        "{text}"
+    );
+    assert!(text.contains("\n      conflicts with this in candle-core/src/backprop.rs"));
+    assert!(text.contains("\n      also fixes #4064\n"));
+    let stacked = report::related_text(&Related::new(&report, &relations, &[3664], None), &report);
+    assert!(
+        stacked.contains("\n      it is stacked on this\n"),
+        "{stacked}"
+    );
+    let bumps = report::related_text(&Related::new(&report, &relations, &[4137], None), &report);
+    assert!(
+        bumps.contains("\n      also bumps minijinja, in candle-examples/Cargo.toml"),
+        "{bumps}"
+    );
+}
+
+/// The fixtures with open pull request `number` checked as a branch is: as
+/// #0, with its commits and files, opened when it was, and `proposal` for
+/// its title and body.
+fn as_branch(number: u64, proposal: Proposal) -> impl Fn(&mut Vec<Item>, &mut GitFixture) {
+    move |items, git| {
+        let at = items.iter().position(|i| i.number == number).unwrap();
+        let item = items.remove(at);
+        let change = item.change.unwrap();
+        let swap = |n: u64| if n == number { proposed::NUMBER } else { n };
+        let facts = git.facts.iter_mut().find(|f| f.number == number).unwrap();
+        let branch = Branch {
+            base: facts.base.clone(),
+            commits: change
+                .commits
+                .iter()
+                .map(|c| BranchCommit {
+                    sha: c.sha.clone(),
+                    subject: c.headline.clone(),
+                    body: String::new(),
+                    authored_at: c.authored_at,
+                })
+                .collect(),
+            files: change.files.clone(),
+        };
+        let at = item.created_at;
+        items.push(proposed::item(
+            "huggingface/candle",
+            "upstream/main",
+            "topic",
+            None,
+            &branch,
+            &proposal,
+            at,
+        ));
+        facts.number = proposed::NUMBER;
+        for conflict in &mut git.conflicts.pairs {
+            let (a, b) = (swap(conflict.pair.0), swap(conflict.pair.1));
+            conflict.pair = (a.min(b), a.max(b));
+        }
+        git.conflicts.pairs.sort_by_key(|c| c.pair);
+        for n in &mut git.conflicts.with_rev {
+            *n = swap(*n);
+        }
+        git.conflicts.with_rev.sort_unstable();
+        for radius in &mut git.graph.changes {
+            radius.number = swap(radius.number);
+        }
+        for copies in &mut git.repeats.changes {
+            copies.number = swap(copies.number);
+        }
+    }
+}
+
+#[test]
+fn a_branch_relates_to_open_work_as_the_pull_request_it_would_open() {
+    let config = candle_config();
+    let pr = report();
+    let at_pr = Relations::new(&pr);
+    let swap = |n: u64| if n == 4082 { proposed::NUMBER } else { n };
+    let seen = |relations: &Relations, report: &Report, n: u64| -> Vec<(u64, Vec<Relation>)> {
+        relations
+            .of(n, report)
+            .into_iter()
+            .map(|(other, r)| (swap(other), r.to_vec()))
+            .collect()
+    };
+    // With the pull request's title and body, it is that pull request.
+    let item = Fixture::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/huggingface-candle.json"),
+    )
+    .unwrap()
+    .item(4082)
+    .unwrap()
+    .clone();
+    let proposal = Proposal {
+        title: Some(item.title.clone()),
+        body: Some(item.body.clone()),
+    };
+    let (branch, _) = built_editing(&[], &config, as_branch(4082, proposal));
+    let at_branch = Relations::new(&branch);
+    assert_eq!(seen(&at_branch, &branch, 0), seen(&at_pr, &pr, 4082));
+    let change = branch.change(proposed::NUMBER).unwrap();
+    let reach = |c: &report::ChangeReport| format!("{:?}", c.reach);
+    assert_eq!(reach(change), reach(pr.change(4082).unwrap()));
+    assert!(change.checks.iter().any(|c| c.name() == "duplicates"));
+
+    // From its commits alone, before a description is written, it is
+    // still the same work as #4079, though it says no issue it fixes.
+    let (bare, _) = built_editing(&[], &config, as_branch(4082, Proposal::default()));
+    let relations = Relations::new(&bare);
+    assert_eq!(
+        kinds(relations.between(0, 4079)),
+        ["duplicates", "conflicts", "change-same-items"]
+    );
+    let named = relations::Branch {
+        name: "topic".into(),
+        head: "abc".into(),
+        commits: 1,
+        in_place_of: None,
+    };
+    let related = Related::new(&bare, &relations, &[proposed::NUMBER], Some(&named));
+    let text = report::related_text(&related, &bare);
+    assert!(
+        text.starts_with(&format!(
+            "topic as a pull request against upstream/main ({}), 1 commit: ",
+            bare.short_commit()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("\n  check: duplicates an open pull request: #4079"));
+    let json = to_ascii_json(&related).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["branch"]["name"], "topic");
+    assert_eq!(value["changes"][0]["change"]["number"], 0);
+    let first = &value["changes"][0]["related"][0];
+    assert_eq!(first["number"], 4079);
+    assert_eq!(first["relations"][0]["kind"], "duplicates");
 }
