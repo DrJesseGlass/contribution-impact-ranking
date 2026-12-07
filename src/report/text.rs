@@ -8,6 +8,7 @@ use super::{BumpReport, ChangeReport, Report, TopicTag, ascii, numbered};
 use crate::checks::{self, Check, ClosedIssue, Edited};
 use crate::fixes::How;
 use crate::order::Lane;
+use crate::repeats::Added;
 use crate::scores::{self, Reason, Risk, Size, Tier, Votes};
 use crate::workgraph::{Evidence, Stack};
 
@@ -149,6 +150,29 @@ pub fn text(report: &Report) -> String {
                 &format!(
                     "       edits repeated code: {}{more}",
                     repeated[..repeated.len().min(8)].join(", ")
+                ),
+            );
+        }
+        if let Some(copies) = report
+            .repeats
+            .of(change.number)
+            .filter(|c| !c.replaces.is_empty())
+        {
+            let families: Vec<String> = copies
+                .replaces
+                .iter()
+                .map(|r| format!("{} ({} of {})", r.family.name, r.count, r.family.copies))
+                .collect();
+            line(
+                &mut out,
+                &format!(
+                    "       replaces {} of repeated code: {}",
+                    if copies.replaced() == 1 {
+                        "1 copy".to_string()
+                    } else {
+                        format!("{} copies", copies.replaced())
+                    },
+                    families.join(", ")
                 ),
             );
         }
@@ -605,6 +629,7 @@ pub(super) fn describe_check(report: &Report, number: u64, check: &Check) -> Str
             all.join("; ")
         }
         Check::EditsOthers { adds, edits } => describe_edits(adds, edits),
+        Check::CopiesCode { copies } => describe_copies(copies),
         Check::TooLarge {
             effective,
             hours,
@@ -612,6 +637,42 @@ pub(super) fn describe_check(report: &Report, number: u64, check: &Check) -> Str
         } => describe_too_large(*effective, *hours, *one_review),
     };
     format!("{}: {evidence}", checks::title(check.name()))
+}
+
+/// The items a change adds that copy code, the first five: `RotaryEmbedding::new
+/// in models/x.rs, 100% like RotaryEmbedding::new in models/gemma.rs, one
+/// of 30 copies`.
+pub(super) fn describe_copies(copies: &[Added]) -> String {
+    let shown: Vec<String> = copies
+        .iter()
+        .take(5)
+        .map(|added| {
+            let like = &added.like;
+            let of = match &added.family {
+                Some(family) => match family.shared.first() {
+                    Some(shared) => format!(
+                        ", one of {} copies; {} in {} is shared",
+                        family.copies, shared.item, shared.file
+                    ),
+                    None => format!(", one of {} copies", family.copies),
+                },
+                None => String::new(),
+            };
+            format!(
+                "{} in {}, {:.0}% like {} in {}{of}",
+                added.item,
+                added.file,
+                like.similarity * 100.0,
+                like.item,
+                like.file
+            )
+        })
+        .collect();
+    let more = match copies.len().saturating_sub(shown.len()) {
+        0 => String::new(),
+        n => format!("; and {n} more"),
+    };
+    format!("{}{more}", shown.join("; "))
 }
 
 /// When and why an issue closed, whether before change `number` was

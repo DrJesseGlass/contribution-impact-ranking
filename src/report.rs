@@ -156,6 +156,10 @@ pub struct ChangeReport {
     /// It doesn't merge cleanly onto the revision, so its conflicts with
     /// others aren't known.
     pub conflicts_with_rev: bool,
+    /// The copies of repeated code it replaces with a shared version, as
+    /// [`crate::repeats::ChangeCopies::replaced`] counts them; which they
+    /// are is in [`Report::repeats`].
+    pub replaced: usize,
     /// Its duplicate cluster, as an index into [`Report::clusters`].
     pub cluster: Option<usize>,
     /// Open changes stacked directly on it.
@@ -438,6 +442,7 @@ impl Report {
             duplicates: &duplicates,
             changes: &changes,
             issues: &issues,
+            repeats: inputs.repeats,
         };
         let mut issue_topics: HashMap<u64, Vec<String>> = HashMap::new();
         let mut topics_of_issue = |number: u64| -> Vec<String> {
@@ -562,6 +567,10 @@ impl Report {
                     others
                 },
                 conflicts_with_rev: gathered.conflicts.with_rev.contains(&item.number),
+                replaced: inputs
+                    .repeats
+                    .of(item.number)
+                    .map_or(0, |copies| copies.replaced()),
                 cluster: clusters.iter().position(|c| c.contains(&item.number)),
                 base_of: {
                     let mut tops: Vec<u64> = stacks
@@ -582,6 +591,7 @@ impl Report {
             change.score = order::score(
                 change.votes.total(),
                 change.conflicts.len(),
+                change.replaced,
                 change.size.hours,
                 inputs.rank,
             );
@@ -595,6 +605,7 @@ impl Report {
                 votes: change.votes.total(),
                 hours: change.size.hours,
                 conflicts: change.conflicts.len(),
+                replaced: change.replaced,
                 bases: stacks
                     .iter()
                     .find(|stack| stack.number == change.number)

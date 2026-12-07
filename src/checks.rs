@@ -19,6 +19,11 @@
 //!   #3458 adds Qwen3-Embedding and edits five Gemma 4 files. An addition
 //!   is reviewed as self-contained, and edits elsewhere are a change of
 //!   their own.
+//! - *Copies existing code:* it adds items like code in another file at
+//!   the revision (see [`crate::repeats::ChangeCopies`]), which one shared
+//!   version could serve, as a new model's `RotaryEmbedding` is like thirty
+//!   others. Moving code isn't copying it, nor is adding a shared version
+//!   that replaces copies.
 //! - *Too large for one review:* more effective lines than one review
 //!   covers (`[size] one_review`). Reviewers find fewer defects past about
 //!   400 lines, or an hour, at a time (SmartBear's study of code review at
@@ -32,6 +37,7 @@ use serde::Serialize;
 use crate::classify::{Classification, Classifier, Touch};
 use crate::fixes::{Fix, How};
 use crate::model::{Item, ItemKind, ItemState};
+use crate::repeats::{Added, Repeats};
 use crate::scores::Size;
 use crate::workgraph::Duplicate;
 
@@ -48,6 +54,8 @@ pub enum Check {
         adds: Vec<String>,
         edits: Vec<Edited>,
     },
+    /// It adds these items, copies of code at the revision.
+    CopiesCode { copies: Vec<Added> },
     /// It has more effective lines than one review covers.
     TooLarge {
         effective: f64,
@@ -80,7 +88,13 @@ pub struct Edited {
 
 /// Each check by name, in the order a report lists them: those that
 /// most likely mean a change can be closed first.
-pub const NAMES: [&str; 4] = ["fixes-closed", "duplicates", "edits-others", "too-large"];
+pub const NAMES: [&str; 5] = [
+    "fixes-closed",
+    "duplicates",
+    "edits-others",
+    "copies-code",
+    "too-large",
+];
 
 impl Check {
     /// Its name in [`NAMES`], which JSON, CSV and the page use.
@@ -89,7 +103,8 @@ impl Check {
             Check::FixesClosed { .. } => NAMES[0],
             Check::Duplicates { .. } => NAMES[1],
             Check::EditsOthers { .. } => NAMES[2],
-            Check::TooLarge { .. } => NAMES[3],
+            Check::CopiesCode { .. } => NAMES[3],
+            Check::TooLarge { .. } => NAMES[4],
         }
     }
 }
@@ -100,6 +115,7 @@ pub fn title(name: &str) -> &'static str {
         "fixes-closed" => "fixes a closed issue",
         "duplicates" => "duplicates an open pull request",
         "edits-others" => "adds an end point and edits others",
+        "copies-code" => "copies existing code",
         "too-large" => "too large for one review",
         _ => "",
     }
@@ -124,6 +140,8 @@ pub struct Checker<'a> {
     /// Stored changes and issues, by number.
     pub changes: &'a HashMap<u64, &'a Item>,
     pub issues: &'a HashMap<u64, &'a Item>,
+    /// The repeated code, with what changes do to it.
+    pub repeats: &'a Repeats,
 }
 
 impl Checker<'_> {
@@ -140,6 +158,7 @@ impl Checker<'_> {
                 self.changes.get(&n).copied()
             }),
             edits_others(self.classifier, subject.item, subject.classification),
+            copies_code(subject.item.number, self.repeats),
             too_large(subject.size, self.one_review),
         ]
         .into_iter()
@@ -247,6 +266,14 @@ pub fn edits_others(
         }
     }
     (!adds.is_empty() && !edits.is_empty()).then_some(Check::EditsOthers { adds, edits })
+}
+
+/// The items change `number` adds that copy code at the revision.
+pub fn copies_code(number: u64, repeats: &Repeats) -> Option<Check> {
+    let copies = repeats.of(number).map_or(&[][..], |c| c.adds.as_slice());
+    (!copies.is_empty()).then(|| Check::CopiesCode {
+        copies: copies.to_vec(),
+    })
 }
 
 /// Whether `size` is more than one review covers.
@@ -589,6 +616,7 @@ mod tests {
             ..change(1, 1, &[])
         };
         let changes = HashMap::new();
+        let repeats = Repeats::default();
         let checker = Checker {
             repo: "o/n",
             classifier: &classifier,
@@ -596,6 +624,7 @@ mod tests {
             duplicates: &[],
             changes: &changes,
             issues: &changes,
+            repeats: &repeats,
         };
         let classification = classifier.classify(&closed);
         let large = size(400.0);

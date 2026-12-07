@@ -13,7 +13,7 @@ use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::model::{Item, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
-use contribution_impact_ranking::repeats::Repeats;
+use contribution_impact_ranking::repeats::{ChangeCopies, Cut, FamilyRef, Repeats, Replaced};
 use contribution_impact_ranking::repo::Tree;
 use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
@@ -632,16 +632,13 @@ fn conflicts_raise_a_score_and_each_row_lists_them() {
     assert!(line.contains("\"#3612, #3823, #4059\",no,"), "{line}");
     let _ = at("score");
     assert!(html.contains(
-        "go by a score, (1 + votes)^2 x (1 + conflicts) / review hours. One is added to each \
-         count"
+        "go by a score, (1 + votes)^2 x (1 + conflicts) x (1 + copies replaced) / review hours. \
+         One is added to each count"
     ));
 
     // Without the conflicts factor, #3724 is lower in its lane, and a
     // place no longer names its conflicts.
-    let text = candle_config().replace(
-        "[rank]\nvotes = 2\nconflicts = 1\nhours = 1\n",
-        "[rank]\nvotes = 2\nconflicts = 0\nhours = 1\n",
-    );
+    let text = ranked("[rank]\nvotes = 2\nconflicts = 0\nreplaced = 1\nhours = 1\n");
     let (without, views) = built_from(&[], &text);
     let unweighted = without.change(3724).unwrap();
     assert_eq!(
@@ -656,13 +653,13 @@ fn conflicts_raise_a_score_and_each_row_lists_them() {
     );
     let html = report::html(&without, &views).unwrap();
     assert!(!row(&html, 3724).contains("conflicts) over"));
-    assert!(html.contains("go by a score, (1 + votes)^2 x (1 + conflicts)^0 / review hours."));
+    assert!(html.contains(
+        "go by a score, (1 + votes)^2 x (1 + conflicts)^0 x (1 + copies replaced) / review \
+         hours."
+    ));
 
     // With only review time, a place says it.
-    let text = candle_config().replace(
-        "[rank]\nvotes = 2\nconflicts = 1\nhours = 1\n",
-        "[rank]\nvotes = 0\nconflicts = 0\nhours = 1\n",
-    );
+    let text = ranked("[rank]\nvotes = 0\nconflicts = 0\nreplaced = 0\nhours = 1\n");
     let (timed, views) = built_from(&[], &text);
     let html = report::html(&timed, &views).unwrap();
     let quick = timed.change(3724).unwrap();
@@ -671,6 +668,104 @@ fn conflicts_raise_a_score_and_each_row_lists_them() {
         "<small>score {:.0}: 3 min of review</small>",
         quick.score
     )));
+}
+
+/// The Candle target with its `[rank]` exponents replaced by `rank`.
+fn ranked(rank: &str) -> String {
+    let config = candle_config();
+    let at = "[rank]\nvotes = 2\nconflicts = 1\nreplaced = 1\nhours = 1\n";
+    assert!(config.contains(at), "the target's [rank] isn't {at:?}");
+    config.replace(at, rank)
+}
+
+#[test]
+fn copies_replaced_raise_a_score_and_each_format_names_them() {
+    // No fixture replaces copies: #3666 is given two RoPE copies it cuts.
+    let rope = FamilyRef {
+        piece: "RotaryEmbedding".into(),
+        name: "RotaryEmbedding::new".into(),
+        copies: 30,
+        shared: Vec::new(),
+    };
+    let cut = |file: &str, left| Cut {
+        file: format!("candle-transformers/src/models/{file}"),
+        item: "RotaryEmbedding::new".into(),
+        lines: 20,
+        left,
+    };
+    let replacing = |text: &str| {
+        built_editing(&[], text, |_, git| {
+            git.repeats.changes.push(ChangeCopies {
+                number: 3666,
+                adds: Vec::new(),
+                replaces: vec![Replaced {
+                    family: rope.clone(),
+                    cuts: vec![cut("gemma.rs", 0), cut("llama.rs", 3)],
+                    count: 2,
+                }],
+            });
+        })
+    };
+    let (plain, _) = views();
+    let before = plain.change(3666).unwrap();
+    let (report, views) = replacing(&candle_config());
+    let change = report.change(3666).unwrap();
+    assert_eq!(change.replaced, 2);
+    // (1 + 2) times the score without them.
+    assert!((change.score / before.score - 3.0).abs() < 1e-12);
+    assert!(
+        change.rank <= before.rank,
+        "{} {}",
+        change.rank,
+        before.rank
+    );
+    // None does: #3684 moves from_gguf into from_source in its own file,
+    // which replaces nothing.
+    assert!(plain.changes.iter().all(|c| c.replaced == 0));
+
+    let html = report::html(&report, &views).unwrap();
+    let place = row(&html, 3666);
+    assert!(place.contains("(1 + 2 copies replaced) over "), "{place}");
+    assert!(place.contains(
+        "<details><summary>replaces <a href=\"#term-copies-replaced\">2 copies</a> of repeated \
+         code</summary><ul><li><a href=\"#repeat-RotaryEmbedding\"><code>RotaryEmbedding::new\
+         </code></a>: 2 of 30 copies; <code>RotaryEmbedding::new</code> in \
+         <code>candle-transformers/src/models/gemma.rs</code> removed, \
+         <code>RotaryEmbedding::new</code> in <code>candle-transformers/src/models/llama.rs</code> \
+         cut from 20 lines to 3</li></ul></details>"
+    ));
+    assert!(html.contains("open pull requests edit 13: 1 replaces copies, and 6 <a"));
+    assert!(html.contains("<dt id=\"term-copies-replaced\">Copies replaced</dt>"));
+    let text = report::text(&report);
+    assert!(
+        text.contains(
+            "       replaces 2 copies of repeated code: RotaryEmbedding::new (2 of 30)\n"
+        )
+    );
+    let csv = report::csv(&report);
+    let mut lines = csv.lines();
+    let header = fields(lines.next().unwrap());
+    let at = |name: &str| header.iter().position(|h| h == name).unwrap();
+    let records: Vec<Vec<String>> = lines.map(fields).collect();
+    for record in &records {
+        let replaced = if record[at("number")] == "3666" {
+            "2"
+        } else {
+            "0"
+        };
+        assert_eq!(record[at("replaced")], replaced, "{record:?}");
+    }
+    assert_eq!(records.len(), 46);
+
+    // With an exponent of 0, the copies don't count, and a place doesn't
+    // name them.
+    let (unweighted, views) = replacing(&ranked(
+        "[rank]\nvotes = 2\nconflicts = 1\nreplaced = 0\nhours = 1\n",
+    ));
+    assert_eq!(unweighted.change(3666).unwrap().score, before.score);
+    let html = report::html(&unweighted, &views).unwrap();
+    assert!(!row(&html, 3666).contains("copies replaced"));
+    assert!(html.contains("x (1 + copies replaced)^0 / review hours."));
 }
 
 #[test]
@@ -2087,6 +2182,7 @@ fn a_days_counts_are_the_reports() {
             "fixes_closed",
             "duplicates",
             "edits_others",
+            "copies_code",
             "too_large"
         ]
     );
@@ -2108,7 +2204,7 @@ fn a_days_counts_are_the_reports() {
     }
     // #3582 is closed, and three open pull requests still fix it.
     assert_eq!(value("fixes_closed"), "3");
-    for name in ["duplicates", "edits-others", "too-large"] {
+    for name in ["duplicates", "edits-others", "copies-code", "too-large"] {
         let breaking = report
             .changes
             .iter()
