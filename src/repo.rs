@@ -886,20 +886,28 @@ impl Merges<'_> {
     /// commit on `rev` alone, or none when they conflict. The same merge
     /// makes the same commit.
     pub fn onto(&self, rev: &str, head: &str) -> Result<Option<String>> {
-        let (tree, conflicts) = self.merge_tree(&[rev, head])?;
+        self.merged(rev, head, &[rev])
+    }
+
+    /// `head` merged into `at`, as a merge commit of the two, or none when
+    /// they conflict: so a change stacked on `head` merges into it from
+    /// `head`, as a chain of merges onto a revision needs.
+    pub fn into(&self, at: &str, head: &str) -> Result<Option<String>> {
+        self.merged(at, head, &[at, head])
+    }
+
+    /// `head` merged with `at`, as a commit with `parents`.
+    fn merged(&self, at: &str, head: &str, parents: &[&str]) -> Result<Option<String>> {
+        let (tree, conflicts) = self.merge_tree(&[at, head])?;
         if conflicts.is_some() {
             return Ok(None);
         }
-        let out = self.git(&[
-            "-c",
-            "commit.gpgSign=false",
-            "commit-tree",
-            &tree,
-            "-p",
-            rev,
-            "-m",
-            "merged",
-        ])?;
+        let mut args = vec!["-c", "commit.gpgSign=false", "commit-tree", &tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", "merged"]);
+        let out = self.git(&args)?;
         if !out.status.success() {
             bail!(
                 "git commit-tree failed in {}{}",
@@ -929,9 +937,9 @@ impl Merges<'_> {
             .collect())
     }
 
-    /// The files in which `a` and `b`, commits from [`Self::onto`] with the
-    /// same revision (so it is their merge base), conflict when merged
-    /// together: none when they merge cleanly.
+    /// The files in which `a` and `b` conflict when merged together, from
+    /// their merge base: none when they merge cleanly. Commits from
+    /// [`Self::onto`] with the same revision have it as their merge base.
     pub fn conflicts(&self, a: &str, b: &str) -> Result<Option<Vec<String>>> {
         Ok(self.merge_tree(&[a, b])?.1)
     }

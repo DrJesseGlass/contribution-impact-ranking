@@ -2793,6 +2793,14 @@ fn a_lanes_plan_merges_the_set_worth_most_and_says_why_of_the_rest() {
     // The first few only.
     let plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 3));
     assert_eq!(plan.considered, [3082, 3724, 3526]);
+    // Each lane that holds changes is planned.
+    let mut emptied = report_of(&[]);
+    assert_eq!(together::lanes(&emptied, 5).len(), 3);
+    emptied.lanes.insert(Lane::Careful, Vec::new());
+    assert_eq!(
+        together::lanes(&emptied, 5),
+        [Scope::Lane(Lane::Fast, 5), Scope::Lane(Lane::Standard, 5)]
+    );
     // The same work isn't merged twice, even where it merges cleanly.
     let (report, _) = built_editing(&[], &candle_config(), |_, git| {
         git.conflicts
@@ -2984,28 +2992,44 @@ fn a_plan_is_merged_with_git_one_change_at_a_time() {
     in_order.sort_by_key(|n| plan.considered.iter().position(|c| c == n));
     assert_eq!(out, in_order);
     assert_eq!(out.len() + plan.merge.len(), plan.considered.len());
-    // What then needs a rebase is said again: #3724 conflicts with #3823,
-    // whose head isn't known, and with #3612.
+    // Left out by git, #3823 no longer keeps out #4059, the same work, and
+    // what then needs a rebase is said again.
     let mut plan = together::plan(&report, &relations, &Scope::Topic("performance".into(), 12));
     assert_eq!(plan.merge, [3666, 3823, 3612, 3722, 3665]);
+    assert_eq!(why(&plan, 4059), Some(Why::SameWork { with: 3823 }));
+    assert_eq!(plan.rebase.len(), 1);
     let heads: HashMap<u64, String> = [
         (3666, commit("e", Some((1, "e")))),
         (3612, commit("f", Some((4, "f")))),
         (3722, commit("g", Some((7, "g")))),
         (3665, commit("h", Some((10, "h")))),
+        (4059, commit("i", Some((12, "i")))),
     ]
     .into();
     let work = WorkClone::open(&dir.path().join("work.git"), &source).unwrap();
     let merges = work.merges().unwrap();
     plan.merge_with(&report, &relations, &merges, &main, &heads)
         .unwrap();
-    assert_eq!(plan.merge, [3666, 3612, 3722, 3665]);
+    assert_eq!(why(&plan, 3823), Some(Why::Unread));
+    assert_eq!(plan.merge, [3666, 4059, 3612, 3722, 3665]);
+    assert_eq!(why(&plan, 4059), None);
+    // Every reason names a change merged.
+    for left in &plan.left_out {
+        match &left.why {
+            Why::SameWork { with } | Why::Conflicts { with, .. } => {
+                assert!(plan.merge.contains(with), "{left:?}")
+            }
+            Why::StackedOn { base } => assert!(!plan.merge.contains(base), "{left:?}"),
+            _ => {}
+        }
+    }
     let rebase: Vec<(u64, Vec<u64>)> = plan
         .rebase
         .iter()
         .map(|r| (r.number, r.with.iter().map(|w| w.number).collect()))
         .collect();
-    assert_eq!(rebase, [(3724, vec![3612])]);
+    // #3526 conflicts with #4059 too.
+    assert_eq!(rebase, [(3724, vec![4059, 3612]), (3526, vec![4059])]);
     // The page's plans: each lane's, and each topic's with two or more
     // changes, all merged.
     let plans = together::plans(&report, &merges, &main, &HashMap::new()).unwrap();
@@ -3025,6 +3049,21 @@ fn a_plan_is_merged_with_git_one_change_at_a_time() {
     assert_eq!(
         plans.iter().map(|p| p.scope.clone()).collect::<Vec<_>>(),
         scopes
+    );
+    // Put in the report; and if git fails, as on a head it can't read, a
+    // warning instead.
+    let mut with_plans = report_of(&[]);
+    let warnings = with_plans.warnings.len();
+    together::put_in(&mut with_plans, &work, &HashMap::new());
+    assert_eq!(with_plans.together.len(), plans.len());
+    assert_eq!(with_plans.warnings.len(), warnings);
+    let unreadable: HashMap<u64, String> = [(3082, "0".repeat(40))].into();
+    together::put_in(&mut with_plans, &work, &unreadable);
+    assert_eq!(with_plans.together.len(), plans.len());
+    assert_eq!(with_plans.warnings.len(), warnings + 1);
+    assert!(
+        with_plans.warnings[warnings]
+            .starts_with("which pull requests to merge together wasn't found: ")
     );
     for plan in &plans {
         assert!(plan.merged && plan.merge.is_empty(), "{}", plan.scope);

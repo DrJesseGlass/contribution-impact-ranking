@@ -609,9 +609,13 @@ it is stacked on, and otherwise in review order.
 
 Pairs that each merge cleanly can still conflict three at a time, so the
 set is then merged with `git merge-tree` onto the revision, one pull
-request at a time in its order, each onto the merge of those before it. One
-that conflicts is left out with the files, as is any stacked on it, and
-one whose head isn't in the work clone is left out unmerged. Every pull
+request at a time in its order, each into the merge of those before it,
+as a merge commit of both, so that one stacked on another merges from it.
+One that conflicts is left out with the files, as is any stacked on it,
+and one whose head isn't in the work clone is left out unmerged; then the
+set is chosen again without them, as one they kept out may now fit, until
+it merges. If the plans can't be made, as with git older than 2.38, the
+report warns and the rest of it stands. Every pull
 request left out says why: a draft, conflicts with the revision, the same
 work as one merged (named), conflicts with one merged (named, with the
 files), stacked on one not merged, conflicts once merged with those

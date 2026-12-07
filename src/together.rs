@@ -11,8 +11,9 @@
 //! `git merge-tree` onto the revision, change by change in its order:
 //! changes that each merge cleanly with every other can still conflict
 //! with them all, and one that does is left out, with what is stacked on
-//! it. The changes that then need a rebase are the open ones the set
-//! leaves out that conflict with a change in it.
+//! it, and the set is chosen again without them. The changes that then
+//! need a rebase are the open ones not considered that conflict with a
+//! change in it; those considered and left out each say why already.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -22,7 +23,7 @@ use serde::Serialize;
 use crate::local::parallel;
 use crate::order::Lane;
 use crate::relations::{Relation, Relations};
-use crate::repo::Merges;
+use crate::repo::{Merges, WorkClone};
 use crate::report::Report;
 
 /// How many of a lane's or a topic's first changes a plan considers, by
@@ -200,17 +201,14 @@ pub fn plans(
     heads: &HashMap<u64, String>,
 ) -> Result<Vec<Plan>> {
     let relations = Relations::new(report);
-    let lanes = Lane::ALL
-        .into_iter()
-        .filter(|lane| report.lanes.get(lane).is_some_and(|l| !l.is_empty()))
-        .map(|lane| Scope::Lane(lane, FIRST));
+    let lanes = lanes(report, FIRST);
     let topics = report
         .topics
         .iter()
         .filter(|t| t.changes >= 2)
         .map(|t| Scope::Topic(t.name.clone(), FIRST));
     // Each plan's merges wait on git: they are made several at a time.
-    let scopes: Vec<Scope> = lanes.chain(topics).collect();
+    let scopes: Vec<Scope> = lanes.into_iter().chain(topics).collect();
     parallel(&scopes, |scope| {
         let mut plan = plan(report, &relations, scope);
         plan.merge_with(report, &relations, merges, rev, heads)?;
@@ -218,10 +216,51 @@ pub fn plans(
     })
 }
 
+/// The first `first` of each lane that holds changes.
+pub fn lanes(report: &Report, first: usize) -> Vec<Scope> {
+    Lane::ALL
+        .into_iter()
+        .filter(|lane| report.lanes.get(lane).is_some_and(|l| !l.is_empty()))
+        .map(|lane| Scope::Lane(lane, first))
+        .collect()
+}
+
+/// Puts [`plans`] in the report, from the work clone's merges. Plans that
+/// can't be made, as when git is older than 2.38, are a warning: the rest
+/// of the report stands without them.
+pub fn put_in(report: &mut Report, work: &WorkClone, heads: &HashMap<u64, String>) {
+    let made = work
+        .merges()
+        .and_then(|merges| plans(report, &merges, &report.commit, heads));
+    match made {
+        Ok(plans) => report.together = plans,
+        Err(error) => report.warnings.push(format!(
+            "which pull requests to merge together wasn't found: {error:#}"
+        )),
+    }
+}
+
 /// The plan for `scope`, from what the report knows of each pair: not yet
 /// merged with git (see [`Plan::merge_with`]).
 pub fn plan(report: &Report, relations: &Relations, scope: &Scope) -> Plan {
-    let considered = scope.changes(report);
+    choose(
+        report,
+        relations,
+        scope.name(),
+        scope.changes(report),
+        &BTreeMap::new(),
+    )
+}
+
+/// The plan for `scope`, of the changes `considered`, with those in `out`
+/// left out for the reason given.
+fn choose(
+    report: &Report,
+    relations: &Relations,
+    scope: String,
+    considered: Vec<u64>,
+    out: &BTreeMap<u64, Why>,
+) -> Plan {
     let mut left_out: BTreeMap<u64, Why> = BTreeMap::new();
     // Those that can be merged at all.
     let mut candidates: Vec<u64> = Vec::new();
@@ -229,7 +268,9 @@ pub fn plan(report: &Report, relations: &Relations, scope: &Scope) -> Plan {
         let Some(change) = report.change(n) else {
             continue;
         };
-        if change.draft {
+        if let Some(why) = out.get(&n) {
+            left_out.insert(n, why.clone());
+        } else if change.draft {
             left_out.insert(n, Why::Draft);
         } else if change.conflicts_with_rev {
             left_out.insert(n, Why::ConflictsWithRev);
@@ -339,7 +380,7 @@ pub fn plan(report: &Report, relations: &Relations, scope: &Scope) -> Plan {
         left_out.insert(n, why);
     }
     let mut plan = Plan {
-        scope: scope.name(),
+        scope,
         left_out: considered
             .iter()
             .filter_map(|n| left_out.remove(n).map(|why| LeftOut { number: *n, why }))
@@ -600,7 +641,8 @@ impl Plan {
     /// Merges the set onto `rev`, a commit, change by change in its order,
     /// from each change's head in `heads`; one that conflicts with those
     /// before it, or whose head isn't known, is left out, with the changes
-    /// to merge stacked on it. Then says again what needs a rebase.
+    /// to merge stacked on it. Then the set is chosen again without those,
+    /// as one they kept out may now fit, until it merges.
     pub fn merge_with(
         &mut self,
         report: &Report,
@@ -614,18 +656,23 @@ impl Plan {
             .iter()
             .map(|s| (s.number, s.bases.as_slice()))
             .collect();
-        let (kept, dropped) = merged(&self.merge, &bases, merges, rev, heads)?;
-        self.merge = kept;
-        let mut left_out: BTreeMap<u64, Why> =
-            self.left_out.drain(..).map(|l| (l.number, l.why)).collect();
-        left_out.extend(dropped.into_iter().map(|l| (l.number, l.why)));
-        self.left_out = self
-            .considered
-            .iter()
-            .filter_map(|n| left_out.remove(n).map(|why| LeftOut { number: *n, why }))
-            .collect();
+        // Each round leaves out one more at least, so it ends.
+        let mut out: BTreeMap<u64, Why> = BTreeMap::new();
+        loop {
+            let (_, dropped) = merged(&self.merge, &bases, merges, rev, heads)?;
+            if dropped.is_empty() {
+                break;
+            }
+            out.extend(dropped.into_iter().map(|l| (l.number, l.why)));
+            *self = choose(
+                report,
+                relations,
+                std::mem::take(&mut self.scope),
+                std::mem::take(&mut self.considered),
+                &out,
+            );
+        }
         self.merged = true;
-        self.rebase = rebase(report, relations, self);
         Ok(())
     }
 }
@@ -659,7 +706,7 @@ fn merged(
             });
             continue;
         };
-        match merges.onto(&at, head)? {
+        match merges.into(&at, head)? {
             Some(merged) => {
                 at = merged;
                 kept.push(n);
@@ -709,12 +756,24 @@ mod tests {
         let two = change("two", &main, &[(2, " two")]);
         let three = change("three", &two, &[(2, " two"), (6, " three")]);
         let four = change("four", &main, &[(10, " four")]);
+        // #6 is stacked on #5, and edits the line after #5's.
+        let five = change("five", &main, &[(7, " five")]);
+        let six = change("six", &five, &[(7, " five"), (8, " six")]);
         git(&root, &["checkout", "-q", "main"]);
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let merges = work.merges().unwrap();
-        let heads: HashMap<u64, String> = [(1, one), (2, two), (3, three), (4, four)].into();
+        let heads: HashMap<u64, String> = [
+            (1, one),
+            (2, two),
+            (3, three),
+            (4, four),
+            (6, six),
+            (7, five),
+        ]
+        .into();
         let stacked: &[u64] = &[2];
-        let bases: HashMap<u64, &[u64]> = [(3, stacked)].into();
+        let on_seven: &[u64] = &[7];
+        let bases: HashMap<u64, &[u64]> = [(3, stacked), (6, on_seven)].into();
         let (kept, dropped) = merged(&[1, 2, 3, 4, 5], &bases, &merges, &main, &heads).unwrap();
         assert_eq!(kept, [1, 4]);
         let dropped: Vec<(u64, Why)> = dropped.into_iter().map(|l| (l.number, l.why)).collect();
@@ -737,6 +796,11 @@ mod tests {
         assert_eq!(kept, [2, 3, 4]);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].number, 1);
+        // A change stacked on one merged before it merges onto it, though
+        // it edits beside it.
+        let (kept, dropped) = merged(&[7, 6, 1], &bases, &merges, &main, &heads).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(kept, [7, 6, 1]);
     }
 
     fn apart(pairs: &[(usize, usize)]) -> BTreeSet<(usize, usize)> {

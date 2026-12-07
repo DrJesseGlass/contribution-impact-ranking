@@ -244,7 +244,7 @@ enum Command {
         #[arg(long, conflicts_with = "numbers")]
         topic: Option<String>,
         /// How many of a lane's or topic's first pull requests to consider.
-        #[arg(long, default_value_t = together::FIRST)]
+        #[arg(long, default_value_t = together::FIRST, conflicts_with = "numbers")]
         first: usize,
         /// Print JSON instead of text.
         #[arg(long)]
@@ -396,12 +396,9 @@ fn main() -> Result<ExitCode> {
                 }
                 (None, Some(topic)) => vec![Scope::Topic(topic, first)],
                 (None, None) if !numbers.is_empty() => vec![Scope::Chosen(numbers)],
-                (None, None) => Lane::ALL
-                    .into_iter()
-                    .map(|lane| Scope::Lane(lane, first))
-                    .collect(),
+                (None, None) => Vec::new(),
             };
-            merge_together(&target, &repo, &rev, db, &scopes, json)
+            merge_together(&target, &repo, &rev, db, scopes, first, json)
         }
         Command::Count {
             target,
@@ -591,12 +588,18 @@ fn merge_together(
     repo_path: &Path,
     rev: &str,
     db: Option<PathBuf>,
-    scopes: &[Scope],
+    scopes: Vec<Scope>,
+    first: usize,
     json: bool,
 ) -> Result<ExitCode> {
     let built = build_report(target, repo_path, rev, db, &[], None)?;
     let report = &built.report;
-    for scope in scopes {
+    // None asked for: each lane that holds pull requests.
+    let scopes = match scopes.is_empty() {
+        true => together::lanes(report, first),
+        false => scopes,
+    };
+    for scope in &scopes {
         match scope {
             Scope::Chosen(numbers) => {
                 for &number in numbers {
@@ -618,7 +621,7 @@ fn merge_together(
     let relations = Relations::new(report);
     let merges = built.work.merges()?;
     let mut plans = Vec::new();
-    for scope in scopes {
+    for scope in &scopes {
         let mut plan = together::plan(report, &relations, scope);
         plan.merge_with(report, &relations, &merges, &report.commit, &built.heads)?;
         plans.push(plan);
@@ -686,7 +689,11 @@ fn write_report(
         heads,
         ..
     } = build_report(target, repo_path, rev, db, &[], None)?;
-    report.together = together::plans(&report, &work.merges()?, &report.commit, &heads)?;
+    let warned = report.warnings.len();
+    together::put_in(&mut report, &work, &heads);
+    for warning in &report.warnings[warned..] {
+        eprintln!("warning: {warning}");
+    }
     let views = Views::build(&report, &items, &classifier);
     let out = out.unwrap_or_else(|| {
         let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));
