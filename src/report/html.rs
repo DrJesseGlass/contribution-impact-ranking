@@ -1598,10 +1598,11 @@ fn repeats(out: &mut String, report: &Report) {
          the most common name names, and families are grouped by the type their items belong \
          to, the most lines one version would replace first. A shared version is a copy outside \
          the end points, which the others could call. Under a topic, only the pieces its pull \
-         requests edit are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
+         requests edit, copy or replace are shown, each with all its families.{unparsed}</p>\n<p class=\"note\">{} families, {} copies of \
          the {} items compared; one version of each family would replace {} lines. {} \
-         families have a shared version, and open pull requests edit {}: {}, and {} <a \
-         href=\"#check-copies-code\">copy code</a>.</p>",
+         families have a shared version, and open pull requests edit {}. Of the open pull \
+         requests, {} copies of repeated code, and {} <a href=\"#check-copies-code\">code in \
+         other files</a>.</p>",
         repeats.pieces.len(),
         repeats.files,
         esc(&report.rev),
@@ -1617,21 +1618,46 @@ fn repeats(out: &mut String, report: &Report) {
             .count(),
         repeats.families().filter(|f| !f.changes.is_empty()).count(),
         match report.changes.iter().filter(|c| c.replaced > 0).count() {
-            1 => "1 replaces copies".to_string(),
-            n => format!("{n} replace copies"),
+            1 => "1 replaces".to_string(),
+            n => format!("{n} replace"),
         },
-        report
+        match report
             .changes
             .iter()
             .filter(|c| c.checks.iter().any(|check| check.name() == "copies-code"))
-            .count(),
+            .count()
+        {
+            1 => "1 copies".to_string(),
+            n => format!("{n} copy"),
+        },
     );
+    // The pull requests that copy or replace each piece's code.
+    let mut copying: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for copies in &repeats.changes {
+        let pieces = (copies.adds.iter().filter_map(|a| a.family.as_ref()))
+            .chain(copies.replaces.iter().map(|r| &r.family));
+        for family in pieces {
+            copying
+                .entry(family.piece.as_str())
+                .or_default()
+                .push(copies.number);
+        }
+    }
     for piece in &repeats.pieces {
-        let changes: Vec<u64> = piece
+        let mut changes: Vec<u64> = piece
             .families
             .iter()
             .flat_map(|f| f.changes.iter().copied())
+            .chain(
+                copying
+                    .get(piece.name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
             .collect();
+        changes.sort_unstable();
+        changes.dedup();
         let _ = writeln!(
             out,
             "<div class=\"entry\"{}>\n<h3 id=\"{}\">{}</h3>\n<p class=\"note\">{}, {} \
@@ -2175,8 +2201,8 @@ fn glossary(out: &mut String, report: &Report) {
             "Copies replaced",
             "Copies of repeated code a pull request removes, or cuts to half their lines or \
              fewer, from files it keeps, less the copies of the same code it adds: one that adds \
-             a shared version and has twenty models call it replaces 19, and one that moves code \
-             replaces none. Merged, there is less to keep in step, so they count in its score."
+             a shared version and has twenty models call it replaces 19, and one that moves code, \
+             to another file, a test or within its own, replaces none. Merged, there is less to keep in step, so they count in its score."
                 .to_string(),
         ),
         (

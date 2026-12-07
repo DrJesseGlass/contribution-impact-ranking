@@ -64,17 +64,18 @@ pub struct Repeats {
 ///
 /// For each piece of code it adds a copy of, or cuts a copy of: it *adds*
 /// an item like it (by `similarity`, in another file), it *cuts* a copy
-/// it removes from a file it keeps or leaves with half its lines or fewer,
-/// and a copy is *gone* with a file it deletes. An item it adds like code
-/// only in its own file, or in a file it cuts that code from, moved there. More added than cut and gone, less
-/// what moved, copies the code; a move adds one and cuts or deletes one.
-/// Cut copies of repeated code, less those added or moved and not gone,
-/// are replaced: a shared version added and twenty copies cut to call it
-/// replace 19.
+/// it removes from a file it keeps or leaves with half the lines it had at
+/// the change's base or fewer, and a copy is *gone* with a file it deletes.
+/// Each copy removed pairs with an item added, a move: first a cut with an
+/// item added in its own file, then a gone copy, then any other cut. An
+/// item added to a test or a file not compared can only be a move. Items
+/// added and left unpaired copy the code; cut copies of repeated code left
+/// unpaired are replaced: a shared version added and twenty copies cut to
+/// call it replace 19.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChangeCopies {
     pub number: u64,
-    /// The items it adds of code it adds more copies of than it removes.
+    /// The items it adds that copy code, not moving it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adds: Vec<Added>,
     /// By family, the copies of repeated code it replaces, most first.
@@ -109,9 +110,9 @@ pub struct Added {
 pub struct Replaced {
     pub family: FamilyRef,
     /// The copies it cuts: removed from files it keeps, or left with half
-    /// their lines or fewer.
+    /// their lines or fewer, but not moved within their file.
     pub cuts: Vec<Cut>,
-    /// Those, less the copies of it the change adds and doesn't delete.
+    /// Those an item it adds doesn't take the place of.
     pub count: usize,
 }
 
@@ -121,8 +122,8 @@ pub struct Cut {
     /// Where it is at the revision.
     pub file: String,
     pub item: String,
-    /// Its lines at the revision, and at the change's head: 0 if it
-    /// removes it.
+    /// Its lines at the change's base, and at its head: 0 if it removes
+    /// it.
     pub lines: usize,
     pub left: usize,
 }
@@ -153,8 +154,13 @@ pub struct HeadFile {
     /// Where it is at the head, and where a rename took it from.
     pub path: String,
     pub old_path: Option<String>,
+    /// In a class of file not compared: read only for the code a change
+    /// moves there.
+    pub skipped: bool,
     /// Its source at the head; none if the change deletes it.
     pub source: Option<String>,
+    /// Its source at the change's base, where it edits compared items.
+    pub base: Option<String>,
     /// The items whose lines the change adds or removes, and of those,
     /// the ones it adds, as [`crate::repo::FileFacts`] has them.
     pub items: BTreeSet<String>,
@@ -357,27 +363,46 @@ pub fn read(
     };
     let (mut repeats, map) = build(&files, settings, &endpoint)?;
 
-    // Each change's files that add items or edit compared ones.
-    let mut wanted: Vec<(usize, &FileFacts)> = Vec::new();
+    // Each change's files that add items or edit compared ones, at its
+    // head, and those that edit them also at its base. A file not compared
+    // is read for code moved there, if the change edits compared code.
+    let edits = |file: &FileFacts| {
+        file.items.iter().any(|item| {
+            std::iter::once(&file.path)
+                .chain(&file.old_path)
+                .any(|path| map.has(path, item))
+        })
+    };
+    let mut wanted: Vec<(usize, &FileFacts, bool)> = Vec::new();
     for (i, change) in facts.iter().enumerate() {
+        let cuts = change.files.iter().any(edits);
         for file in &change.files {
-            let edits = || {
-                file.items.iter().any(|item| {
-                    std::iter::once(&file.path)
-                        .chain(&file.old_path)
-                        .any(|path| map.has(path, item))
-                })
+            let added = !file.added_items.is_empty();
+            let read = if compared(&file.path) {
+                added || edits(file)
+            } else {
+                parser(&file.path).is_some() && ((added && cuts) || edits(file))
             };
-            if compared(&file.path) && (!file.added_items.is_empty() || edits()) {
-                wanted.push((i, file));
+            if read {
+                wanted.push((i, file, edits(file)));
             }
         }
     }
-    let specs: Vec<(&str, &str)> = wanted
+    let mut specs: Vec<(&str, &str)> = wanted
         .iter()
-        .map(|&(i, file)| (facts[i].head.as_str(), file.path.as_str()))
+        .map(|&(i, file, _)| (facts[i].head.as_str(), file.path.as_str()))
         .collect();
-    let blobs = work.files_at(&specs)?;
+    specs.extend(
+        wanted
+            .iter()
+            .filter(|&&(_, _, edits)| edits)
+            .map(|&(i, file, _)| {
+                let path = file.old_path.as_deref().unwrap_or(&file.path);
+                (facts[i].base.as_str(), path)
+            }),
+    );
+    let mut blobs = work.files_at(&specs)?.into_iter();
+    let at_head: Vec<Option<Vec<u8>>> = blobs.by_ref().take(wanted.len()).collect();
     let mut heads: Vec<Head> = facts
         .iter()
         .map(|change| Head {
@@ -385,11 +410,17 @@ pub fn read(
             files: Vec::new(),
         })
         .collect();
-    for ((i, file), blob) in wanted.into_iter().zip(blobs) {
+    for ((i, file, edits), blob) in wanted.into_iter().zip(at_head) {
         heads[i].files.push(HeadFile {
             path: file.path.clone(),
             old_path: file.old_path.clone(),
+            skipped: !compared(&file.path),
             source: blob.map(text),
+            base: if edits {
+                blobs.next().flatten().map(text)
+            } else {
+                None
+            },
             items: file.items.clone(),
             added_items: file.added_items.clone(),
         });
@@ -403,13 +434,14 @@ fn text(blob: Vec<u8>) -> String {
     String::from_utf8(blob).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Reads a file's items with their tokens, and the modules it declares in
+/// Reads a file's items, with tokens for those the second argument names
+/// (by path, and whether they're in tests), and the modules it declares in
 /// other files, or `None` if it doesn't parse.
-type Parser = fn(&str) -> Option<Units>;
+type Parser = fn(&str, &dyn Fn(&str, bool) -> bool) -> Option<Units>;
 
 /// The parser for a file, by its extension.
 fn parser(path: &str) -> Option<Parser> {
-    path.ends_with(".rs").then_some(items::units)
+    path.ends_with(".rs").then_some(items::units_where)
 }
 
 /// Of `paths`, the files of test modules they declare (`modules`, by
@@ -523,7 +555,8 @@ fn build<'a>(
     // For each file, none if no parser reads it, else its items if it
     // parses.
     let parsed = parallel(files, |(path, source)| {
-        Ok(parser(path).map(|parse| parse(source)))
+        // Tests aren't compared.
+        Ok(parser(path).map(|parse| parse(source, &|_, test| !test)))
     })?;
     let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     let modules: Vec<&[Module]> = parsed
@@ -683,13 +716,14 @@ fn code_copy(
 impl Map<'_> {
     /// Whether item `item` of `path` is compared.
     fn has(&self, path: &str, item: &str) -> bool {
-        !self.units_at(path, item).is_empty()
+        !self.units_in(module(path), item).is_empty()
     }
 
-    /// The units compared that are item `item` of `path`.
-    fn units_at(&self, path: &str, item: &str) -> &[usize] {
+    /// The units compared that are item `item` of the file holding
+    /// `module`.
+    fn units_in(&self, module: &str, item: &str) -> &[usize] {
         self.by_item
-            .get(module(path))
+            .get(module)
             .and_then(|items| items.get(item))
             .map_or(&[], Vec::as_slice)
     }
@@ -702,12 +736,21 @@ impl Map<'_> {
             .enumerate()
             .flat_map(|(h, head)| (0..head.files.len()).map(move |f| (h, f)))
             .collect();
+        // Each file at the head, with tokens for the items the change adds,
+        // and at its base, for lines alone.
         let parsed = parallel(&files, |&(h, f)| {
             let file = &heads[h].files[f];
-            Ok(match (&file.source, parser(&file.path)) {
-                (Some(source), Some(parse)) => parse(source),
+            let parse = |source: &Option<String>, tokens: &dyn Fn(&str, bool) -> bool| match (
+                source,
+                parser(&file.path),
+            ) {
+                (Some(source), Some(parse)) => parse(source, tokens),
                 _ => None,
-            })
+            };
+            Ok((
+                parse(&file.source, &|item, _| file.added_items.contains(item)),
+                parse(&file.base, &|_, _| false),
+            ))
         })?;
         let mut out = Vec::new();
         let mut at = 0;
@@ -722,9 +765,9 @@ impl Map<'_> {
         Ok(out)
     }
 
-    /// What `head` does, with its files as parsed: none where they don't
-    /// parse or it deletes them.
-    fn change(&self, head: &Head, parsed: &[Option<Units>]) -> ChangeCopies {
+    /// What `head` does, with its files as parsed at the head and at the
+    /// change's base: none where they don't parse or aren't there.
+    fn change(&self, head: &Head, parsed: &[(Option<Units>, Option<Units>)]) -> ChangeCopies {
         // The code something is a copy of: a family, or an item no family
         // has.
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -732,159 +775,206 @@ impl Map<'_> {
             Family(usize),
             Lone(usize),
         }
+        // An item the change adds like the code, in the file it holds (by
+        // `module`) and the one a rename took it from: a copy, unless it
+        // pairs with a copy the change removes. Without `added`, it is in a
+        // test or a file not compared, or like the code only in its own
+        // file, so it can only be such a move.
+        struct Candidate<'h> {
+            at: &'h str,
+            was: Option<&'h str>,
+            set: Vec<u64>,
+            added: Option<Added>,
+        }
         #[derive(Default)]
-        struct Tally {
-            adds: Vec<Added>,
-            /// Items it adds like this code only in their own file, or in
-            /// a file it cuts a copy from: the code moved within the file,
-            /// which isn't a copy.
-            moved: usize,
-            cuts: Vec<Cut>,
-            gone: usize,
+        struct Tally<'h> {
+            candidates: Vec<Candidate<'h>>,
+            /// Copies it cuts, each with its unit, and those gone with a
+            /// file it deletes.
+            cuts: Vec<(usize, Cut)>,
+            gone: Vec<usize>,
         }
         let code = |u: usize| self.family[u].map_or(Code::Lone(u), Code::Family);
         let paths: Vec<&str> = head.files.iter().map(|f| f.path.as_str()).collect();
         let modules: Vec<&[Module]> = parsed
             .iter()
-            .map(|p| p.as_ref().map_or(&[][..], |units| units.modules.as_slice()))
+            .map(|(at_head, _)| {
+                at_head
+                    .as_ref()
+                    .map_or(&[][..], |units| units.modules.as_slice())
+            })
             .collect();
         let tests = test_files(&paths, &modules);
         let least = least_sequences(&self.settings);
         let mut tally: BTreeMap<Code, Tally> = BTreeMap::new();
 
         // The items it adds, each with the code most like it in another
-        // file.
-        for (file, units) in head.files.iter().zip(parsed) {
-            let Some(units) = units else {
+        // file: a copy, if the file is compared.
+        for (file, (at_head, _)) in head.files.iter().zip(parsed) {
+            let Some(units) = at_head else {
                 continue;
             };
-            if tests.contains(file.path.as_str()) || self.tests.contains(file.path.as_str()) {
-                continue;
-            }
-            for unit in units
-                .items
-                .iter()
-                .filter(|u| file.added_items.contains(&u.path))
-            {
+            let only_moves = file.skipped
+                || tests.contains(file.path.as_str())
+                || self.tests.contains(file.path.as_str());
+            let at = module(&file.path);
+            let was = file.old_path.as_deref().map(module);
+            let elsewhere = |u: usize| {
+                let of = module(&self.files[self.units[u].0].0);
+                of != at && Some(of) != was
+            };
+            // The most alike, a shared version of those, the first.
+            let shared = |u: usize| self.endpoints[self.units[u].0].is_none();
+            let best = |similar: &mut dyn Iterator<Item = (usize, f64)>| {
+                similar.max_by(|a, b| {
+                    a.1.total_cmp(&b.1)
+                        .then(shared(a.0).cmp(&shared(b.0)))
+                        .then(b.0.cmp(&a.0))
+                })
+            };
+            let added = (units.items.iter().map(|unit| (unit, !only_moves)))
+                .chain(units.tests.iter().map(|unit| (unit, false)))
+                .filter(|(unit, _)| file.added_items.contains(&unit.path));
+            for (unit, copies) in added {
                 let set = sequences(&unit.tokens);
                 if set.len() < least {
                     continue;
                 }
-                let elsewhere = |u: usize| {
-                    let at = module(&self.files[self.units[u].0].0);
-                    at != module(&file.path) && Some(at) != file.old_path.as_deref().map(module)
-                };
-                // The most alike, a shared version of those, the first.
-                let shared = |u: usize| self.endpoints[self.units[u].0].is_none();
-                let best = |similar: &mut dyn Iterator<Item = (usize, f64)>| {
-                    similar.max_by(|a, b| {
-                        a.1.total_cmp(&b.1)
-                            .then(shared(a.0).cmp(&shared(b.0)))
-                            .then(b.0.cmp(&a.0))
-                    })
-                };
                 let similar = self.index.similar(&self.sets, &set);
-                let Some((u, similarity)) =
-                    best(&mut similar.iter().copied().filter(|&(u, _)| elsewhere(u)))
-                else {
-                    if let Some((u, _)) = best(&mut similar.into_iter()) {
-                        tally.entry(code(u)).or_default().moved += 1;
-                    }
-                    continue;
+                let copied = copies
+                    .then(|| best(&mut similar.iter().copied().filter(|&(u, _)| elsewhere(u))))
+                    .flatten();
+                let (u, added) = match copied {
+                    Some((u, similarity)) => (
+                        u,
+                        Some(Added {
+                            file: file.path.clone(),
+                            item: unit.path.clone(),
+                            start: unit.start,
+                            end: unit.end,
+                            like: code_copy(
+                                self.files,
+                                &self.endpoints,
+                                &self.units[u],
+                                similarity,
+                            ),
+                            family: self.family[u].map(|f| self.refs[f].clone()),
+                        }),
+                    ),
+                    None => match best(&mut similar.into_iter()) {
+                        Some((u, _)) => (u, None),
+                        None => continue,
+                    },
                 };
-                tally.entry(code(u)).or_default().adds.push(Added {
-                    file: file.path.clone(),
-                    item: unit.path.clone(),
-                    start: unit.start,
-                    end: unit.end,
-                    like: code_copy(self.files, &self.endpoints, &self.units[u], similarity),
-                    family: self.family[u].map(|f| self.refs[f].clone()),
-                });
+                tally
+                    .entry(code(u))
+                    .or_default()
+                    .candidates
+                    .push(Candidate {
+                        at,
+                        was,
+                        set,
+                        added,
+                    });
             }
         }
 
-        // The items it edits that were compared, cut or gone.
-        for (file, units) in head.files.iter().zip(parsed) {
+        // The items it edits that were compared, cut or gone. A cut is what
+        // the change does: the item's lines at its head against those at its
+        // base, since the revision may have grown it after the change
+        // branched.
+        for (file, (at_head, at_base)) in head.files.iter().zip(parsed) {
+            let mut at: Vec<&str> = std::iter::once(&file.path)
+                .chain(&file.old_path)
+                .map(|path| module(path))
+                .collect();
+            // A rename to or from `mod.rs` is one file.
+            at.dedup();
+            let lines = |units: &Units, item: &str| {
+                units
+                    .items
+                    .iter()
+                    .filter(|unit| unit.path == item)
+                    .map(|unit| unit.end + 1 - unit.start)
+                    .max()
+            };
             for item in &file.items {
-                for path in std::iter::once(&file.path).chain(&file.old_path) {
-                    for &u in self.units_at(path, item) {
-                        let of = code(u);
-                        let unit = &self.units[u].1;
-                        let lines = unit.end + 1 - unit.start;
-                        let entry = tally.entry(of).or_default();
-                        if file.source.is_none() {
-                            entry.gone += 1;
-                            continue;
-                        }
-                        let Some(units) = units else {
-                            continue;
-                        };
-                        let left = units
-                            .items
-                            .iter()
-                            .filter(|at_head| &at_head.path == item)
-                            .map(|at_head| at_head.end + 1 - at_head.start)
-                            .max();
-                        if left.is_none_or(|left| left * 2 <= lines) {
-                            entry.cuts.push(Cut {
-                                file: path.clone(),
+                for &u in at.iter().flat_map(|at| self.units_in(at, item)) {
+                    let entry = tally.entry(code(u)).or_default();
+                    if file.source.is_none() {
+                        entry.gone.push(u);
+                        continue;
+                    }
+                    let (Some(at_head), Some(at_base)) = (at_head, at_base) else {
+                        continue;
+                    };
+                    let Some(before) = lines(at_base, item) else {
+                        continue;
+                    };
+                    let left = lines(at_head, item);
+                    if left.is_none_or(|left| left * 2 <= before) {
+                        entry.cuts.push((
+                            u,
+                            Cut {
+                                file: self.files[self.units[u].0].0.clone(),
                                 item: item.clone(),
-                                lines,
+                                lines: before,
                                 left: left.unwrap_or(0),
-                            });
-                        }
+                            },
+                        ));
                     }
                 }
             }
         }
 
+        // Each copy it removes pairs with an item it adds, a move: first a
+        // cut with an item added in its file, then a copy gone with a file
+        // it deletes, then any other cut, the most alike first. Items left
+        // copy the code, and cuts left of a family are replaced.
         let mut out = ChangeCopies {
             number: head.number,
             ..Default::default()
         };
-        let old_path = |path: &str| {
-            head.files
-                .iter()
-                .find(|f| f.path == path)
-                .and_then(|f| f.old_path.as_deref())
-        };
-        for (of, mut tally) in tally {
-            // An add in a file it cuts this code from moved there, one add
-            // for each cut.
-            let mut cut_from: Vec<&str> = tally.cuts.iter().map(|c| module(&c.file)).collect();
-            let mut moved = 0;
-            tally.adds.retain(|added| {
-                let at = module(&added.file);
-                let was = old_path(&added.file).map(module);
-                match cut_from.iter().position(|&m| m == at || Some(m) == was) {
-                    Some(i) => {
-                        cut_from.swap_remove(i);
-                        moved += 1;
-                        false
-                    }
-                    None => true,
-                }
-            });
-            tally.moved += moved;
-            let added = tally.adds.len();
-            // Removed, less what moved within its file.
-            let removed = (tally.cuts.len() + tally.gone).saturating_sub(tally.moved);
-            if let Code::Family(f) = of {
-                let count = tally
-                    .cuts
-                    .len()
-                    .saturating_sub((added + tally.moved).saturating_sub(tally.gone));
-                if count > 0 {
-                    out.replaces.push(Replaced {
-                        family: self.refs[f].clone(),
-                        cuts: tally.cuts,
-                        count,
-                    });
+        for (of, tally) in tally {
+            let Tally {
+                candidates,
+                cuts,
+                gone,
+            } = tally;
+            let mut paired = vec![false; candidates.len()];
+            let alike = |c: usize, u: usize| jaccard(&candidates[c].set, &self.sets[u]);
+            let mut cut = Vec::new();
+            for (u, copy) in cuts {
+                let file = module(&copy.file);
+                let within = (0..candidates.len())
+                    .filter(|&c| {
+                        !paired[c] && (candidates[c].at == file || candidates[c].was == Some(file))
+                    })
+                    .max_by(|&a, &b| alike(a, u).total_cmp(&alike(b, u)).then(b.cmp(&a)));
+                match within {
+                    Some(c) => paired[c] = true,
+                    None => cut.push((u, copy)),
                 }
             }
-            if added > removed {
-                out.adds.extend(tally.adds);
+            pair(&mut paired, &gone, &alike);
+            let units: Vec<usize> = cut.iter().map(|&(u, _)| u).collect();
+            let replaced = pair(&mut paired, &units, &alike);
+            if let Code::Family(f) = of
+                && replaced > 0
+            {
+                out.replaces.push(Replaced {
+                    family: self.refs[f].clone(),
+                    cuts: cut.into_iter().map(|(_, copy)| copy).collect(),
+                    count: replaced,
+                });
             }
+            out.adds.extend(
+                candidates
+                    .into_iter()
+                    .zip(paired)
+                    .filter(|(_, paired)| !paired)
+                    .filter_map(|(candidate, _)| candidate.added),
+            );
         }
         out.adds
             .sort_by(|a, b| (&a.file, a.start).cmp(&(&b.file, b.start)));
@@ -895,6 +985,26 @@ impl Map<'_> {
         });
         out
     }
+}
+
+/// Pairs each unit of `removed` with a candidate not `paired`, the most
+/// alike pairs first; how many are left unpaired.
+fn pair(paired: &mut [bool], removed: &[usize], alike: &dyn Fn(usize, usize) -> f64) -> usize {
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (r, &u) in removed.iter().enumerate() {
+        for c in (0..paired.len()).filter(|&c| !paired[c]) {
+            pairs.push((alike(c, u), r, c));
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let mut done = vec![false; removed.len()];
+    for (_, r, c) in pairs {
+        if !done[r] && !paired[c] {
+            done[r] = true;
+            paired[c] = true;
+        }
+    }
+    done.iter().filter(|done| !**done).count()
 }
 
 /// A file by the module it holds: `a/b` for `a/b.rs` and `a/b/mod.rs`,
@@ -1333,8 +1443,25 @@ fn mask_b(n: usize, device: &Device) -> Result<Tensor> {
         let root = dir.path().join("source");
         std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
+        let call =
+            "pub fn rotate_half(q: &Tensor) -> Result<Tensor> {\n    rotary::rotate_half(q)\n}\n";
+        // #4 branches when b's rotate_half was a call, and edits it.
+        write(&root, "models/b.rs", call);
+        commit(&root, "start");
+        git(&root, &["checkout", "-q", "-b", "old"]);
+        write(
+            &root,
+            "models/b.rs",
+            &call.replace("rotary::", "crate::rotary::"),
+        );
+        let old = commit(&root, "old");
+        git(&root, &["checkout", "-q", "main"]);
+        // So that git sees b renamed when its rotate_half is cut.
+        let notes: String = (1..=20)
+            .map(|i| format!("// Note {i} on the model.\n"))
+            .collect();
         write(&root, "models/a.rs", &rotate_half("xs"));
-        write(&root, "models/b.rs", &rotate_half("q"));
+        write(&root, "models/b.rs", &(rotate_half("q") + &notes));
         write(&root, "nn/rotary.rs", &rotate_half("x"));
         // An example's copy is skipped, though as a test it weighs less
         // than as an example, and a file no parser reads isn't read.
@@ -1347,12 +1474,18 @@ fn mask_b(n: usize, device: &Device) -> Result<Tensor> {
         write(&root, "models/c.rs", &rotate_half("y"));
         let copy = commit(&root, "copy");
         git(&root, &["checkout", "-q", "-b", "cut", "main"]);
-        write(
-            &root,
-            "models/b.rs",
-            "pub fn rotate_half(q: &Tensor) -> Result<Tensor> {\n    rotary::rotate_half(q)\n}\n",
-        );
+        write(&root, "models/b.rs", call);
         let cut = commit(&root, "cut");
+        // #3 moves b's into an example, a file not compared.
+        git(&root, &["checkout", "-q", "-b", "moved", "main"]);
+        write(&root, "models/b.rs", &(call.to_string() + &notes));
+        write(&root, "examples/rope_b.rs", &rotate_half("e"));
+        let moved = commit(&root, "moved");
+        // #5 renames b, cutting its rotate_half.
+        git(&root, &["checkout", "-q", "-b", "renamed", "main"]);
+        git(&root, &["mv", "models/b.rs", "models/bb.rs"]);
+        write(&root, "models/bb.rs", &(call.to_string() + &notes));
+        let renamed = commit(&root, "renamed");
         git(&root, &["checkout", "-q", "main"]);
         let config = Config::parse(
             "[repository]
@@ -1379,7 +1512,16 @@ min_tokens = 30
         let facts = [
             work.facts(1, &copy, &rev).unwrap().unwrap(),
             work.facts(2, &cut, &rev).unwrap().unwrap(),
+            work.facts(3, &moved, &rev).unwrap().unwrap(),
+            work.facts(4, &old, &rev).unwrap().unwrap(),
+            work.facts(5, &renamed, &rev).unwrap().unwrap(),
         ];
+        assert_eq!(
+            facts[4].files[0].old_path.as_deref(),
+            Some("models/b.rs"),
+            "{:?}",
+            facts[4].files
+        );
         let found = read(&work, &rev, &classifier, &scorer, &config.repeats, &facts).unwrap();
         assert_eq!(found.files, 3);
         let copies: Vec<(&str, Option<&str>)> = found
@@ -1396,9 +1538,14 @@ min_tokens = 30
             ]
         );
         // At their heads: #1 copies the shared version, which it could
-        // call; #2 cuts its copy to a call.
+        // call; #2 cuts its copy to a call, and #5 too, renaming its file;
+        // #3 moves its copy, and #4 cuts nothing it had at its base.
         let numbers: Vec<u64> = found.changes.iter().map(|c| c.number).collect();
-        assert_eq!(numbers, [1, 2]);
+        assert_eq!(numbers, [1, 2, 5]);
+        assert_eq!(
+            found.changes[2].replaces[0].cuts,
+            found.changes[1].replaces[0].cuts
+        );
         let added = &found.changes[0].adds;
         assert_eq!(added.len(), 1);
         assert_eq!(
@@ -1549,21 +1696,36 @@ min_tokens = 30
         .into_iter()
         .map(|(path, source)| (path.to_string(), source))
         .collect();
+        // At the change's base, each file is as at the revision.
+        let at_base = |path: &str| {
+            files
+                .iter()
+                .find(|(at, _)| at == path)
+                .map(|(_, source)| source.clone())
+        };
         let file = |path: &str, source: Option<String>, items: &[&str], added: &[&str]| HeadFile {
             path: path.into(),
-            old_path: None,
             source,
+            base: at_base(path),
             items: items.iter().map(|s| s.to_string()).collect(),
             added_items: added.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         };
         let call = || {
             Some("pub fn rotate_half(q: &Tensor) -> Result<Tensor> {\n    rotary::rotate_half(q)\n}\n".to_string())
         };
         let half = |name: &str| Some(rotate_half(name));
+        // b's rotate_half as a call of rotate_last, its code with a line
+        // more: less like b's than another copy, but in its file.
         let moved_in_b = || {
             "pub fn rotate_half(q: &Tensor) -> Result<Tensor> {\n    rotate_last(q)\n}\n"
                 .to_string()
-                + &rotate_half("q").replace("fn rotate_half(", "fn rotate_last(")
+                + &rotate_half("q")
+                    .replace("fn rotate_half(", "fn rotate_last(")
+                    .replace(
+                        "    let last_dim",
+                        "    let q = q.contiguous()?;\n    let last_dim",
+                    )
         };
         let heads = [
             // A copy of code no family has.
@@ -1704,6 +1866,7 @@ min_tokens = 30
                 files: vec![
                     HeadFile {
                         old_path: Some("models/b.rs".into()),
+                        base: at_base("models/b.rs"),
                         ..file(
                             "models/y.rs",
                             Some(moved_in_b()),
@@ -1734,6 +1897,70 @@ min_tokens = 30
                     &[],
                 )],
             },
+            // Moves b to b/mod.rs, and cuts its copy: one cut, not one for
+            // each path.
+            Head {
+                number: 16,
+                files: vec![HeadFile {
+                    old_path: Some("models/b.rs".into()),
+                    base: at_base("models/b.rs"),
+                    ..file("models/b/mod.rs", call(), &["rotate_half"], &[])
+                }],
+            },
+            // Edits a line of b's, which was a call when the change
+            // branched: the revision grew it since, and the change cut
+            // nothing.
+            Head {
+                number: 17,
+                files: vec![HeadFile {
+                    base: call(),
+                    ..file(
+                        "models/b.rs",
+                        call().map(|c| c.replace("rotary::", "crate::rotary::")),
+                        &["rotate_half"],
+                        &[],
+                    )
+                }],
+            },
+            // Moves b's to an example, a file not compared.
+            Head {
+                number: 18,
+                files: vec![
+                    file("models/b.rs", call(), &["rotate_half"], &[]),
+                    HeadFile {
+                        skipped: true,
+                        ..file(
+                            "examples/e.rs",
+                            half("e"),
+                            &["rotate_half"],
+                            &["rotate_half"],
+                        )
+                    },
+                ],
+            },
+            // Adds an example with a copy, which isn't compared.
+            Head {
+                number: 20,
+                files: vec![HeadFile {
+                    skipped: true,
+                    ..file(
+                        "examples/f.rs",
+                        half("f"),
+                        &["rotate_half"],
+                        &["rotate_half"],
+                    )
+                }],
+            },
+            // Moves b's into its file's tests.
+            Head {
+                number: 19,
+                files: vec![file(
+                    "models/b.rs",
+                    call().map(|c| c + "#[cfg(test)]\nmod tests {\n" + &rotate_half("t") + "}\n"),
+                    &["rotate_half", "tests::rotate_half"],
+                    &["tests::rotate_half"],
+                )],
+            },
         ];
         let settings = config::Repeats {
             min_tokens: 30,
@@ -1744,7 +1971,7 @@ min_tokens = 30
         })
         .unwrap();
         let numbers: Vec<u64> = found.changes.iter().map(|c| c.number).collect();
-        assert_eq!(numbers, [1, 4, 8, 10, 13, 14]);
+        assert_eq!(numbers, [1, 4, 8, 10, 13, 14, 16]);
         let lone = &found.of(1).unwrap().adds;
         assert_eq!(lone.len(), 1);
         assert_eq!(lone[0].like.file, "models/a.rs");
@@ -1771,6 +1998,18 @@ min_tokens = 30
         assert!(moved.adds.is_empty());
         assert_eq!(moved.replaced(), 1);
         assert_eq!(moved.replaces[0].cuts[0].file, "models/b.rs");
+        let renamed = &found.of(16).unwrap().replaces;
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(
+            renamed[0].cuts,
+            [Cut {
+                file: "models/b.rs".into(),
+                item: "rotate_half".into(),
+                lines: 7,
+                left: 3,
+            }]
+        );
+        assert_eq!(renamed[0].count, 1);
     }
 
     #[test]
@@ -1801,7 +2040,7 @@ min_tokens = 30
             number: 1,
             files: vec![HeadFile {
                 path: "models/a.rs".into(),
-                old_path: None,
+                base: Some(files[0].1.clone()),
                 source: Some(
                     "pub fn pipeline(x: Tensor) -> Result<Tensor> {\n    staged(x)\n}\n"
                         .to_string()
@@ -1809,6 +2048,7 @@ min_tokens = 30
                 ),
                 items: ["pipeline", "staged"].map(String::from).into(),
                 added_items: ["staged"].map(String::from).into(),
+                ..Default::default()
             }],
         };
         let settings = config::Repeats {

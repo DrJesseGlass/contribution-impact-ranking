@@ -508,6 +508,36 @@ fn repeated_code_is_mapped_with_its_copies_and_the_pull_requests_editing_them() 
         assert!(entry.contains(&topic.name), "{entry}");
     }
     assert!(piece.contains("<td>30 in 30 files</td>"), "{piece}");
+    // A piece is under the topics of the pull requests that copy its code
+    // or replace copies of it, too.
+    let entry_of = |name: &str| {
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let start = html.find(&format!("<h3 id=\"repeat-{slug}\">")).unwrap();
+        &html[html[..start].rfind("<div class=\"entry\"").unwrap()..start]
+    };
+    let mut checked = 0;
+    for copies in &report.repeats.changes {
+        for family in copies.adds.iter().filter_map(|a| a.family.as_ref()) {
+            for topic in &report.change(copies.number).unwrap().topics {
+                assert!(
+                    entry_of(&family.piece).contains(&topic.name),
+                    "{}",
+                    family.piece
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
     assert!(piece.contains(&format!("{}, {}, {}", link(3236), link(3458), link(3520))));
     let half = part(&html, "<h3 id=\"repeat-rotate_half\">");
     let nn = format!(
@@ -734,7 +764,10 @@ fn copies_replaced_raise_a_score_and_each_format_names_them() {
          <code>RotaryEmbedding::new</code> in <code>candle-transformers/src/models/llama.rs</code> \
          cut from 20 lines to 3</li></ul></details>"
     ));
-    assert!(html.contains("open pull requests edit 13: 1 replaces copies, and 6 <a"));
+    assert!(html.contains(
+        "open pull requests edit 13. Of the open pull requests, 1 replaces copies of repeated \
+         code, and 6 copy <a href=\"#check-copies-code\">code in other files</a>."
+    ));
     assert!(html.contains("<dt id=\"term-copies-replaced\">Copies replaced</dt>"));
     let text = report::text(&report);
     assert!(
