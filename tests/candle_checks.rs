@@ -59,6 +59,7 @@ fn built_with(change: impl FnOnce(&mut [Item])) -> (Report, Views) {
         numbers: &[],
         gathered: &gathered,
         repeats: &git.repeats,
+        graph: &git.graph,
     });
     let views = Views::build(&report, &items.items, &classifier);
     (report, views)

@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use contribution_impact_ranking::classify::Classifier;
+use contribution_impact_ranking::codegraph;
 use contribution_impact_ranking::config::{Config, Repository};
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::github::{self, GitHub, Http};
@@ -374,6 +375,9 @@ fn build_report(
         &gathered.facts,
     )
     .unwrap_or_else(|error| repeats::Repeats::failed(format!("{error:#}")));
+    // Reach by file stands without the graph.
+    let graph = codegraph::read(&work, &commit, &classifier, &gathered.facts)
+        .unwrap_or_else(|error| codegraph::CodeGraph::failed(format!("{error:#}")));
     let report = Report::build(&Inputs {
         repo: &repo,
         rev,
@@ -388,6 +392,7 @@ fn build_report(
         numbers,
         gathered: &gathered,
         repeats: &repeats,
+        graph: &graph,
     });
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
@@ -551,23 +556,26 @@ fn record_facts(
         &config.repeats,
         &gathered.facts,
     )?;
+    let graph = codegraph::read(&work, &commit, &classifier, &gathered.facts)?;
     let recorded = GitFixture {
         repository: repo,
         rev: commit,
         facts: gathered.facts,
         conflicts: gathered.conflicts,
         repeats,
+        graph,
     };
     recorded.save(out)?;
     println!(
         "{}: facts for {} pull requests, compared with {rev} ({}); {} conflict with it, \
-         and {} pairs with each other; {} families of repeated code",
+         and {} pairs with each other; {} families of repeated code; {} items in the code graph",
         out.display(),
         recorded.facts.len(),
         &recorded.rev[..12],
         recorded.conflicts.with_rev.len(),
         recorded.conflicts.pairs.len(),
-        recorded.repeats.families().count()
+        recorded.repeats.families().count(),
+        recorded.graph.items
     );
     Ok(ExitCode::SUCCESS)
 }

@@ -34,7 +34,11 @@ pub fn text(report: &Report) -> String {
         .map(|(kind, count)| format!("{kind} {count}"))
         .collect();
     line(&mut out, &format!("end points: {}", counts.join(", ")));
-    line(&mut out, "reach: +N end points added, ~N edited\n");
+    line(
+        &mut out,
+        "reach: +N end points added, ~N edited; blast radius: of each kind's end points, \
+         those edited or reached through code\n",
+    );
 
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut machine_tally: BTreeMap<&str, usize> = BTreeMap::new();
@@ -45,6 +49,9 @@ pub fn text(report: &Report) -> String {
     for change in &report.changes {
         for text in describe(change) {
             line(&mut out, &text);
+        }
+        if let Some(radius) = describe_radius(change, &report.endpoints) {
+            line(&mut out, &format!("       blast radius: {radius}"));
         }
         if !change.topics.is_empty() {
             line(
@@ -309,6 +316,15 @@ pub fn text(report: &Report) -> String {
     if !clusters.is_empty() {
         line(&mut out, &format!("clusters: {}", clusters.join("; ")));
     }
+    let graph = &report.graph;
+    line(
+        &mut out,
+        &format!(
+            "code graph: {} items in {} files, {} references between them; {} of the {} \
+             references their code writes name an item of the workspace",
+            graph.items, graph.files, graph.edges, graph.resolved, graph.references
+        ),
+    );
     let repeats = &report.repeats;
     line(
         &mut out,
@@ -466,6 +482,28 @@ pub(super) fn describe_reach(change: &ChangeReport) -> String {
         ));
     }
     reach.join(", ")
+}
+
+/// `models 48/123, examples 41/120`: of each kind's end points at the
+/// revision, those a change edits or reaches through code, if it reaches
+/// any.
+pub(super) fn describe_radius(
+    change: &ChangeReport,
+    endpoints: &BTreeMap<String, usize>,
+) -> Option<String> {
+    if change.reach.values().all(|t| t.reached.is_empty()) {
+        return None;
+    }
+    let kinds: Vec<String> = change
+        .reach
+        .iter()
+        .filter(|(_, t)| t.radius() > 0)
+        .map(|(kind, t)| {
+            let of = endpoints.get(kind).copied().unwrap_or(0);
+            format!("{kind} {}/{of}", t.radius())
+        })
+        .collect();
+    Some(kinds.join(", "))
 }
 
 /// What a type also changes, at most six groups.

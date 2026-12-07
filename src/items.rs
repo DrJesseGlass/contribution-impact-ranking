@@ -139,6 +139,328 @@ pub fn units_where(source: &str, tokens: &dyn Fn(&str, bool) -> bool) -> Option<
     })
 }
 
+/// What an item refers to, by name, as written: a path
+/// (`candle_nn::rotary_emb::rope`, `RotaryEmbedding::new`, `Linear`, or a
+/// macro, whose last name ends in `!`), or a method it calls
+/// (`.forward(`), whose type the code doesn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Ref {
+    Path(Vec<String>),
+    Method(String),
+}
+
+/// An item that others can refer to, with what it refers to in its
+/// signature and code: a node of [`crate::codegraph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// As [`items`] names it, its type (or trait) and its own name:
+    /// `Tensor::matmul`, `Tensor` and `matmul`; a free item's owner is its
+    /// name.
+    pub path: String,
+    pub owner: String,
+    pub name: String,
+    /// The inline modules it is in, outermost first.
+    pub within: Vec<String>,
+    /// Declared in a trait, so its owner is the trait.
+    pub in_trait: bool,
+    /// For a member of a trait's impl, the trait's path, as written there
+    /// without its arguments (`candle::Module`).
+    pub implements: Option<Vec<String>>,
+    pub test: bool,
+    /// A type, or a trait's member without a body: it declares, and no
+    /// code of its runs.
+    pub declaration: bool,
+    /// A type alias: a name for the types it refers to.
+    pub alias: bool,
+    pub refs: Vec<Ref>,
+    /// For a function, what its signature refers to: the types of the
+    /// values it gives its caller, and of those it hands the closures given
+    /// to it.
+    pub signature: Vec<Ref>,
+}
+
+/// A name a file's `use` brings in: `alias` for `path`
+/// (`use candle_nn::linear as lin`), or each name in module `path` for a
+/// glob (`use super::*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+}
+
+/// What [`nodes`] reads in a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Nodes {
+    pub items: Vec<Node>,
+    /// Its imports, in any of its modules.
+    pub imports: Vec<Import>,
+}
+
+/// The items of a Rust source file that others can refer to, each with what
+/// it refers to, and the file's imports, or `None` if it doesn't parse.
+/// Module declarations aren't nodes. A macro call is, as what it defines,
+/// by its first argument (`binary_op!(add)` in `impl Tensor` is
+/// `Tensor`'s `add`), and refers to the macro; one without a name among
+/// its arguments isn't. A member of an impl refers to its type, and to its
+/// declaration in the trait it implements.
+pub fn nodes(source: &str) -> Option<Nodes> {
+    let file = syn::parse_file(source).ok();
+    let out = file.map(|file| {
+        let mut imports = Vec::new();
+        uses(&file.items, &mut imports);
+        let test = is_test(&file.attrs);
+        let mut items = Vec::new();
+        for item in &file.items {
+            collect(item, "", test, &mut |found| {
+                if found.module.is_some() {
+                    return;
+                }
+                let own = &found.path[found.within.len()..];
+                let mut owner = found.owner;
+                let name = match own.rfind("::") {
+                    Some(at) => own[at + 2..].to_string(),
+                    None => own.to_string(),
+                };
+                let name = if found.call {
+                    // `Tensor::binary_op!(add)` is `add`; a call without a
+                    // name defines nothing others name.
+                    let Some(first) = name.strip_suffix(')').and_then(|n| n.split_once("!("))
+                    else {
+                        return;
+                    };
+                    if owner == own {
+                        owner = first.1.to_string();
+                    }
+                    first.1.to_string()
+                } else {
+                    name
+                };
+                let tokens = found.node.to_token_stream();
+                let signature = signature(tokens.clone());
+                let mut refs = references(found.refers.unwrap_or(tokens));
+                if owner != name {
+                    let mut parents = vec![Ref::Path(vec![owner.clone()])];
+                    // Its declaration in the trait, not the trait's other
+                    // items.
+                    if let Some(implements) = &found.implements {
+                        let declared = [&implements[..], std::slice::from_ref(&name)].concat();
+                        parents.push(Ref::Path(declared));
+                    }
+                    for parent in parents {
+                        if !refs.contains(&parent) {
+                            refs.push(parent);
+                        }
+                    }
+                }
+                items.push(Node {
+                    refs,
+                    owner,
+                    name,
+                    within: modules_of(found.within),
+                    in_trait: found.in_trait,
+                    implements: found.implements,
+                    test: found.test,
+                    declaration: found.declaration,
+                    alias: found.alias,
+                    path: found.path,
+                    signature,
+                });
+            });
+        }
+        Nodes { items, imports }
+    });
+    proc_macro2::extra::invalidate_current_thread_spans();
+    out
+}
+
+fn modules_of(within: &str) -> Vec<String> {
+    within
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The imports of `items`, and of the inline modules among them.
+fn uses(items: &[Item], out: &mut Vec<Import>) {
+    for item in items {
+        match item {
+            Item::Use(u) => use_tree(&u.tree, &mut Vec::new(), out),
+            Item::ExternCrate(e) => out.push(Import {
+                path: vec![e.ident.to_string()],
+                alias: Some(
+                    e.rename
+                        .as_ref()
+                        .map_or_else(|| e.ident.to_string(), |(_, alias)| alias.to_string()),
+                ),
+            }),
+            Item::Mod(m) => {
+                if let Some((_, children)) = &m.content {
+                    uses(children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Import>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            use_tree(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        // `use a::b::{self}` brings in `b`.
+        syn::UseTree::Name(n) if n.ident == "self" => out.push(Import {
+            path: prefix.clone(),
+            alias: prefix.last().cloned(),
+        }),
+        syn::UseTree::Name(n) => {
+            let mut path = prefix.clone();
+            path.push(n.ident.to_string());
+            out.push(Import {
+                path,
+                alias: Some(n.ident.to_string()),
+            });
+        }
+        syn::UseTree::Rename(r) => {
+            let mut path = prefix.clone();
+            if r.ident != "self" {
+                path.push(r.ident.to_string());
+            }
+            out.push(Import {
+                path,
+                alias: Some(r.rename.to_string()),
+            });
+        }
+        syn::UseTree::Glob(_) => out.push(Import {
+            path: prefix.clone(),
+            alias: None,
+        }),
+        syn::UseTree::Group(g) => {
+            for tree in &g.items {
+                use_tree(tree, prefix, out);
+            }
+        }
+    }
+}
+
+/// What a function's signature refers to: its parameters, bounds and
+/// return type, the tokens after its name up to its body. What it returns
+/// is what a value it gives its caller can be; what its parameters and
+/// bounds name, what the values it hands a closure given to it can be
+/// (`Func::new(move |xs| xs.apply(&norm))`).
+fn signature(tokens: TokenStream) -> Vec<Ref> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let Some(at) = tokens
+        .iter()
+        .position(|t| matches!(t, TokenTree::Ident(i) if i == "fn"))
+    else {
+        return Vec::new();
+    };
+    let signature: TokenStream = tokens[(at + 2).min(tokens.len())..]
+        .iter()
+        .take_while(|token| match token {
+            TokenTree::Group(g) => g.delimiter() != Delimiter::Brace,
+            TokenTree::Punct(p) => p.as_char() != ';',
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    let mut flat = Vec::new();
+    flatten(signature.clone(), &mut flat);
+    let mut refs = references(signature);
+    // `Self` alone is the type the function belongs to.
+    if flat.iter().any(|(token, _)| token == "Self") {
+        refs.push(Ref::Path(vec!["Self".to_string()]));
+    }
+    refs
+}
+
+/// What tokens refer to: each path (`a::b::C`, turbofish skipped), method
+/// call (`.m(`) and macro call (`m!(`), in order, each once. A path of one
+/// lowercase name is kept only when called, as a variable is the same; a
+/// path that starts with a keyword other than `crate`, `self`, `super` or
+/// `Self` isn't one, nor the name an item defines (`fn forward`).
+pub fn references(tokens: TokenStream) -> Vec<Ref> {
+    let mut flat = Vec::new();
+    flatten(tokens, &mut flat);
+    let text = |i: usize| {
+        flat.get(i)
+            .map_or("", |(text, _): &(String, bool)| text.as_str())
+    };
+    let name = |i: usize| flat.get(i).is_some_and(|(_, ident)| *ident);
+    // Past a `<..>` that starts at `i`.
+    let past_angles = |mut i: usize| {
+        let mut depth = 0;
+        while i < flat.len() {
+            match text(i) {
+                "<" => depth += 1,
+                ">" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    };
+    let mut refs: Vec<Ref> = Vec::new();
+    let mut i = 0;
+    while i < flat.len() {
+        let first = text(i);
+        let path_start = matches!(first, "crate" | "self" | "super" | "Self");
+        // What an item defines is its name, not a reference.
+        let defined = i > 0
+            && matches!(
+                text(i - 1),
+                "fn" | "struct" | "enum" | "union" | "trait" | "type" | "mod" | "const" | "static"
+            );
+        if !name(i) || defined || (KEYWORDS.contains(&first) && !path_start) {
+            i += 1;
+            continue;
+        }
+        let method = i > 0 && text(i - 1) == "." && !(i > 1 && text(i - 2) == ".");
+        let mut segments = vec![first.to_string()];
+        let mut j = i + 1;
+        while text(j) == ":" && text(j + 1) == ":" {
+            if name(j + 2) {
+                segments.push(text(j + 2).to_string());
+                j += 3;
+            } else if text(j + 2) == "<" {
+                j = past_angles(j + 2);
+            } else {
+                break;
+            }
+        }
+        let called = text(j) == "(";
+        let found = if method {
+            (segments.len() == 1 && called).then(|| Ref::Method(segments.remove(0)))
+        } else if text(j) == "!" && matches!(text(j + 1), "(" | "[" | "{") {
+            if let Some(last) = segments.last_mut() {
+                last.push('!');
+            }
+            Some(Ref::Path(segments))
+        } else {
+            let last = segments.last().map_or("", String::as_str);
+            let kept =
+                segments.len() > 1 || called || last.starts_with(|c: char| c.is_ascii_uppercase());
+            (kept && !(segments.len() == 1 && path_start)).then_some(Ref::Path(segments))
+        };
+        if let Some(found) = found
+            && !refs.contains(&found)
+        {
+            refs.push(found);
+        }
+        i = j.max(i + 1);
+    }
+    refs
+}
+
 fn parsed<T>(source: &str, mut keep: impl FnMut(Found, &mut Vec<T>)) -> Option<Vec<T>> {
     let out = syn::parse_file(source).ok().map(|file| {
         let mut out = Vec::new();
@@ -230,6 +552,19 @@ fn flatten(tokens: TokenStream, out: &mut Vec<(String, bool)>) {
     }
 }
 
+/// What a free item [`collect`] finds is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A function, constant, static or macro.
+    Code,
+    /// A macro call (`binary_op!(add)`).
+    Call,
+    /// A struct, enum, union or trait alias.
+    Type,
+    /// A type alias.
+    Alias,
+}
+
 /// An item as [`collect`] finds it.
 struct Found<'a> {
     path: String,
@@ -242,6 +577,22 @@ struct Found<'a> {
     test: bool,
     /// A module declared here whose code is in another file.
     module: Option<Module>,
+    /// A macro call (`binary_op!(add)`), named by its first argument.
+    call: bool,
+    /// The inline modules it is in, `a::b::`.
+    within: &'a str,
+    /// For a member of a trait's impl, the trait's path, without its
+    /// arguments.
+    implements: Option<Vec<String>>,
+    /// Declared in a trait.
+    in_trait: bool,
+    /// A type, or a trait's member without a body.
+    declaration: bool,
+    /// A type alias.
+    alias: bool,
+    /// The tokens what it refers to is read from, when not all of `node`'s:
+    /// an enum's variants' fields, not the variants' names.
+    refers: Option<TokenStream>,
 }
 
 /// A test, `#[test]` or another crate's (`#[tokio::test]`), or under a
@@ -308,7 +659,9 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     owner: Option<&str>,
                     node: &dyn ToTokens,
                     code: Option<&dyn ToTokens>,
-                    attrs: &[Attribute]| {
+                    attrs: &[Attribute],
+                    kind: Kind,
+                    refers: Option<TokenStream>| {
         let path = match owner {
             Some(owner) => format!("{prefix}{owner}::{name}"),
             None => format!("{prefix}{name}"),
@@ -320,23 +673,72 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
             code,
             test: test || is_test(attrs),
             module: None,
+            call: kind == Kind::Call,
+            within: prefix,
+            implements: None,
+            in_trait: false,
+            declaration: matches!(kind, Kind::Type | Kind::Alias),
+            alias: kind == Kind::Alias,
+            refers,
         });
     };
     match item {
-        Item::Fn(f) => push(f.sig.ident.to_string(), None, f, Some(&f.block), &f.attrs),
-        Item::Struct(s) => push(s.ident.to_string(), None, s, Some(s), &s.attrs),
-        Item::Enum(e) => push(e.ident.to_string(), None, e, Some(e), &e.attrs),
-        Item::Union(u) => push(u.ident.to_string(), None, u, Some(u), &u.attrs),
-        Item::Type(t) => push(t.ident.to_string(), None, t, Some(t), &t.attrs),
-        Item::Const(c) => push(c.ident.to_string(), None, c, Some(c), &c.attrs),
-        Item::Static(s) => push(s.ident.to_string(), None, s, Some(s), &s.attrs),
-        Item::TraitAlias(t) => push(t.ident.to_string(), None, t, Some(t), &t.attrs),
+        Item::Fn(f) => push(
+            f.sig.ident.to_string(),
+            None,
+            f,
+            Some(&f.block),
+            &f.attrs,
+            Kind::Code,
+            None,
+        ),
+        Item::Struct(s) => {
+            let name = s.ident.to_string();
+            push(name, None, s, Some(s), &s.attrs, Kind::Type, None);
+        }
+        Item::Enum(e) => {
+            // A variant's name is not a use of what else has that name.
+            let mut fields = e.generics.to_token_stream();
+            for variant in &e.variants {
+                variant.fields.to_tokens(&mut fields);
+                if let Some((_, value)) = &variant.discriminant {
+                    value.to_tokens(&mut fields);
+                }
+            }
+            let name = e.ident.to_string();
+            push(name, None, e, Some(e), &e.attrs, Kind::Type, Some(fields));
+        }
+        Item::Union(u) => {
+            let name = u.ident.to_string();
+            push(name, None, u, Some(u), &u.attrs, Kind::Type, None);
+        }
+        Item::Type(t) => {
+            let name = t.ident.to_string();
+            push(name, None, t, Some(t), &t.attrs, Kind::Alias, None);
+        }
+        Item::Const(c) => {
+            let name = c.ident.to_string();
+            push(name, None, c, Some(c), &c.attrs, Kind::Code, None);
+        }
+        Item::Static(s) => {
+            let name = s.ident.to_string();
+            push(name, None, s, Some(s), &s.attrs, Kind::Code, None);
+        }
+        Item::TraitAlias(t) => {
+            let name = t.ident.to_string();
+            push(name, None, t, Some(t), &t.attrs, Kind::Type, None);
+        }
         Item::Macro(m) => {
             let name = match &m.ident {
                 Some(ident) => format!("{ident}!"),
                 None => call_name(&m.mac),
             };
-            push(name, None, m, Some(m), &m.attrs);
+            let kind = if m.ident.is_none() {
+                Kind::Call
+            } else {
+                Kind::Code
+            };
+            push(name, None, m, Some(m), &m.attrs, kind, None);
         }
         Item::Mod(m) => match &m.content {
             None => found(Found {
@@ -355,6 +757,13 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     path: path_attr(&m.attrs),
                     test: false,
                 }),
+                call: false,
+                within: prefix,
+                implements: None,
+                in_trait: false,
+                declaration: false,
+                alias: false,
+                refers: None,
             }),
             Some((_, children)) => {
                 let inner = format!("{prefix}{}::", m.ident);
@@ -366,6 +775,12 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
         },
         Item::Impl(i) => {
             let ty = type_name(&i.self_ty);
+            let implements = i.trait_.as_ref().map(|(_, path, _)| {
+                path.segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect::<Vec<_>>()
+            });
             let owner = match &i.trait_ {
                 Some((_, path, _)) => format!("<{ty} as {}>", trait_name(path)),
                 None => ty.clone(),
@@ -386,6 +801,13 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     code: Some(code),
                     test: test || is_test(attrs),
                     module: None,
+                    call: matches!(member, ImplItem::Macro(_)),
+                    within: prefix,
+                    implements: implements.clone(),
+                    in_trait: false,
+                    declaration: matches!(member, ImplItem::Type(_)),
+                    alias: matches!(member, ImplItem::Type(_)),
+                    refers: None,
                 });
             }
         }
@@ -410,6 +832,18 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     code,
                     test: test || is_test(attrs),
                     module: None,
+                    call: matches!(member, TraitItem::Macro(_)),
+                    within: prefix,
+                    implements: None,
+                    in_trait: true,
+                    declaration: match member {
+                        TraitItem::Fn(f) => f.default.is_none(),
+                        TraitItem::Const(c) => c.default.is_none(),
+                        TraitItem::Type(_) => true,
+                        _ => false,
+                    },
+                    alias: false,
+                    refers: None,
                 });
             }
         }
@@ -430,6 +864,13 @@ fn collect(item: &Item, prefix: &str, test: bool, found: &mut dyn FnMut(Found)) 
                     code: None,
                     test: test || is_test(attrs),
                     module: None,
+                    call: false,
+                    within: prefix,
+                    implements: None,
+                    in_trait: false,
+                    declaration: true,
+                    alias: false,
+                    refers: None,
                 });
             }
         }
@@ -847,5 +1288,183 @@ extern \"C\" {
         assert_eq!(paths, ["Module::name"]);
         // Every one is still an item, for diffs.
         assert_eq!(items(source).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn references_are_paths_called_names_methods_and_macros() {
+        let tokens: TokenStream = r#"fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+            let q = self.q_proj.forward(xs)?;
+            let (b, l) = xs.dims2()?;
+            let cos = candle_nn::rotary_emb::rope(&q, &self.cos, 0..l)?;
+            let x = Tensor::zeros((b, l), DType::F32, xs.device())?.to_dtype::<f32>()?;
+            let n = Self::helper(b);
+            let v: Vec<_> = q.iter().collect::<Vec<_>>();
+            bail!("no {}", v.len());
+            crate::utils::repeat_kv(x, n)
+        }"#
+        .parse()
+        .unwrap();
+        let paths: Vec<String> = references(tokens)
+            .into_iter()
+            .map(|r| match r {
+                Ref::Path(p) => p.join("::"),
+                Ref::Method(m) => format!(".{m}"),
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "Tensor",
+                "Result",
+                ".forward",
+                ".dims2",
+                "candle_nn::rotary_emb::rope",
+                "Tensor::zeros",
+                "DType::F32",
+                ".device",
+                ".to_dtype",
+                "Self::helper",
+                "Vec",
+                ".iter",
+                ".collect",
+                "bail!",
+                ".len",
+                "crate::utils::repeat_kv",
+            ]
+        );
+    }
+
+    #[test]
+    fn nodes_have_their_references_and_files_their_imports() {
+        let source = r#"
+use candle::{DType, Tensor as T, Module};
+use candle_nn::linear as lin;
+use super::*;
+use crate::models::{self as m};
+
+pub struct Mlp { up: Linear }
+
+impl Module for Mlp {
+    fn forward(&self, xs: &T) -> candle::Result<T> { self.up.forward(xs) }
+}
+
+impl Tensor {
+    binary_op!(add, Add);
+    pub fn zeros() -> Self { todo!() }
+}
+
+trait Shaped { fn dims(&self) -> Vec<usize>; }
+
+mod inner { pub fn deep() {} }
+
+lazy_static! { static ref TABLE: u8 = 1; }
+candle::bail!("x");
+
+#[cfg(test)]
+mod tests { fn helper() {} }
+"#;
+        let Nodes { items, imports } = nodes(source).unwrap();
+        let imported: Vec<(String, Option<&str>)> = imports
+            .iter()
+            .map(|i| (i.path.join("::"), i.alias.as_deref()))
+            .collect();
+        assert_eq!(
+            imported,
+            [
+                ("candle::DType".to_string(), Some("DType")),
+                ("candle::Tensor".to_string(), Some("T")),
+                ("candle::Module".to_string(), Some("Module")),
+                ("candle_nn::linear".to_string(), Some("lin")),
+                ("super".to_string(), None),
+                ("crate::models".to_string(), Some("m")),
+            ]
+        );
+        let shown: Vec<String> = items
+            .iter()
+            .map(|n| {
+                format!(
+                    "{} [{}::{}{}{}{}]",
+                    n.path,
+                    n.owner,
+                    n.name,
+                    if n.within.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" in {}", n.within.join("::"))
+                    },
+                    if n.in_trait { " trait" } else { "" },
+                    if n.test { " test" } else { "" },
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Mlp [Mlp::Mlp]",
+                "<Mlp as Module>::forward [Mlp::forward]",
+                "Tensor::binary_op!(add) [Tensor::add]",
+                "Tensor::zeros [Tensor::zeros]",
+                "Shaped::dims [Shaped::dims trait]",
+                "inner::deep [deep::deep in inner]",
+                "lazy_static!(TABLE) [TABLE::TABLE]",
+                "tests::helper [helper::helper in tests test]",
+            ]
+        );
+        let refs = |path: &str| -> Vec<Ref> {
+            items.iter().find(|n| n.path == path).unwrap().refs.clone()
+        };
+        let p = |s: &str| Ref::Path(s.split("::").map(String::from).collect());
+        assert_eq!(refs("Mlp"), [p("Linear")]);
+        // A method refers to its type and its declaration in its trait.
+        assert_eq!(
+            refs("<Mlp as Module>::forward"),
+            [
+                p("T"),
+                p("candle::Result"),
+                Ref::Method("forward".into()),
+                p("Mlp"),
+                p("Module::forward")
+            ]
+        );
+        // A macro call refers to the macro.
+        assert_eq!(
+            refs("Tensor::binary_op!(add)"),
+            [p("binary_op!"), p("Add"), p("Tensor")]
+        );
+        assert_eq!(refs("Tensor::zeros"), [p("todo!"), p("Tensor")]);
+        // An enum refers to what its variants hold, not to what shares a
+        // variant's name; a type and a trait's method without a body only
+        // declare.
+        let device = nodes(
+            "enum Device { Cpu, Cuda(CudaDevice), Metal { dev: MetalDevice } }\n\
+             trait Run { fn run(&self); fn twice(&self) { self.run() } }",
+        )
+        .unwrap()
+        .items;
+        assert_eq!(device[0].refs, [p("CudaDevice"), p("MetalDevice")]);
+        let declares: Vec<(&str, bool)> = device
+            .iter()
+            .map(|n| (n.path.as_str(), n.declaration))
+            .collect();
+        assert_eq!(
+            declares,
+            [("Device", true), ("Run::run", true), ("Run::twice", false)]
+        );
+        // What a function's signature names, for what its callers' values
+        // can be.
+        let signature = |path: &str| {
+            items
+                .iter()
+                .find(|n| n.path == path)
+                .unwrap()
+                .signature
+                .clone()
+        };
+        assert_eq!(
+            signature("<Mlp as Module>::forward"),
+            [p("T"), p("candle::Result")]
+        );
+        assert_eq!(signature("Tensor::zeros"), [p("Self")]);
+        assert_eq!(signature("Mlp"), []);
     }
 }

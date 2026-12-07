@@ -53,8 +53,12 @@ code written in several files that one shared version could replace, such
 as the `RotaryEmbedding` each model defines, with the open PRs that edit a
 copy (M2 step 1). A PR that adds a copy of code in another file breaks a
 check that names what it copies, and one that replaces copies with a shared
-version scores higher for each copy it replaces (M2 step 2). It needs no
-server, so it can be opened from disk:
+version scores higher for each copy it replaces (M2 step 2). Each PR's
+blast radius counts the end points its edits reach through code, from a
+graph of every Rust item at the revision and the items its code names: a
+change to `candle-nn`'s `layer_norm` reaches the 90 of 123 models whose
+code can run it, and the reach map shows the way to each (M2 step 3). It
+needs no server, so it can be opened from disk:
 
 ```sh
 cargo run --release -- report --target targets/huggingface-candle.toml \

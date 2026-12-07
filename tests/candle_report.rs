@@ -95,6 +95,7 @@ fn built_editing(
         numbers,
         gathered: &gathered,
         repeats: &git.repeats,
+        graph: &git.graph,
     });
     let views = Views::build(&report, &items.items, &classifier);
     (report, views)
@@ -706,6 +707,125 @@ fn ranked(rank: &str) -> String {
     let at = "[rank]\nvotes = 2\nconflicts = 1\nreplaced = 1\nhours = 1\n";
     assert!(config.contains(at), "the target's [rank] isn't {at:?}");
     config.replace(at, rank)
+}
+
+#[test]
+fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
+    let (report, views) = views();
+    let reached = |number: u64, kind: &str| -> Vec<String> {
+        report.change(number).unwrap().reach[kind].reached.clone()
+    };
+    // The ONNX evaluator, which the ONNX examples (and silero-vad's)
+    // call.
+    assert_eq!(
+        reached(3082, "examples"),
+        [
+            "candle-examples/examples/onnx",
+            "candle-examples/examples/onnx-llm",
+            "candle-examples/examples/onnx_basics.rs",
+            "candle-examples/examples/silero-vad",
+        ]
+    );
+    // A model's RoPE: the model it edits is edited, not reached, and the
+    // MoE model built on its attention is reached.
+    let rope = report.change(3666).unwrap();
+    assert_eq!(
+        rope.reach["models"].edited,
+        ["candle-transformers/src/models/quantized_qwen3.rs"]
+    );
+    assert_eq!(
+        reached(3666, "models"),
+        ["candle-transformers/src/models/quantized_qwen3_moe.rs"]
+    );
+    let radius = report.graph.of(3666).unwrap();
+    let way: Vec<(&str, &str)> =
+        radius.reached["models"]["candle-transformers/src/models/quantized_qwen3_moe.rs"]
+            .iter()
+            .map(|&i| {
+                let step = &report.graph.steps[i];
+                (step.file.as_str(), step.item.as_str())
+            })
+            .collect();
+    assert_eq!(
+        way,
+        [
+            (
+                "candle-transformers/src/models/quantized_qwen3.rs",
+                "RotaryEmbedding::apply"
+            ),
+            (
+                "candle-transformers/src/models/quantized_qwen3_moe.rs",
+                "QuantizedAttention::forward"
+            ),
+        ]
+    );
+    // Shared code: a layer norm most models use, some through the
+    // wrappers that trace it (bert's `with_tracing::LayerNorm`).
+    assert_eq!(reached(3613, "models").len(), 90);
+    assert!(
+        reached(3613, "models").contains(&"candle-transformers/src/models/bert.rs".to_string())
+    );
+    assert!(
+        report.change(3613).unwrap().reach["models"]
+            .edited
+            .is_empty()
+    );
+    // Changes to docs or a model's own files alone reach nothing.
+    let reaching = report
+        .changes
+        .iter()
+        .filter(|c| c.reach.values().any(|t| !t.reached.is_empty()))
+        .count();
+    assert_eq!(reaching, 33);
+    assert_eq!(report.graph.items, 11223);
+
+    // Each format says it: of each kind, edited and reached.
+    let models = report.endpoints["models"];
+    let examples = report.endpoints["examples"];
+    let radius = format!("examples 2/{examples}, models 2/{models}");
+    let text = report::text(&report);
+    assert!(
+        text.contains(&format!("       blast radius: {radius}\n")),
+        "{text}"
+    );
+    assert!(text.contains("code graph: 11223 items in 635 files, "));
+    let csv = report::csv(&report);
+    let mut lines = csv.lines();
+    let header = fields(lines.next().unwrap());
+    let at = |name: &str| header.iter().position(|h| h == name).unwrap();
+    let record = lines
+        .map(fields)
+        .find(|r| r[at("number")] == "3666")
+        .unwrap();
+    assert_eq!(record[at("radius")], radius);
+    let html = report::html(&report, &views).unwrap();
+    assert!(row(&html, 3666).contains(&format!(
+        "<small class=\"note\"><a href=\"#tab=reach&amp;pr=3666\">blast radius</a>: {radius}</small>"
+    )));
+    // A change that reaches nothing says no radius.
+    assert!(!row(&html, 3458).contains("blast radius"));
+    assert!(html.contains("from a graph of the 11223 items of the code at the revision"));
+
+    // The reach map marks them, each with its way, by index.
+    let pr = &views.prs[&3666];
+    assert_eq!(pr.radius.len(), 3);
+    let (point, way) = pr
+        .radius
+        .iter()
+        .find(|(e, _)| {
+            views.endpoints[*e] == "candle-transformers/src/models/quantized_qwen3_moe.rs"
+        })
+        .unwrap();
+    assert_eq!(
+        views.endpoints[*point],
+        "candle-transformers/src/models/quantized_qwen3_moe.rs"
+    );
+    let items: Vec<&str> = way.iter().map(|&i| views.items[i].1.as_str()).collect();
+    assert_eq!(
+        items,
+        ["RotaryEmbedding::apply", "QuantizedAttention::forward"]
+    );
+    assert!(pr.reach["models"].reached.is_empty());
 }
 
 #[test]
@@ -1925,7 +2045,7 @@ fn each_row_links_to_itself_and_says_why_it_is_at_its_place() {
     // The columns say what they hold.
     for (name, gloss) in [
         ("Place", "in the lane, and why"),
-        ("Reach", "end points +added ~edited"),
+        ("Reach", "end points +added ~edited, and blast radius"),
         ("Size", "effective lines"),
         ("Risk", "tier H, M or L, and why"),
     ] {

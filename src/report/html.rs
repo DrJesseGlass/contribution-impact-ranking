@@ -16,8 +16,9 @@ use std::fmt::Write as _;
 
 use super::text::{
     describe_also, describe_classes, describe_closed, describe_duplicate, describe_edits,
-    describe_fixes, describe_hours, describe_reach, describe_reasons, describe_shared,
-    describe_stack, describe_too_large, describe_topics, review_time, why_duplicate,
+    describe_fixes, describe_hours, describe_radius, describe_reach, describe_reasons,
+    describe_shared, describe_stack, describe_too_large, describe_topics, review_time,
+    why_duplicate,
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
@@ -164,8 +165,9 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         "reach",
         "Reach map",
         "The code's end points (models, examples, backends) by crate and directory, with the \
-         ones the selected pull request adds marked + and edits marked ~. The more it reaches, \
-         the more a review has to check.",
+         ones the selected pull request adds marked +, edits marked ~, and reaches through code \
+         marked >, with the way it reaches each. The more it reaches, the more a review has to \
+         check.",
     );
     issues(&mut out, report);
     dependencies(&mut out, report);
@@ -682,7 +684,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("Place", "in the lane, and why"),
     ("Pull request", "title, author, checks it breaks"),
     ("Types", "kinds of change"),
-    ("Reach", "end points +added ~edited"),
+    ("Reach", "end points +added ~edited, and blast radius"),
     ("Size", "effective lines"),
     ("Risk", "tier H, M or L, and why"),
     ("Votes", "own and its issues'"),
@@ -768,7 +770,16 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
             esc(&describe_also(change, &t.name))
         );
     }
-    let _ = write!(out, "</td><td>{}</td>", esc(&describe_reach(change)));
+    let _ = write!(out, "</td><td>{}", esc(&describe_reach(change)));
+    if let Some(radius) = describe_radius(change, &report.endpoints) {
+        let _ = write!(
+            out,
+            "<small class=\"note\"><a href=\"#tab=reach&amp;pr={}\">blast radius</a>: {}</small>",
+            change.number,
+            esc(&radius)
+        );
+    }
+    let _ = write!(out, "</td>");
 
     // Size.
     let at_least = if change.partial { "at least " } else { "" };
@@ -2117,10 +2128,21 @@ fn glossary(out: &mut String, report: &Report) {
         (
             "reach",
             "Reach and end points",
-            "End points are the units the code is counted in: each model, example and backend. \
-             A pull request's reach is the end points its files fall in: +N it adds, ~N it \
-             edits. Shared files, which other code depends on, are in no end point."
-                .to_string(),
+            format!(
+                "End points are the units the code is counted in: each model, example and \
+                 backend. A pull request's reach is the end points its files fall in: +N it adds, \
+                 ~N it edits. Shared files, which other code depends on, are in no end point. Its \
+                 blast radius is, of each kind's end points, those it edits and those whose code \
+                 uses code it edits, directly or through other code: a change to \
+                 Tensor::matmul reaches every model that multiplies. The uses come \
+                 from a graph of the {} items of the code at the revision, each with the items \
+                 its code names: a path names what its file imports or defines, and a method \
+                 call the methods of that name of the types the item names, or the signatures of \
+                 the code it calls name. It is approximate: a call through a value whose type \
+                 none of those says is missed, every method of a name such a type has counts as \
+                 called, and every path counts, whatever the config.",
+                report.graph.items
+            ),
         ),
         (
             "effective-lines",
