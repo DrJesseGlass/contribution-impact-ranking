@@ -262,7 +262,7 @@ almost no labels on open items (5 `dependencies`, 5 `help wanted`, 1
 `bug`), so its topics come from types, paths, titles and authors; a
 repository that labels its work can map labels to topics instead. Proposing
 topics from the data (labels in use, recurring title words, clusters and
-series such as "f16 KV") comes with other repositories, in M4.
+series such as "f16 KV") comes with other repositories, from M4 on.
 
 Candle's 17 topics, from the areas its maintainers and contributors work in
 (measured 2026-11-29 on 467 open PRs and the 107 issues they fix; PRs and
@@ -681,18 +681,18 @@ Sections still to come, added by the step that first reads them:
 repository = "owner/lean4"
 branches = "fix/{issue}"
 
-[issues]         # M4: issues to fix go by (1 + votes)^votes x a label's weight
-votes = 1
-priority = { "P-medium" = 1.0, "P-low" = 0.5 }
+[issues]         # M4: issues to fix go by (1 + votes)^a x w
+votes = 1        # a, the exponent on votes
+priority = { "P-medium" = 1.0, "P-low" = 0.5 }   # w, a weight per label
 ```
 
 ## Milestones
 
 Order: get Candle right, give it an interface people use, then widen: to
 Lean, a second language whose backlog is larger than any Hugging Face
-repository's, then to the rest of Hugging Face and PyTorch. Everything after M5 applies to every
-configured target. The long-term goal is the Linux kernel (M9), which needs
-a mailing-list source instead of GitHub.
+repository's, then to the rest of Hugging Face and PyTorch. Everything
+after M5 applies to every configured target. The long-term goal is the
+Linux kernel (M9), which needs a mailing-list source instead of GitHub.
 
 | # | Milestone | Done when |
 |---|---|---|
@@ -700,7 +700,7 @@ a mailing-list source instead of GitHub.
 | M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 and M5 can add Lean and Python | Blast radius for the snapshot PRs matches a manual check |
 | M3 | **Interface.** Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention, and a Candle maintainer can act on the report without an explanation from us |
 | M4 | **Lean** (see [below](#m4-lean)): Mathlib's pull requests, then Lean's issues | Mathlib runs daily from a new TOML file plus a Lean backend (its imports and declarations), and the stacks it finds agree with Mathlib's `blocked-by-other-PR` labels on a sample; of 20 open Lean bugs the report says no longer happen on the latest toolchain, checked by hand, at least 18 are right; a fork's fix branch shows its issue's example failing on nightly and passing on the branch, with what `related` says of it; of the first 20 issues the fixer's order lists, checked by hand, each still fails on nightly with no fix in progress; Batteries works with only a new TOML file |
-| M5 | **Hugging Face and PyTorch** (see [below](#m5-hugging-face-and-pytorch)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend |
+| M5 | **Hugging Face and PyTorch** (see [below](#m5-hugging-face-and-pytorch)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend; PyTorch's MPS pull requests are ranked with their `ghstack` stacks found |
 | M6 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
 | M7 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
 | M8 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
@@ -765,8 +765,8 @@ deploying waits on a repository variable.
 Lean comes before the rest of Hugging Face. It is a second language whose
 module imports give L1 exactly; Mathlib's backlog is larger than any
 Hugging Face repository's, and held up by what the work graph is for,
-conflicts and pull requests waiting on others; and Lean itself takes no pull requests from outside, so
-its issues are where outside help counts.
+conflicts and pull requests waiting on others; and Lean itself takes no
+pull requests from outside, so its issues are where outside help counts.
 
 Open backlog on 2026-12-07 (search `total_count`):
 
@@ -870,13 +870,14 @@ Plan:
    or doesn't plan to work on, where an outside fix adds most. `P-high`
    issues are the FRO's to fix, and an issue not yet triaged waits for its
    label. Candidates go by `(1 + votes)^a x w`, where votes are its
-   thumbs-up and its duplicates', and `a` and a weight `w` per label are in
-   the target's `[issues]`; `P-medium` weighs more than `P-low`, as the
-   guide says an outside fix's priority generally follows the label's.
+   thumbs-up and its duplicates', `a` is `votes` in the target's
+   `[issues]`, and `w` is its label's weight in `priority` there;
+   `P-medium` weighs more than `P-low`, as the guide says an outside fix's
+   priority generally follows the label's.
    Each place shows its parts. A fixer takes candidates from the top, and
    an issue leaves the list once a branch fixes it.
-4. **Batteries** then needs only a new TOML file, as a Rust repository
-   should after Candle.
+4. **Batteries** then needs only a new TOML file, as a Lean repository
+   should after Mathlib.
 
 ### M5: Hugging Face and PyTorch
 
