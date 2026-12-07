@@ -27,6 +27,7 @@ use crate::fixes::How;
 use crate::order::Lane;
 use crate::repeats::{Added, CodeCopy};
 use crate::scores::Tier;
+use crate::together::{self as plans, Plan};
 use crate::topics;
 use crate::views::Views;
 use crate::workgraph::{Overlap, Stack};
@@ -51,6 +52,7 @@ fn purpose(lane: Lane) -> &'static str {
 const TABS: &[(&str, &str)] = &[
     ("overview", "Overview"),
     ("review", "Review order"),
+    ("together", "Merge together"),
     ("checks", "Checks"),
     ("graph", "Work graph"),
     ("duplicates", "Duplicates"),
@@ -131,6 +133,7 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         lane_table(&mut out, report, lane);
     }
     let _ = writeln!(out, "</section>");
+    together(&mut out, report);
     principles(&mut out, report);
     view(
         &mut out,
@@ -1189,6 +1192,95 @@ fn stacks(out: &mut String, report: &Report) {
         }
         let _ = writeln!(out, "</ul>\n</div>");
     }
+}
+
+/// Which pull requests to merge together: a plan per lane and per topic,
+/// and the drawing of the one chosen.
+fn together(out: &mut String, report: &Report) {
+    let _ = writeln!(
+        out,
+        "<section id=\"together\" class=\"tab\">\n<h2>Merge together</h2>\n<p class=\"intro\">Of \
+         each lane's first {} pull requests, and each topic's, the set worth most that merges \
+         together: no two in it conflict or look like the same work, and one stacked on others \
+         comes after them. Merge it from the top. The rest are left out, each with why, and the \
+         open pull requests listed after it then need a rebase. Choose a topic above for its \
+         plan.</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
+        plans::FIRST
+    );
+    if report.together.is_empty() {
+        let _ = writeln!(
+            out,
+            "<p class=\"note\">No plans: they are made by <code>report</code>, which merges \
+             each with git.</p>"
+        );
+    }
+    for plan in &report.together {
+        plan_html(out, report, plan);
+    }
+    let _ = writeln!(out, "</div>\n</section>");
+}
+
+fn plan_html(out: &mut String, report: &Report, plan: &Plan) {
+    let name = match plan.scope.strip_prefix("topic ") {
+        Some(topic) => format!("Topic {}", esc(topic)),
+        None => capitalized(&esc(&plan.scope)),
+    };
+    let (score, hours) = plan
+        .merge
+        .iter()
+        .filter_map(|&n| report.change(n))
+        .fold((0.0, 0.0), |(s, h), c| (s + c.score, h + c.size.hours));
+    let _ = writeln!(
+        out,
+        "<div class=\"plan entry\" data-plan=\"{}\">\n<h3>{name}: merge {} of its first {}</h3>\n\
+         <p>Score {score:.2} together, {} of review{}.</p>",
+        esc(&plan.scope),
+        plan.merge.len(),
+        plan.considered.len(),
+        describe_hours(hours),
+        match plan.merged {
+            true => "; merged with git one at a time in this order",
+            false => "; not merged with git",
+        }
+    );
+    let file = |f: &str| format!("<code>{}</code>", esc(f));
+    if !plan.merge.is_empty() {
+        let _ = writeln!(out, "<ol class=\"merge\">");
+        for &n in &plan.merge {
+            let score = report
+                .change(n)
+                .map(|c| format!("; score {:.2}", c.score))
+                .unwrap_or_default();
+            let _ = writeln!(out, "<li>{}</li>", member_with(report, n, &score));
+        }
+        let _ = writeln!(out, "</ol>");
+    }
+    if !plan.left_out.is_empty() {
+        let _ = writeln!(out, "<h4>Left out</h4>\n<ul>");
+        for left in &plan.left_out {
+            let why = format!("; {}", left.why.describe(&link, &file));
+            let _ = writeln!(out, "<li>{}</li>", member_with(report, left.number, &why));
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+    if !plan.rebase.is_empty() {
+        let _ = writeln!(out, "<h4>Then needing a rebase</h4>\n<ul>");
+        for rebase in &plan.rebase {
+            let with: Vec<String> = rebase
+                .with
+                .iter()
+                .map(|w| format!("{} in {}", link(w.number), plans::some(&w.files, &file)))
+                .collect();
+            let with = format!("; conflicts with {}", with.join("; "));
+            let _ = writeln!(
+                out,
+                "<li>{}</li>",
+                member_with(report, rebase.number, &with)
+            );
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+    let _ = writeln!(out, "</div>");
 }
 
 /// What each check asks, and why.
@@ -2400,6 +2492,21 @@ svg .group { fill: none; stroke: var(--line); }
 svg .badge-letter { fill: var(--bg); font-size: 11px; font-weight: 700; }
 svg .votes { fill: var(--link); font-size: 11px; font-weight: 600; }
 .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.tedge { fill: none; stroke-width: 1.5; }
+.tedge.conflicts { stroke: var(--high); }
+.tedge.duplicates { stroke: var(--medium); stroke-dasharray: 6 4; }
+.tedge.change-same-items { stroke: var(--muted); stroke-dasharray: 2 3; }
+.tedge.stacked-on { stroke: var(--link); }
+.tedge.faint { opacity: 0.15; }
+.stack-head { fill: var(--link); }
+.tnode { cursor: pointer; }
+.tnode .dot { stroke-width: 1.5; }
+.tnode.merge .dot { fill: var(--low); fill-opacity: 0.3; stroke: var(--low); }
+.tnode.out .dot { fill: var(--head); stroke: var(--muted); }
+.tnode.selected .dot { stroke: var(--link); stroke-width: 3; }
+.tnode:focus { outline: none; }
+.tnode:focus .dot { stroke: var(--link); stroke-width: 2; }
+.legend svg.sample { vertical-align: middle; }
 .edge.fixes { stroke-dasharray: 5 4; }
 .arrowhead { fill: var(--muted); }
 svg .edge-label { fill: var(--muted); font-size: 11px; paint-order: stroke; stroke: var(--bg);

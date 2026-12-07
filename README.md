@@ -95,6 +95,19 @@ cargo run --release -- related --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main
 ```
 
+To merge several at once, `together` (step 8) says which open PRs to merge
+together, and in what order: of a lane's first 12, a topic's, or the ones
+given, the set worth most in which none conflict or are the same work and
+each comes with the PRs it is stacked on, merged with git one at a time.
+It says why each of the rest is left out, and which open PRs then need a
+rebase. The page's "Merge together" tab draws the plan of each lane and
+each topic:
+
+```sh
+cargo run --release -- together --target targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main --lane fast
+```
+
 ## Documents
 
 | Document | Contents |

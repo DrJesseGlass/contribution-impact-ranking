@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
+use contribution_impact_ranking::together::{self, Scope};
 use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::Views;
 use jiff::Timestamp;
@@ -213,6 +215,43 @@ enum Command {
         /// Open pull requests to check, too.
         numbers: Vec<u64>,
     },
+    /// Say which open pull requests to merge together, and in what order:
+    /// of a lane's first few, a topic's, or the ones given, the set worth
+    /// most whose pull requests don't conflict, aren't the same work, and
+    /// come with those they are stacked on, merged with git one by one.
+    /// Then why each of the rest is left out, and the open pull requests
+    /// that need a rebase once the set is merged.
+    ///
+    /// With no lane, topic or numbers, it plans each lane. Builds the
+    /// report like `report`, from the same snapshot.
+    Together {
+        /// The target's TOML file.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// A lane's first pull requests: fast, standard or careful.
+        #[arg(long, conflicts_with_all = ["topic", "numbers"])]
+        lane: Option<String>,
+        /// A topic's first pull requests, in review order.
+        #[arg(long, conflicts_with = "numbers")]
+        topic: Option<String>,
+        /// How many of a lane's or topic's first pull requests to consider.
+        #[arg(long, default_value_t = together::FIRST)]
+        first: usize,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Open pull requests to consider, instead of a lane's or topic's.
+        numbers: Vec<u64>,
+    },
     /// Set the day's row of the backlog's history, a CSV: open pull
     /// requests and issues, each lane and each check, on the day the
     /// snapshot was brought up to date (UTC).
@@ -336,6 +375,33 @@ fn main() -> Result<ExitCode> {
                 proposal: Proposal { title, body },
             });
             related(&target, &repo, &rev, db, &numbers, proposing, json)
+        }
+        Command::Together {
+            target,
+            repo,
+            rev,
+            db,
+            lane,
+            topic,
+            first,
+            json,
+            numbers,
+        } => {
+            let scopes = match (lane, topic) {
+                (Some(name), _) => {
+                    let Some(lane) = Lane::ALL.into_iter().find(|l| l.name() == name) else {
+                        bail!("no lane {name}: the lanes are fast, standard and careful");
+                    };
+                    vec![Scope::Lane(lane, first)]
+                }
+                (None, Some(topic)) => vec![Scope::Topic(topic, first)],
+                (None, None) if !numbers.is_empty() => vec![Scope::Chosen(numbers)],
+                (None, None) => Lane::ALL
+                    .into_iter()
+                    .map(|lane| Scope::Lane(lane, first))
+                    .collect(),
+            };
+            merge_together(&target, &repo, &rev, db, &scopes, json)
         }
         Command::Count {
             target,
@@ -488,12 +554,19 @@ fn build_report(
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
+    let heads = gathered
+        .facts
+        .iter()
+        .map(|f| (f.number, f.head.clone()))
+        .collect();
     Ok(Built {
         report,
         items,
         classifier,
         asked,
         branch,
+        work,
+        heads,
     })
 }
 
@@ -507,6 +580,54 @@ struct Built {
     asked: Option<u64>,
     /// The branch, if it is #0.
     branch: Option<relations::Branch>,
+    /// The work clone the heads were fetched into.
+    work: WorkClone,
+    /// Each open pull request's head, as fetched.
+    heads: HashMap<u64, String>,
+}
+
+fn merge_together(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    scopes: &[Scope],
+    json: bool,
+) -> Result<ExitCode> {
+    let built = build_report(target, repo_path, rev, db, &[], None)?;
+    let report = &built.report;
+    for scope in scopes {
+        match scope {
+            Scope::Chosen(numbers) => {
+                for &number in numbers {
+                    if report.change(number).is_none() {
+                        bail!("#{number} is not an open pull request in the snapshot");
+                    }
+                }
+            }
+            Scope::Topic(topic, _) if !report.topics.iter().any(|t| t.name == *topic) => {
+                let names: Vec<&str> = report.topics.iter().map(|t| t.name.as_str()).collect();
+                bail!(
+                    "no open pull request has topic {topic}; the topics are {}",
+                    names.join(", ")
+                );
+            }
+            _ => {}
+        }
+    }
+    let relations = Relations::new(report);
+    let merges = built.work.merges()?;
+    let mut plans = Vec::new();
+    for scope in scopes {
+        let mut plan = together::plan(report, &relations, scope);
+        plan.merge_with(report, &relations, &merges, &report.commit, &built.heads)?;
+        plans.push(plan);
+    }
+    match json {
+        true => println!("{}", to_ascii_json(&plans)?),
+        false => print!("{}", report::together_text(&plans, report)),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn related(
@@ -558,11 +679,14 @@ fn write_report(
     out: Option<PathBuf>,
 ) -> Result<ExitCode> {
     let Built {
-        report,
+        mut report,
         items,
         classifier,
+        work,
+        heads,
         ..
     } = build_report(target, repo_path, rev, db, &[], None)?;
+    report.together = together::plans(&report, &work.merges()?, &report.commit, &heads)?;
     let views = Views::build(&report, &items, &classifier);
     let out = out.unwrap_or_else(|| {
         let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));

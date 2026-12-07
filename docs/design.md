@@ -586,6 +586,45 @@ body, votes, labels or links, what its author would have been told before
 opening it. That is
 how the command is measured on the backlog's duplicates.
 
+## Merging together
+
+A maintainer with an hour to merge needs more than an order: which pull
+requests can go in together, and in what order, without opening each.
+`together` says it for a lane's first few pull requests (`--lane`, 12 by
+default, `--first N`), a topic's first few in review order (`--topic`),
+or chosen ones, as text or JSON; with none of these it plans each lane.
+The report's page holds a plan for each lane and each topic with two or
+more pull requests, in the "Merge together" tab.
+
+A plan considers the pull requests and keeps out those that can't merge:
+drafts, and those that conflict with the revision, which need a rebase
+first. Of the rest it chooses the set whose scores sum highest, so that it
+holds the most value per hour of review as the order does, such that no
+two in it conflict or look like the same work, and one stacked on others
+is in it only with all of them. The set is found by branch and bound,
+highest score first, so the first set found is the greedy one; past
+200,000 steps the best found so far is kept, filled out with any that
+still fit. The set is ordered for merging: each pull request after those
+it is stacked on, and otherwise in review order.
+
+Pairs that each merge cleanly can still conflict three at a time, so the
+set is then merged with `git merge-tree` onto the revision, one pull
+request at a time in its order, each onto the merge of those before it. One
+that conflicts is left out with the files, as is any stacked on it, and
+one whose head isn't in the work clone is left out unmerged. Every pull
+request left out says why: a draft, conflicts with the revision, the same
+work as one merged (named), conflicts with one merged (named, with the
+files), stacked on one not merged, conflicts once merged with those
+before it, or not fetched. Last, the open pull requests not considered
+that conflict with one in the set, with the files, then need a rebase.
+
+The tab draws the plan chosen: the set in merge order on the left and the
+rest on the right, each node as large as its score, with an edge for each
+relation between them: conflicts, the same work, stacked on (an arrow from
+the base), and changing the same items, which is drawn only for the pull
+request chosen, since such pairs merge cleanly and there can be many. Below
+the drawing, the plan is written out, as it is without script.
+
 ## LLM use (optional, last)
 
 - Only where rules can't decide: ambiguous types, perf claims written as
@@ -626,9 +665,14 @@ settle.
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report` |
 | `project` | Projects v2 sync: each open PR of the report as an item on a board, with its fields; creates the fields the board lacks, adds and archives items, and writes only what changed |
 | `views` | What the page's views show and fold: work graph groups, Venn and UpSet regions, the dependency tree and the code tree for the reach map; the graph and tree again for each topic |
+| `history` | The backlog's history: a day's counts of open PRs and issues, each lane and each check, as a row of a CSV |
+| `relations` | The report's edges by pair, weightiest first, and what `related` says of each change asked about |
+| `proposed` | A branch of a local clone as the pull request it would open, numbered 0, or in place of the open pull request it updates |
+| `together` | Which open PRs to merge together: the set of a lane's, a topic's or chosen PRs worth most that keeps conflicts, duplicates and stacks apart, its merge order, merged with `git merge-tree` one at a time, why each other is left out, and what then needs a rebase |
 
 CLI subcommands: `check-config`, `record-fixtures`, `record-facts`,
-`snapshot`, `analyze`, `report`, `sync-project`.
+`snapshot`, `analyze`, `report`, `count`, `sync-project`, `related`,
+`together`.
 
 Dependencies. Chosen ones are marked; the rest are candidates.
 
@@ -758,7 +802,7 @@ deploying waits on a repository variable.
 | 5 (done) | Subtopics: a topic's parts people follow on their own, named for it (`model-abstraction/kv-cache`), listed under it and filtered by like any topic; an item with a subtopic has its topic too, so a topic still shows all its work. A topic rule can match the body, for what titles rarely say. On Candle: KV caches, speculative decoding and RoPE within `model-abstraction`; wrong or missing gradients within `core-training`; and `numerics`, floating-point accuracy (NaN and infinities, precision lost in f16 and bf16, accumulating in f32, rounding, stable forms), where the recent loss and gradient fixes are | The topic filter narrows to each subtopic, and choosing its topic still shows its work; each new topic's members, checked by hand against the snapshot, are about it. Measured 2026-12-04 on 496 open PRs: KV caches 22 PRs and 3 issues, speculative decoding 5 PRs (all by description; #2773 only names it as future work), RoPE 12 and 4, wrong gradients 20 and 5, numerics 23 and 8. By path, KV caches and RoPE took every new backend, which touches `kv_cache.rs` and `rotary_emb.rs` in passing, so they go by title |
 | 6 (done) | A composite rank. Within a lane, changes go by a product of factors, each shown with its value: `(1 + votes)^a x (1 + conflicts)^b / hours^c`, with the exponents in the target's `[rank]`, so a target tunes the order without a blended risk (the tier keeps setting the lane). *Conflicts* counts the open changes it conflicts with: each change is merged onto the revision with `git merge-tree`, and each pair that both merge cleanly and change a file in common, as merged onto the revision (so a file the revision renamed since one branched is at its new path), is merged together, so a small change that many others conflict with is reviewed early, and merging it settles what they share. Changes that share commits (stacks) aren't compared, as for overlaps. A change that doesn't merge cleanly onto the revision says so, and counts no conflicts. Only open changes are compared, so naming a closed one moves no open one. Each change merged onto the revision is a commit on it, so pairs merge with it as their base, which needs git 2.38; if conflicts can't be found, the report warns and counts none. The merges' objects go in a temporary directory, not the work clone, and the results are cached in the snapshot by revision and heads. Exponents are from 0 to 10. Each place shows its factors; each row lists the changes it conflicts with and the files | Each row's place shows its factors, and the order follows their product. Every conflict a row lists is one `git merge-tree` finds, and a change that conflicts with the revision says so. The order's change is measured: which PRs move most, and why. Measured 2026-12-04 on 496 open PRs: 155 conflict with main (16 of 16 checked agree with GitHub's mergeable state), and 309 pairs of the rest conflict, half only in test files where each appends its tests. From an empty cache the merges take 17.5 s, from the cache 0.45 s. With votes squared (`votes = 2`: at 1, one vote only doubles a score, and the median voted PR sat at 171 of the standard lane's 348; at 2, at 101), 31 of 496 PRs keep their place: small changes many others conflict with move up (#4167 from 168 to 34, with 12 conflicts), and those with a vote or two and an hour or more of review move down (#3462 from 55 to 310), which before went ahead of every unvoted PR |
 | 7 (done) | [Related work](#related-work) for authors and agents: `related` checks a branch of a local clone as the pull request it would open, or open pull requests, and says the open work each relates to and how, with the evidence: stacked on or under, the same work, conflicts (by file), the same issues fixed, the same items changed, the same dependency bumped. For a branch, also where the report would place it and the checks it breaks, so its author can join or split work before opening it. Text, or JSON for agents. `relations` puts the report's edges by pair, for step 8 too | On Candle's backlog, of the duplicate pairs the report finds, checking the later one's head in place of it (`--instead-of`), from its commits alone, finds the earlier; a check from a snapshot whose facts are cached takes a few seconds. Measured 2026-12-07 at `upstream/main` (27c71477) on 496 open pull requests: of the 89 duplicate pairs, the later one's commits and branch name, without its title or body, find the earlier as the same work in 86, and break the duplicates check in the same 86, which names the earlier in each and never a pull request opened after the later one; the other 3 were alike by their pull requests' titles (2) or a "Fixes #N" in the body (1), which the commits don't say, and each still finds the earlier as changing the same items. 11 of the 13 pairs alike only by title are found by the commits' subjects. A check takes 5.7 s for a branch and 5.4 s for an open pull request (medians of five), about what the report takes, as it builds the report. Two local branches of open pull requests, one a commit behind its pull request and one amended since, are each checked in their pull request's place |
-| 8 | Several pull requests at once: a topic, a lane's first N, or chosen ones, drawn as nodes sized by their score, with edges by relation (conflicts, the same items, stacked, the same work), and the set of most value that merges without conflicts, in the order to merge it, with what then needs a rebase | A maintainer reads from it which pull requests to merge together, and in what order, without opening each |
+| 8 (done) | [Merging together](#merging-together): several pull requests at once: a topic's, a lane's first N, or chosen ones, drawn as nodes sized by their score, with edges by relation (conflicts, the same items, stacked, the same work), and the set of most value that merges without conflicts, in the order to merge it, with what then needs a rebase. `together` says it as text or JSON; `report` puts a plan for each lane and each topic in the page's "Merge together" tab | A maintainer reads from it which pull requests to merge together, and in what order, without opening each. Measured 2026-12-07 at `upstream/main` (27c71477) on 496 open pull requests: the page holds 25 plans, 3 lanes and 22 topics, of 282 pull requests considered, 185 to merge. Of the 97 left out, 41 conflict with the revision, 27 are the same work as one merged, 25 conflict with one merged, 3 are drafts and 1 is stacked on one not merged. Every set whose pull requests merge in pairs also merged as a whole, and in all 25 the set worth most is the greedy one: no pull request there conflicts with several worth more together. The fast lane merges 7 of its first 12 (4 are the same work as one merged, and 1 conflicts in `README.md`), after which 5 need a rebase; the standard lane merges 8, leaving out 3 that conflict with #4182 in `candle-onnx/tests/ops.rs`, after which 30 need a rebase; the careful lane merges 6, as 4 of its first 12 conflict with the revision. `together` for the three lanes takes 4.8 to 5.8 s, of which building the report is 4.2 to 4.3 s. The plans' merges run in parallel and add about a second to `report` (6.0 to 7.0 s, from 4.7 to 5.5 s), and 179 KB to its page (4.06 MB to 4.25 MB) |
 
 ### M4: Lean
 

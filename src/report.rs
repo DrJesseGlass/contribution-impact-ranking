@@ -8,6 +8,7 @@ mod csv;
 mod html;
 mod related;
 mod text;
+mod together;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -37,6 +38,7 @@ pub use csv::csv;
 pub use html::html;
 pub use related::related_text;
 pub use text::text;
+pub use together::together_text;
 
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -94,6 +96,9 @@ pub struct Report {
     pub lines_per_hour: f64,
     /// The target's rules for risk and lanes, which the page states.
     pub rules: Rules,
+    /// Which changes to merge together, of each lane's first few and each
+    /// topic's: set by `report`, with git, after the report is built.
+    pub together: Vec<crate::together::Plan>,
 }
 
 /// The rules of the target's config that set a change's tier and lane, as
@@ -767,6 +772,7 @@ impl Report {
             duplicates,
             clusters,
             rank_weights: *inputs.rank,
+            together: Vec::new(),
             lanes,
             warnings: {
                 let mut warnings = warnings(gathered, inputs.rev);

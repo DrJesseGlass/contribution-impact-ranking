@@ -25,6 +25,7 @@ pub mod report;
 pub mod scores;
 pub mod snapshot;
 pub mod store;
+pub mod together;
 pub mod topics;
 pub mod views;
 pub mod workgraph;
