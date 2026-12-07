@@ -444,9 +444,14 @@ fn parser(path: &str) -> Option<Parser> {
     path.ends_with(".rs").then_some(items::units_where)
 }
 
-/// Of `paths`, the files of test modules they declare (`modules`, by
-/// path), and of the modules those declare, and so on.
-fn test_files<'a>(paths: &[&'a str], modules: &[&[Module]]) -> HashSet<&'a str> {
+/// Of `paths`, those `seeded` says are tests, the files of test modules
+/// they declare (`modules`, by path), and of the modules those declare,
+/// and so on.
+fn test_files<'a>(
+    paths: &[&'a str],
+    modules: &[&[Module]],
+    seeded: &dyn Fn(&str) -> bool,
+) -> HashSet<&'a str> {
     let index: HashMap<&str, usize> = paths.iter().enumerate().map(|(i, &p)| (p, i)).collect();
     let mut declared: Vec<String> = paths
         .iter()
@@ -460,6 +465,12 @@ fn test_files<'a>(paths: &[&'a str], modules: &[&[Module]]) -> HashSet<&'a str> 
         .collect();
     let mut tests = HashSet::new();
     let mut next = Vec::new();
+    for (i, &path) in paths.iter().enumerate() {
+        if seeded(path) {
+            tests.insert(path);
+            next.push(i);
+        }
+    }
     loop {
         for path in declared.drain(..) {
             if let Some(&i) = index.get(path.as_str())
@@ -537,8 +548,10 @@ struct Map<'a> {
     index: Index,
     /// Each file's end point.
     endpoints: Vec<Option<String>>,
-    /// The test files at the revision, which aren't compared.
-    tests: HashSet<&'a str>,
+    /// The modules in tests at the revision, as [`module`] names their
+    /// files: those test modules and test files declare. A file a change
+    /// adds in one, or beneath one, is test code too.
+    test_modules: HashSet<String>,
     /// Each unit's family, if it is a copy in one, by index into `refs`.
     family: Vec<Option<usize>>,
     refs: Vec<FamilyRef>,
@@ -566,7 +579,19 @@ fn build<'a>(
             _ => &[],
         })
         .collect();
-    let tests = test_files(&paths, &modules);
+    let tests = test_files(&paths, &modules, &|_| false);
+    let mut test_modules: HashSet<String> = HashSet::new();
+    for (path, declared) in paths.iter().zip(&modules) {
+        // A test file is itself declared by one of these.
+        let test = tests.contains(path);
+        for declared in declared.iter().filter(|m| test || m.test) {
+            test_modules.extend(
+                module_files(path, declared)
+                    .iter()
+                    .map(|f| module(f).to_string()),
+            );
+        }
+    }
     let mut read = 0;
     let mut unparsed = Vec::new();
     let mut units: Vec<(usize, Unit)> = Vec::new();
@@ -687,7 +712,7 @@ fn build<'a>(
         sets,
         index,
         endpoints,
-        tests,
+        test_modules,
         family,
         refs,
         by_item,
@@ -714,6 +739,16 @@ fn code_copy(
 }
 
 impl Map<'_> {
+    /// Whether a file at `path` is test code by what the revision declares:
+    /// it is in a module in tests, or beneath one.
+    fn in_tests(&self, path: &str) -> bool {
+        let at = module(path);
+        at.match_indices('/')
+            .map(|(i, _)| &at[..i])
+            .chain([at])
+            .any(|within| self.test_modules.contains(within))
+    }
+
     /// Whether item `item` of `path` is compared.
     fn has(&self, path: &str, item: &str) -> bool {
         !self.units_in(module(path), item).is_empty()
@@ -804,7 +839,7 @@ impl Map<'_> {
                     .map_or(&[][..], |units| units.modules.as_slice())
             })
             .collect();
-        let tests = test_files(&paths, &modules);
+        let tests = test_files(&paths, &modules, &|path| self.in_tests(path));
         let least = least_sequences(&self.settings);
         let mut tally: BTreeMap<Code, Tally> = BTreeMap::new();
 
@@ -814,9 +849,7 @@ impl Map<'_> {
             let Some(units) = at_head else {
                 continue;
             };
-            let only_moves = file.skipped
-                || tests.contains(file.path.as_str())
-                || self.tests.contains(file.path.as_str());
+            let only_moves = file.skipped || tests.contains(file.path.as_str());
             let at = module(&file.path);
             let was = file.old_path.as_deref().map(module);
             let elsewhere = |u: usize| {
@@ -1620,9 +1653,11 @@ min_tokens = 30
             ("src/other.rs", rotate_half("q")),
             (
                 "src/tests.rs",
-                "mod helpers;\n".to_string() + &rotate_half("t"),
+                "mod helpers;\n#[path = \"testdata/fixture.rs\"]\nmod fixture;\n".to_string()
+                    + &rotate_half("t"),
             ),
             ("src/tests/helpers.rs", rotate_half("h")),
+            ("src/testdata/fixture.rs", rotate_half("f")),
         ]
         .into_iter()
         .map(|(path, source)| (path.to_string(), source))
@@ -1631,7 +1666,28 @@ min_tokens = 30
             min_tokens: 30,
             ..Default::default()
         };
-        let found = find(&files, &[], &settings, |_| None).unwrap();
+        // Changes that add a copy: in a file of the tests that only the
+        // tests' own file, unchanged, would declare; deeper in them; in
+        // the tests' file; and, a copy, in the library.
+        let adding = |number: u64, path: &str| Head {
+            number,
+            files: vec![HeadFile {
+                path: path.into(),
+                source: Some(rotate_half("n")),
+                items: ["rotate_half".to_string()].into(),
+                added_items: ["rotate_half".to_string()].into(),
+                ..Default::default()
+            }],
+        };
+        let heads = [
+            adding(1, "src/tests/extra.rs"),
+            adding(2, "src/tests/helpers/deep.rs"),
+            adding(3, "src/tests.rs"),
+            adding(4, "src/new.rs"),
+            adding(5, "src/tests_util.rs"),
+            adding(6, "src/testdata/fixture.rs"),
+        ];
+        let found = find(&files, &heads, &settings, |_| None).unwrap();
         assert_eq!(found.files, 3);
         let copies: Vec<&str> = found
             .families()
@@ -1639,6 +1695,8 @@ min_tokens = 30
             .map(|c| c.file.as_str())
             .collect();
         assert_eq!(copies, ["src/ops.rs", "src/other.rs"]);
+        let numbers: Vec<u64> = found.changes.iter().map(|c| c.number).collect();
+        assert_eq!(numbers, [4, 5]);
     }
 
     #[test]
