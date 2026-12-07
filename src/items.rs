@@ -22,6 +22,8 @@
 //! its tokens, the names that vary between copies replaced, and the modules
 //! declared in other files, so that a test module's file is known too.
 
+use std::collections::{HashMap, HashSet};
+
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::spanned::Spanned;
@@ -194,6 +196,8 @@ pub struct Nodes {
     pub items: Vec<Node>,
     /// Its imports, in any of its modules.
     pub imports: Vec<Import>,
+    /// The modules it declares in other files.
+    pub modules: Vec<Module>,
 }
 
 /// The items of a Rust source file that others can refer to, each with what
@@ -210,9 +214,14 @@ pub fn nodes(source: &str) -> Option<Nodes> {
         uses(&file.items, &[], &mut imports);
         let test = is_test(&file.attrs);
         let mut items = Vec::new();
+        let mut modules = Vec::new();
         for item in &file.items {
             collect(item, "", test, &mut |found| {
-                if found.module.is_some() {
+                if let Some(module) = found.module {
+                    modules.push(Module {
+                        test: found.test,
+                        ..module
+                    });
                     return;
                 }
                 let own = &found.path[found.within.len()..];
@@ -236,8 +245,19 @@ pub fn nodes(source: &str) -> Option<Nodes> {
                     name
                 };
                 let tokens = found.node.to_token_stream();
-                let signature = signature(tokens.clone());
-                let mut refs = references(found.refers.unwrap_or(tokens));
+                // Paths as the file's module would write them, as its
+                // imports are.
+                let within = modules_of(found.within);
+                let from_here = |refs: Vec<Ref>| -> Vec<Ref> {
+                    refs.into_iter()
+                        .map(|r| match r {
+                            Ref::Path(path) => Ref::Path(from_file(path, &within)),
+                            method => method,
+                        })
+                        .collect()
+                };
+                let signature = from_here(signature(tokens.clone()));
+                let mut refs = from_here(references(found.refers.unwrap_or(tokens)));
                 if owner != name {
                     let mut parents = vec![Ref::Path(vec![owner.clone()])];
                     // Its declaration in the trait, not the trait's other
@@ -256,7 +276,7 @@ pub fn nodes(source: &str) -> Option<Nodes> {
                     refs,
                     owner,
                     name,
-                    within: modules_of(found.within),
+                    within,
                     in_trait: found.in_trait,
                     implements: found.implements,
                     test: found.test,
@@ -267,10 +287,95 @@ pub fn nodes(source: &str) -> Option<Nodes> {
                 });
             });
         }
-        Nodes { items, imports }
+        Nodes {
+            items,
+            imports,
+            modules,
+        }
     });
     proc_macro2::extra::invalidate_current_thread_spans();
     out
+}
+
+/// Of `paths`, those `seeded` says are tests, the files of test modules
+/// they declare (`modules`, by path), and of the modules those declare,
+/// and so on.
+pub fn test_files<'a>(
+    paths: &[&'a str],
+    modules: &[&[Module]],
+    seeded: &dyn Fn(&str) -> bool,
+) -> HashSet<&'a str> {
+    let index: HashMap<&str, usize> = paths.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+    let mut declared: Vec<String> = paths
+        .iter()
+        .zip(modules)
+        .flat_map(|(path, modules)| {
+            modules
+                .iter()
+                .filter(|m| m.test)
+                .flat_map(move |m| module_files(path, m))
+        })
+        .collect();
+    let mut tests = HashSet::new();
+    let mut next = Vec::new();
+    for (i, &path) in paths.iter().enumerate() {
+        if seeded(path) {
+            tests.insert(path);
+            next.push(i);
+        }
+    }
+    loop {
+        for path in declared.drain(..) {
+            if let Some(&i) = index.get(path.as_str())
+                && tests.insert(paths[i])
+            {
+                next.push(i);
+            }
+        }
+        let Some(i) = next.pop() else {
+            return tests;
+        };
+        declared.extend(modules[i].iter().flat_map(|m| module_files(paths[i], m)));
+    }
+}
+
+/// The files a module declared in `file` may be in, as Rust finds them:
+/// `name.rs` or `name/mod.rs` in the directory of `file`'s modules (its own
+/// for `mod.rs`, `lib.rs` and `main.rs`, else one named for it), within the
+/// inline modules it is declared in; or its `#[path]`, from `file`'s
+/// directory, or from that of its modules if declared in an inline one.
+pub fn module_files(file: &str, module: &Module) -> Vec<String> {
+    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+    let mut base: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    if module.path.is_none() || !module.within.is_empty() {
+        if !matches!(name, "mod.rs" | "lib.rs" | "main.rs") {
+            base.push(name.strip_suffix(".rs").unwrap_or(name));
+        }
+        base.extend(module.within.iter().map(String::as_str));
+    }
+    let candidates = match &module.path {
+        Some(path) => vec![path.clone()],
+        None => vec![
+            format!("{}.rs", module.name),
+            format!("{}/mod.rs", module.name),
+        ],
+    };
+    candidates
+        .iter()
+        .map(|candidate| {
+            let mut parts = base.clone();
+            for part in candidate.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    part => parts.push(part),
+                }
+            }
+            parts.join("/")
+        })
+        .collect()
 }
 
 fn modules_of(within: &str) -> Vec<String> {
@@ -1391,7 +1496,7 @@ impl Tensor {
 
 trait Shaped { fn dims(&self) -> Vec<usize>; }
 
-mod inner { use super::Mlp; use self::below::X; pub fn deep() {} mod below {} }
+mod inner { use super::Mlp; use self::below::X; pub fn deep(m: super::Mlp) -> self::below::X { super::zeros() } mod below {} }
 
 lazy_static! { static ref TABLE: u8 = 1; }
 candle::bail!("x");
@@ -1399,7 +1504,7 @@ candle::bail!("x");
 #[cfg(test)]
 mod tests { use super::*; fn helper() {} }
 "#;
-        let Nodes { items, imports } = nodes(source).unwrap();
+        let Nodes { items, imports, .. } = nodes(source).unwrap();
         let imported: Vec<(String, Option<&str>)> = imports
             .iter()
             .map(|i| (i.path.join("::"), i.alias.as_deref()))
@@ -1472,6 +1577,11 @@ mod tests { use super::*; fn helper() {} }
             [p("binary_op!"), p("Add"), p("Tensor")]
         );
         assert_eq!(refs("Tensor::zeros"), [p("todo!"), p("Tensor")]);
+        // An inline module's `self` and `super`, as the file writes them.
+        assert_eq!(
+            refs("inner::deep"),
+            [p("self::Mlp"), p("self::inner::below::X"), p("self::zeros")]
+        );
         // An enum refers to what its variants hold, not to what shares a
         // variant's name; a type and a trait's method without a body only
         // declare.
@@ -1520,5 +1630,9 @@ mod tests { use super::*; fn helper() {} }
         );
         assert_eq!(signature("Tensor::zeros"), [p("Self")]);
         assert_eq!(signature("Mlp"), []);
+        assert_eq!(
+            signature("inner::deep"),
+            [p("self::Mlp"), p("self::inner::below::X")]
+        );
     }
 }

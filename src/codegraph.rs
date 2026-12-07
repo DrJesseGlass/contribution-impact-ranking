@@ -322,6 +322,14 @@ impl Graph {
             .filter(|(path, _)| package_of(&packages, path).is_some())
             .collect();
         let parsed = parallel(&rust, |(_, source)| Ok(items::nodes(source)))?;
+        // The files of test modules declared elsewhere (`#[cfg(test)] mod
+        // tests;`), and of the modules they declare, are tests too.
+        let paths: Vec<&str> = rust.iter().map(|(path, _)| path.as_str()).collect();
+        let modules: Vec<&[items::Module]> = parsed
+            .iter()
+            .map(|nodes| nodes.as_ref().map_or(&[][..], |n| n.modules.as_slice()))
+            .collect();
+        let tests = items::test_files(&paths, &modules, &|_| false);
 
         let mut graph = Graph {
             files: Vec::new(),
@@ -347,10 +355,18 @@ impl Graph {
         };
         let mut target_of: HashMap<(usize, String), usize> = HashMap::new();
         for (&(path, _), nodes) in rust.iter().zip(parsed) {
-            let Some(Nodes { items, imports }) = nodes else {
+            let Some(Nodes {
+                mut items, imports, ..
+            }) = nodes
+            else {
                 graph.unparsed.push(path.clone());
                 continue;
             };
+            if tests.contains(path.as_str()) {
+                for node in &mut items {
+                    node.test = true;
+                }
+            }
             let package = package_of(&graph.packages, path).expect("filtered");
             let dir = &graph.packages[package].dir;
             let within = if dir.is_empty() {
@@ -1224,7 +1240,22 @@ impl Module for Linear {
             ),
             (
                 "models/src/lib.rs",
-                "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\n",
+                "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\npub mod f;\n\
+                 #[cfg(test)]\nmod checks;\n",
+            ),
+            (
+                "models/src/f/mod.rs",
+                "pub mod g;\nmod inner { pub fn calls() { super::g::go() } }\n",
+            ),
+            ("models/src/f/g.rs", "pub fn go() {}\n"),
+            // A test module in its own file, and one it declares.
+            (
+                "models/src/checks.rs",
+                "mod deeper;\npub fn helper() { crate::f::g::go() }\n",
+            ),
+            (
+                "models/src/checks/deeper.rs",
+                "pub fn more() { super::super::f::g::go() }\n",
             ),
             (
                 "models/src/a.rs",
@@ -1352,9 +1383,10 @@ impl candle::Module for Linear {
             editing(12, "models/src/e.rs", "<Linear as Module>::forward"),
             editing(13, "nn/src/linear.rs", "linear"),
             editing(14, "models/src/a.rs", "Error"),
+            editing(15, "models/src/f/g.rs", "go"),
         ];
         let graph = build(&workspace(), &endpoint, &changes).unwrap();
-        assert_eq!(graph.files, 12);
+        assert_eq!(graph.files, 16);
         assert!(graph.unparsed.is_empty());
         // Through a method on a field's type, a trait's impl reached
         // through `apply`, a glob import, a crate's own example, and the
@@ -1436,6 +1468,13 @@ impl candle::Module for Linear {
         assert_eq!(
             reached(&graph, 12),
             ["models models/src/b.rs: <Linear as Module>::forward > Block::run"]
+        );
+        // `super` in an inline module is the file's module; the helpers of
+        // a test module's file, and of the files it declares, aren't
+        // followed.
+        assert_eq!(
+            reached(&graph, 15),
+            ["models models/src/f/mod.rs: go > inner::calls"]
         );
         // `d`'s `Error` is the one it imports from std, not `a`'s.
         assert_eq!(reached(&graph, 14), Vec::<String>::new());

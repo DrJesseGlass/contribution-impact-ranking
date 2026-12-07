@@ -788,7 +788,7 @@ fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
         .filter(|c| c.reach.values().any(|t| !t.reached.is_empty()))
         .count();
     assert_eq!(reaching, 33);
-    assert_eq!(report.graph.items, 11223);
+    assert_eq!(report.graph.items, 11180);
 
     // Each format says it: of each kind, edited and reached.
     let models = report.endpoints["models"];
@@ -799,7 +799,7 @@ fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
         text.contains(&format!("       blast radius: {radius}\n")),
         "{text}"
     );
-    assert!(text.contains("code graph: 11223 items in 635 files, "));
+    assert!(text.contains("code graph: 11180 items in 635 files, "));
     let csv = report::csv(&report);
     let mut lines = csv.lines();
     let header = fields(lines.next().unwrap());
@@ -815,7 +815,7 @@ fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
     )));
     // A change that reaches nothing says no radius.
     assert!(!row(&html, 3458).contains("blast radius"));
-    assert!(html.contains("from a graph of the 11223 items of the code at the revision"));
+    assert!(html.contains("from a graph of the 11180 items of the code at the revision"));
 
     // The reach map marks them, each with its way, by index.
     let pr = &views.prs[&3666];

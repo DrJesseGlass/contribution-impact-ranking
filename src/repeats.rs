@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::Classifier;
 use crate::config;
-use crate::items::{self, Module, Unit, Units};
+use crate::items::{self, Module, Unit, Units, module_files, test_files};
 use crate::local::parallel;
 use crate::repo::{Facts, FileFacts, WorkClone};
 use crate::scores::Scorer;
@@ -442,87 +442,6 @@ type Parser = fn(&str, &dyn Fn(&str, bool) -> bool) -> Option<Units>;
 /// The parser for a file, by its extension.
 fn parser(path: &str) -> Option<Parser> {
     path.ends_with(".rs").then_some(items::units_where)
-}
-
-/// Of `paths`, those `seeded` says are tests, the files of test modules
-/// they declare (`modules`, by path), and of the modules those declare,
-/// and so on.
-fn test_files<'a>(
-    paths: &[&'a str],
-    modules: &[&[Module]],
-    seeded: &dyn Fn(&str) -> bool,
-) -> HashSet<&'a str> {
-    let index: HashMap<&str, usize> = paths.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-    let mut declared: Vec<String> = paths
-        .iter()
-        .zip(modules)
-        .flat_map(|(path, modules)| {
-            modules
-                .iter()
-                .filter(|m| m.test)
-                .flat_map(move |m| module_files(path, m))
-        })
-        .collect();
-    let mut tests = HashSet::new();
-    let mut next = Vec::new();
-    for (i, &path) in paths.iter().enumerate() {
-        if seeded(path) {
-            tests.insert(path);
-            next.push(i);
-        }
-    }
-    loop {
-        for path in declared.drain(..) {
-            if let Some(&i) = index.get(path.as_str())
-                && tests.insert(paths[i])
-            {
-                next.push(i);
-            }
-        }
-        let Some(i) = next.pop() else {
-            return tests;
-        };
-        declared.extend(modules[i].iter().flat_map(|m| module_files(paths[i], m)));
-    }
-}
-
-/// The files a module declared in `file` may be in, as Rust finds them:
-/// `name.rs` or `name/mod.rs` in the directory of `file`'s modules (its own
-/// for `mod.rs`, `lib.rs` and `main.rs`, else one named for it), within the
-/// inline modules it is declared in; or its `#[path]`, from `file`'s
-/// directory, or from that of its modules if declared in an inline one.
-fn module_files(file: &str, module: &Module) -> Vec<String> {
-    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
-    let mut base: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    if module.path.is_none() || !module.within.is_empty() {
-        if !matches!(name, "mod.rs" | "lib.rs" | "main.rs") {
-            base.push(name.strip_suffix(".rs").unwrap_or(name));
-        }
-        base.extend(module.within.iter().map(String::as_str));
-    }
-    let candidates = match &module.path {
-        Some(path) => vec![path.clone()],
-        None => vec![
-            format!("{}.rs", module.name),
-            format!("{}/mod.rs", module.name),
-        ],
-    };
-    candidates
-        .iter()
-        .map(|candidate| {
-            let mut parts = base.clone();
-            for part in candidate.split('/') {
-                match part {
-                    "" | "." => {}
-                    ".." => {
-                        parts.pop();
-                    }
-                    part => parts.push(part),
-                }
-            }
-            parts.join("/")
-        })
-        .collect()
 }
 
 /// The repeated code in `files`, `(path, source)`, and what the changes of
