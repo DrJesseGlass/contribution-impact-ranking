@@ -7,13 +7,15 @@ use clap::{Parser, Subcommand};
 use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::codegraph;
 use contribution_impact_ranking::config::{Config, Repository};
-use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
+use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local;
-use contribution_impact_ranking::model::{Item, ItemKind};
+use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::project::{self, BoardRef, Sync};
+use contribution_impact_ranking::proposed::{self, Proposal};
+use contribution_impact_ranking::relations::{self, Related, Relations};
 use contribution_impact_ranking::repeats;
 use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::report::{self, Inputs, Report};
@@ -165,6 +167,52 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Say what open work a branch, or an open pull request, relates to:
+    /// those it is stacked on or under, duplicates, conflicts with, fixes
+    /// the same issues as, changes the same items as, or bumps the same
+    /// dependencies as, each with its evidence, lane and place.
+    ///
+    /// A branch is checked as the pull request it would open, so this also
+    /// says where the report would place it and the checks it breaks: run
+    /// it before opening one. With no numbers, it checks the local clone's
+    /// HEAD. Builds the report like `report`, from the same snapshot.
+    Related {
+        /// The target's TOML file.
+        #[arg(long)]
+        target: PathBuf,
+        /// A local clone of the target repository; the branch is one of
+        /// its branches or commits.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The revision to compare with, as for `analyze`.
+        #[arg(long)]
+        rev: String,
+        /// The snapshot file. Defaults to data/<owner>-<name>.sqlite.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The branch or commit to check. Defaults to HEAD when no numbers
+        /// are given.
+        #[arg(long)]
+        head: Option<String>,
+        /// The title the pull request would have. Defaults to the subject
+        /// of the branch's first commit.
+        #[arg(long)]
+        title: Option<String>,
+        /// The body it would have, where "Fixes #12" says which issue it
+        /// fixes. Defaults to the rest of the branch's commit messages.
+        #[arg(long)]
+        body: Option<String>,
+        /// Check an open pull request's head as if it weren't open yet:
+        /// what it would have been told before it was opened. Its title and
+        /// body aren't used unless given.
+        #[arg(long, value_name = "NUMBER")]
+        instead_of: Option<u64>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Open pull requests to check, too.
+        numbers: Vec<u64>,
+    },
     /// Set the day's row of the backlog's history, a CSV: open pull
     /// requests and issues, each lane and each check, on the day the
     /// snapshot was brought up to date (UTC).
@@ -269,6 +317,26 @@ fn main() -> Result<ExitCode> {
             db,
             out,
         } => write_report(&target, &repo, &rev, db, out),
+        Command::Related {
+            target,
+            repo,
+            rev,
+            db,
+            head,
+            title,
+            body,
+            instead_of,
+            json,
+            numbers,
+        } => {
+            let given = head.is_some() || title.is_some() || body.is_some() || instead_of.is_some();
+            let proposing = (given || numbers.is_empty()).then_some(Proposing {
+                head,
+                instead_of,
+                proposal: Proposal { title, body },
+            });
+            related(&target, &repo, &rev, db, &numbers, proposing, json)
+        }
         Command::Count {
             target,
             repo,
@@ -309,13 +377,15 @@ fn default_db(repository: &Repository) -> PathBuf {
     ))
 }
 
-/// Builds the report `analyze` prints and `report` writes.
+/// Builds the report `analyze` prints and `report` writes, with the branch
+/// `proposing` names as a pull request if there is one.
 fn build_report(
     target: &Path,
     repo_path: &Path,
     rev: &str,
     db: Option<PathBuf>,
     numbers: &[u64],
+    proposing: Option<&Proposing>,
 ) -> Result<Built> {
     let config = Config::load(target)?;
     let Repository { owner, name } = &config.repository;
@@ -329,7 +399,7 @@ fn build_report(
     let classifier = Classifier::new(&config, repo::tree_at(repo_path, &commit)?)?;
     let scorer = Scorer::new(&config)?;
     let topics = Topics::new(&config, &classifier)?;
-    let items = store.items(&repo)?;
+    let mut items = store.items(&repo)?;
     for number in numbers {
         if !items
             .iter()
@@ -350,6 +420,14 @@ fn build_report(
             repo_path.display()
         );
     }
+    let (asked, branch) = match proposing {
+        Some(proposing) => {
+            let (number, branch) =
+                propose(&work, repo_path, rev, &commit, &repo, &mut items, proposing)?;
+            (Some(number), branch)
+        }
+        None => (None, None),
+    };
     let gathered = local::gather(
         &work,
         &mut store,
@@ -401,6 +479,8 @@ fn build_report(
         report,
         items,
         classifier,
+        asked,
+        branch,
     })
 }
 
@@ -409,6 +489,138 @@ struct Built {
     report: Report,
     items: Vec<Item>,
     classifier: Classifier,
+    /// The change the branch asked about is: #0, or the open pull request
+    /// whose head it is.
+    asked: Option<u64>,
+    /// The branch, if it is #0.
+    branch: Option<relations::Branch>,
+}
+
+/// A branch to report as the pull request it would open.
+#[derive(Default)]
+struct Proposing {
+    /// A branch or commit of the local clone; HEAD by default.
+    head: Option<String>,
+    /// An open pull request to leave out, as if it weren't opened yet. Its
+    /// head is the branch, unless `head` says otherwise.
+    instead_of: Option<u64>,
+    proposal: Proposal,
+}
+
+/// Adds the branch `proposing` names to `items` as the open pull request it
+/// would be, compared with `commit` (`rev`), and says which change it is:
+/// [`proposed::NUMBER`] with the branch, or the open pull request whose
+/// head it already is.
+fn propose(
+    work: &WorkClone,
+    repo_path: &Path,
+    rev: &str,
+    commit: &str,
+    repo: &str,
+    items: &mut Vec<Item>,
+    proposing: &Proposing,
+) -> Result<(u64, Option<relations::Branch>)> {
+    let open = |item: &Item| item.kind == ItemKind::Change && item.state == ItemState::Open;
+    // As given, its commit, and the local branch it is, whose name titles a
+    // pull request of several commits.
+    let (name, head, branch_name) = match proposing.instead_of {
+        Some(number) => {
+            let Some(at) = items.iter().position(|i| open(i) && i.number == number) else {
+                bail!("#{number} is not an open pull request in the snapshot");
+            };
+            let item = items.remove(at);
+            let head = match &proposing.head {
+                Some(head) => repo::resolve_commit(repo_path, head)?,
+                None => {
+                    let recorded = item.change.map(|c| c.head_sha).unwrap_or_default();
+                    match work.present(&[recorded.as_str()])?.contains(&recorded) {
+                        true => recorded,
+                        false => work
+                            .commit_of(&format!("refs/pull/{number}"))?
+                            .with_context(|| {
+                                format!(
+                                    "#{number}'s head isn't in {}; `report` fetches it",
+                                    work.path().display()
+                                )
+                            })?,
+                    }
+                }
+            };
+            (format!("#{number}'s head"), head, None)
+        }
+        None => {
+            let spec = proposing.head.clone().unwrap_or_else(|| "HEAD".into());
+            let head = repo::resolve_commit(repo_path, &spec)?;
+            let branch_name = repo::branch_name(repo_path, &spec)?;
+            let name = branch_name.clone().unwrap_or(spec);
+            let already = items.iter().find(|item| {
+                open(item) && item.change.as_ref().is_some_and(|c| c.head_sha == head)
+            });
+            if let Some(item) = already {
+                eprintln!("{name} is the head of #{}", item.number);
+                return Ok((item.number, None));
+            }
+            (name, head, branch_name)
+        }
+    };
+    // The work clone has every commit on a ref of the local clone.
+    if work.commit_of(&head)?.is_none() {
+        bail!(
+            "{name} ({head}) is on no branch or tag of {}",
+            repo_path.display()
+        );
+    }
+    let Some(branch) = work.branch(&head, commit)? else {
+        bail!("{name} shares no history with {rev}");
+    };
+    if branch.commits.is_empty() {
+        bail!("{name} has no commits that {rev} lacks");
+    }
+    let commits = branch.commits.len();
+    items.push(proposed::item(
+        repo,
+        rev,
+        &name,
+        branch_name.as_deref(),
+        &branch,
+        &proposing.proposal,
+        Timestamp::now(),
+    ));
+    let branch = relations::Branch {
+        name,
+        head,
+        commits,
+    };
+    Ok((proposed::NUMBER, Some(branch)))
+}
+
+fn related(
+    target: &Path,
+    repo_path: &Path,
+    rev: &str,
+    db: Option<PathBuf>,
+    numbers: &[u64],
+    proposing: Option<Proposing>,
+    json: bool,
+) -> Result<ExitCode> {
+    let built = build_report(target, repo_path, rev, db, &[], proposing.as_ref())?;
+    let report = &built.report;
+    let mut asked: Vec<u64> = built.asked.into_iter().collect();
+    for &number in numbers {
+        if report.change(number).is_none() {
+            bail!("#{number} is not an open pull request in the snapshot");
+        }
+        if !asked.contains(&number) {
+            asked.push(number);
+        }
+    }
+    let relations = Relations::new(report);
+    let related = Related::new(report, &relations, &asked, built.branch.as_ref());
+    match json {
+        true => println!("{}", to_ascii_json(&related)?),
+        false => print!("{}", report::related_text(&related, report)),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn analyze(
@@ -418,7 +630,7 @@ fn analyze(
     db: Option<PathBuf>,
     numbers: &[u64],
 ) -> Result<ExitCode> {
-    let report = build_report(target, repo_path, rev, db, numbers)?.report;
+    let report = build_report(target, repo_path, rev, db, numbers, None)?.report;
     print!("{}", report::text(&report));
     Ok(ExitCode::SUCCESS)
 }
@@ -434,7 +646,8 @@ fn write_report(
         report,
         items,
         classifier,
-    } = build_report(target, repo_path, rev, db, &[])?;
+        ..
+    } = build_report(target, repo_path, rev, db, &[], None)?;
     let views = Views::build(&report, &items, &classifier);
     let out = out.unwrap_or_else(|| {
         let (owner, name) = report.repository.split_once('/').unwrap_or(("", ""));
@@ -479,7 +692,7 @@ fn count(
     db: Option<PathBuf>,
     path: &Path,
 ) -> Result<ExitCode> {
-    let Built { report, items, .. } = build_report(target, repo_path, rev, db, &[])?;
+    let Built { report, items, .. } = build_report(target, repo_path, rev, db, &[], None)?;
     let row = history::counts(&report, &items)?;
     let old = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -645,7 +858,7 @@ fn sync_project(
     board: BoardRef,
     run: SyncRun,
 ) -> Result<ExitCode> {
-    let report = build_report(target, repo_path, rev, db, &[])?.report;
+    let report = build_report(target, repo_path, rev, db, &[], None)?.report;
     let wanted = project::wanted(&report, run.page.as_deref());
     let url = format!(
         "https://github.com/{}/{}/projects/{}",

@@ -6,6 +6,7 @@
 
 mod csv;
 mod html;
+mod related;
 mod text;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,6 +35,7 @@ use crate::workgraph::{self, Duplicate, Overlap, Stack, Work};
 
 pub use csv::csv;
 pub use html::html;
+pub use related::related_text;
 pub use text::text;
 
 #[derive(Debug, Serialize)]

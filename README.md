@@ -82,6 +82,18 @@ day's counts (open PRs and issues, each lane, each check) are committed to
 [history/huggingface-candle.csv](history/huggingface-candle.csv) (step 4),
 the backlog's history; `count --history <csv>` sets a day's row.
 
+Before opening a pull request, `related` (step 7) says what open work a
+branch touches: run in a clone with the branch checked out, it checks it as
+the pull request it would open, and lists the open PRs it is stacked on,
+duplicates, conflicts with, fixes the same issues as, or changes the same
+items as, each with the evidence, and where the report would place it.
+`--json` is for agents:
+
+```sh
+cargo run --release -- related --target targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main
+```
+
 ## Documents
 
 | Document | Contents |

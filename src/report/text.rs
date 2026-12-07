@@ -613,7 +613,7 @@ pub(super) fn describe_shared(risk: &Risk) -> String {
 }
 
 /// The risk tier and what set it.
-fn describe_risk(risk: &Risk) -> String {
+pub(super) fn describe_risk(risk: &Risk) -> String {
     let reasons = describe_reasons(risk);
     let tier = if risk.lowered {
         format!("{}, lowered from high", risk.tier.name())
@@ -796,7 +796,7 @@ pub(super) fn describe_classes(size: &Size) -> String {
 }
 
 /// Effective size, the review time it suggests, and lines by class.
-fn describe_size(change: &ChangeReport) -> String {
+pub(super) fn describe_size(change: &ChangeReport) -> String {
     let size = &change.size;
     let at_least = if change.partial { "at least " } else { "" };
     let commits = if change.own_commits {
