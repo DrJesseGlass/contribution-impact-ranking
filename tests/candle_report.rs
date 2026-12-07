@@ -7,11 +7,12 @@
 use std::path::Path;
 
 use contribution_impact_ranking::classify::Classifier;
+use contribution_impact_ranking::codegraph::CodeGraph;
 use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
-use contribution_impact_ranking::model::{Item, ItemState};
+use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::repeats::{ChangeCopies, Cut, FamilyRef, Repeats, Replaced};
 use contribution_impact_ranking::repo::Tree;
@@ -60,6 +61,16 @@ fn built_editing(
     text: &str,
     edit: impl Fn(&mut Vec<Item>, &mut GitFixture),
 ) -> (Report, Views) {
+    built_moving(numbers, text, edit, &[])
+}
+
+/// [`built_editing`], with the heads of `moved` moved since the snapshot.
+fn built_moving(
+    numbers: &[u64],
+    text: &str,
+    edit: impl Fn(&mut Vec<Item>, &mut GitFixture),
+    moved: &[u64],
+) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::parse(text).unwrap();
     let listing =
@@ -76,7 +87,7 @@ fn built_editing(
         facts: git.facts,
         unfetched: Vec::new(),
         fetch_error: None,
-        moved: Vec::new(),
+        moved: moved.to_vec(),
         unrelated: Vec::new(),
         conflicts: git.conflicts,
         conflicts_error: None,
@@ -826,6 +837,75 @@ fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
         ["RotaryEmbedding::apply", "QuantizedAttention::forward"]
     );
     assert!(pr.reach["models"].reached.is_empty());
+}
+
+#[test]
+fn the_blast_radius_is_of_the_code_the_report_shows() {
+    let config = candle_config();
+    // A change that only reaches a kind doesn't say it adds or edits one.
+    let (report, _) = views();
+    let csv = report::csv(&report);
+    let mut lines = csv.lines();
+    let header = fields(lines.next().unwrap());
+    let at = |name: &str| header.iter().position(|h| h == name).unwrap();
+    let layer_norm = lines
+        .map(fields)
+        .find(|r| r[at("number")] == "3613")
+        .unwrap();
+    assert!(
+        !layer_norm[at("reach")].contains("models"),
+        "{layer_norm:?}"
+    );
+    assert!(layer_norm[at("radius")].contains("models 90/"));
+
+    // A moved head's radius is of code its snapshot doesn't show.
+    let (moved, views) = built_moving(&[], &config, |_, _| {}, &[3666]);
+    let change = moved.change(3666).unwrap();
+    assert!(change.reach.values().all(|t| t.reached.is_empty()));
+    assert!(moved.graph.of(3666).is_none());
+    assert!(views.prs[&3666].radius.is_empty());
+    let html = report::html(&moved, &views).unwrap();
+    assert!(!row(&html, 3666).contains("blast radius"));
+
+    // An end point the revision has since removed isn't in its radius.
+    let (gone, _) = built_editing(&[], &config, |items, _| {
+        let item = items.iter_mut().find(|i| i.number == 3666).unwrap();
+        item.change.as_mut().unwrap().files.push(ChangedFile {
+            path: "candle-transformers/src/models/gone_model.rs".into(),
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+        });
+    });
+    let change = gone.change(3666).unwrap();
+    assert_eq!(change.reach["models"].edited.len(), 2);
+    let models = gone.endpoints["models"];
+    let csv = report::csv(&gone);
+    let record = csv
+        .lines()
+        .skip(1)
+        .map(fields)
+        .find(|r| r[at("number")] == "3666")
+        .unwrap();
+    assert_eq!(
+        record[at("radius")],
+        format!("examples 2/111, models 2/{models}")
+    );
+
+    // A graph not built says so, not that it is empty.
+    let (failed, views) = built_editing(&[], &config, |_, git| {
+        git.graph = CodeGraph::failed("no blobs".into());
+    });
+    assert!(!report::text(&failed).contains("code graph:"));
+    assert!(
+        failed
+            .warnings
+            .contains(&"the code graph wasn't built, so reach is by file: no blobs".to_string())
+    );
+    let html = report::html(&failed, &views).unwrap();
+    let glossary = part(&html, "<dt id=\"term-reach\">");
+    assert!(glossary.contains("built for this report, so it reaches none through code."));
+    assert!(!html.contains("from a graph of the 0 items"));
 }
 
 #[test]

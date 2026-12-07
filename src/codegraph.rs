@@ -129,6 +129,29 @@ impl CodeGraph {
     pub fn of(&self, number: u64) -> Option<&Radius> {
         self.changes.iter().find(|r| r.number == number)
     }
+
+    /// Keeps the radii of the changes `keep` holds, and only the steps
+    /// their ways take.
+    pub fn keep(&mut self, keep: impl Fn(u64) -> bool) {
+        self.changes.retain(|r| keep(r.number));
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        let mut steps = Vec::new();
+        for radius in &mut self.changes {
+            for way in radius
+                .reached
+                .values_mut()
+                .flat_map(|points| points.values_mut())
+            {
+                for step in way {
+                    *step = *at.entry(*step).or_insert_with(|| {
+                        steps.push(self.steps[*step].clone());
+                        steps.len() - 1
+                    });
+                }
+            }
+        }
+        self.steps = steps;
+    }
 }
 
 /// The code graph at `rev`, a commit in `work` whose tree the classifier
@@ -731,8 +754,10 @@ impl Graph {
                     return here;
                 }
                 let mut out = Vec::new();
+                let mut imported = false;
                 for import in &f.imports {
                     if import.alias.as_deref() == Some(first) && import.path != segments {
+                        imported = true;
                         let path = [&import.path[..], rest].concat();
                         out.extend(self.resolve(file, &path, depth + 1, seen));
                     }
@@ -749,8 +774,9 @@ impl Graph {
                     return found;
                 }
                 // A name as written, not one an import leads to, may come
-                // from a glob.
-                if depth > 0 {
+                // from a glob; one the file imports from outside the
+                // workspace (`use std::io::Error`) doesn't.
+                if depth > 0 || imported {
                     return Vec::new();
                 }
                 for import in f.imports.iter().filter(|i| i.alias.is_none()) {
@@ -1206,6 +1232,7 @@ impl Module for Linear {
 use candle::Tensor;
 use nn::Linear;
 pub struct Config;
+pub struct Error;
 pub struct Mlp { fc: Linear }
 pub fn mlp() -> Mlp { Mlp { fc: nn::linear() } }
 impl Mlp {
@@ -1238,6 +1265,8 @@ impl Linear { pub fn forward(&self) {} }
 pub fn go(l: &Linear) { l.forward(); candle::bail!("no") }
 pub enum Kind { Config, Wide(Linear) }
 pub fn pick(k: Kind) -> Kind { k }
+use std::io::Error;
+pub fn fail() -> Error { todo!() }
 pub fn layer() -> nn::linear::Func { nn::linear::Func::new(|xs| xs.reshape()) }
 "#,
             ),
@@ -1322,6 +1351,7 @@ impl candle::Module for Linear {
             editing(11, "core/src/lib.rs", "Optim::backward_step"),
             editing(12, "models/src/e.rs", "<Linear as Module>::forward"),
             editing(13, "nn/src/linear.rs", "linear"),
+            editing(14, "models/src/a.rs", "Error"),
         ];
         let graph = build(&workspace(), &endpoint, &changes).unwrap();
         assert_eq!(graph.files, 12);
@@ -1407,6 +1437,8 @@ impl candle::Module for Linear {
             reached(&graph, 12),
             ["models models/src/b.rs: <Linear as Module>::forward > Block::run"]
         );
+        // `d`'s `Error` is the one it imports from std, not `a`'s.
+        assert_eq!(reached(&graph, 14), Vec::<String>::new());
         // A function named like a module, `nn::linear`.
         assert_eq!(
             reached(&graph, 13),
@@ -1417,6 +1449,13 @@ impl candle::Module for Linear {
             reached(&graph, 11),
             ["examples models/examples/run: Optim::backward_step > train"]
         );
+        // Keeping some changes keeps the steps of their ways only.
+        let mut kept = graph.clone();
+        kept.keep(|number| number == 4);
+        assert_eq!(kept.changes.len(), 1);
+        assert_eq!(reached(&kept, 4), reached(&graph, 4));
+        assert_eq!(kept.steps.len(), 3);
+        assert!(graph.steps.len() > 3);
     }
 
     #[test]

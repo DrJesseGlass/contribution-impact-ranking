@@ -317,14 +317,17 @@ pub fn text(report: &Report) -> String {
         line(&mut out, &format!("clusters: {}", clusters.join("; ")));
     }
     let graph = &report.graph;
-    line(
-        &mut out,
-        &format!(
-            "code graph: {} items in {} files, {} references between them; {} of the {} \
-             references their code writes name an item of the workspace",
-            graph.items, graph.files, graph.edges, graph.resolved, graph.references
-        ),
-    );
+    // A graph not built is in the warnings.
+    if graph.error.is_none() {
+        line(
+            &mut out,
+            &format!(
+                "code graph: {} items in {} files, {} references between them; {} of the {} \
+                 references their code writes name an item of the workspace",
+                graph.items, graph.files, graph.edges, graph.resolved, graph.references
+            ),
+        );
+    }
     let repeats = &report.repeats;
     line(
         &mut out,
@@ -459,6 +462,8 @@ pub(super) fn describe_reach(change: &ChangeReport) -> String {
     let mut reach: Vec<String> = change
         .reach
         .iter()
+        // Those it only reaches are in its blast radius.
+        .filter(|(_, touched)| !touched.added.is_empty() || !touched.edited.is_empty())
         .map(|(kind, touched)| {
             let mut parts = vec![kind.to_string()];
             if !touched.added.is_empty() {

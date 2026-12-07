@@ -1792,6 +1792,7 @@ mod tests {
                 // `gone` was removed from the base after the PR was opened.
                 edited: vec!["m/src/models/gone".into(), "m/src/models/llama.rs".into()],
                 reached: Vec::new(),
+                gone: 1,
             },
         );
         changed.reach.insert(
@@ -1800,6 +1801,7 @@ mod tests {
                 added: vec!["cli".into()],
                 edited: Vec::new(),
                 reached: Vec::new(),
+                gone: 0,
             },
         );
         let report = report(vec![changed], Vec::new(), Vec::new());

@@ -216,13 +216,17 @@ pub struct Touched {
     /// other code, that it doesn't add or edit: see [`Report::graph`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reached: Vec<String>,
+    /// Of those it edits, how many the revision has since removed or
+    /// renamed.
+    #[serde(skip)]
+    pub gone: usize,
 }
 
 impl Touched {
     /// Its blast radius in the end points of the revision: those it edits
-    /// or reaches.
+    /// that the revision has, and those it reaches.
     pub fn radius(&self) -> usize {
-        self.edited.len() + self.reached.len()
+        self.edited.len() - self.gone + self.reached.len()
     }
 }
 
@@ -471,6 +475,7 @@ impl Report {
                 .clone()
         };
         let mut reports = Vec::new();
+        let at_rev = classifier.endpoints();
         for &item in &related_changes {
             let current = gathered.current(item.number);
             let classification = classifier.classify_with(item, current);
@@ -492,18 +497,21 @@ impl Report {
             let mut reach: BTreeMap<String, Touched> = BTreeMap::new();
             for (kind, endpoints) in &classification.reach.endpoints {
                 let touched = reach.entry(kind.clone()).or_default();
+                let listed = at_rev.get(kind.as_str()).copied().unwrap_or_default();
                 for (endpoint, touch) in endpoints {
                     match touch {
                         Touch::Adds => touched.added.push(endpoint.clone()),
-                        Touch::Edits => touched.edited.push(endpoint.clone()),
+                        Touch::Edits => {
+                            touched.gone += usize::from(!listed.contains(endpoint));
+                            touched.edited.push(endpoint.clone());
+                        }
                     }
                 }
             }
-            for (kind, points) in inputs
-                .graph
-                .of(item.number)
-                .map_or(&BTreeMap::new(), |r| &r.reached)
-            {
+            // A moved head's radius is of code the snapshot's files, which
+            // the rest is built from, don't show.
+            let radius = inputs.graph.of(item.number).filter(|_| current.is_some());
+            for (kind, points) in radius.map_or(&BTreeMap::new(), |r| &r.reached) {
                 let touched = reach.entry(kind.clone()).or_default();
                 for point in points.keys() {
                     if !touched.added.contains(point) && !touched.edited.contains(point) {
@@ -714,9 +722,9 @@ impl Report {
         }
         let bumped = bumped(&reports);
         let mut graph = inputs.graph.clone();
-        graph
-            .changes
-            .retain(|r| reports.iter().any(|c| c.number == r.number));
+        graph.keep(|number| {
+            reports.iter().any(|c| c.number == number) && gathered.current(number).is_some()
+        });
 
         let mut report = Report {
             repository: repo.to_string(),

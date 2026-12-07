@@ -207,7 +207,7 @@ pub fn nodes(source: &str) -> Option<Nodes> {
     let file = syn::parse_file(source).ok();
     let out = file.map(|file| {
         let mut imports = Vec::new();
-        uses(&file.items, &mut imports);
+        uses(&file.items, &[], &mut imports);
         let test = is_test(&file.attrs);
         let mut items = Vec::new();
         for item in &file.items {
@@ -282,10 +282,17 @@ fn modules_of(within: &str) -> Vec<String> {
 }
 
 /// The imports of `items`, and of the inline modules among them.
-fn uses(items: &[Item], out: &mut Vec<Import>) {
+fn uses(items: &[Item], within: &[String], out: &mut Vec<Import>) {
     for item in items {
         match item {
-            Item::Use(u) => use_tree(&u.tree, &mut Vec::new(), out),
+            Item::Use(u) => {
+                let mut found = Vec::new();
+                use_tree(&u.tree, &mut Vec::new(), &mut found);
+                out.extend(found.into_iter().map(|import| Import {
+                    path: from_file(import.path, within),
+                    ..import
+                }));
+            }
             Item::ExternCrate(e) => out.push(Import {
                 path: vec![e.ident.to_string()],
                 alias: Some(
@@ -294,14 +301,33 @@ fn uses(items: &[Item], out: &mut Vec<Import>) {
                         .map_or_else(|| e.ident.to_string(), |(_, alias)| alias.to_string()),
                 ),
             }),
-            Item::Mod(m) => {
+            // A test module's imports are for tests, which aren't followed.
+            Item::Mod(m) if !is_test(&m.attrs) => {
                 if let Some((_, children)) = &m.content {
-                    uses(children, out);
+                    let inner = [within, &[m.ident.to_string()]].concat();
+                    uses(children, &inner, out);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// A path written in the inline modules `within`, as the file's own
+/// module would write it: `super::x` in `mod a` is `self::x`, and
+/// `self::x` there is `self::a::x`.
+fn from_file(path: Vec<String>, within: &[String]) -> Vec<String> {
+    let ups = path.iter().take_while(|s| *s == "super").count();
+    if within.is_empty() || (ups == 0 && path.first().is_none_or(|s| s != "self")) {
+        return path;
+    }
+    let rest = if ups == 0 { &path[1..] } else { &path[ups..] };
+    if ups > within.len() {
+        let supers = vec!["super".to_string(); ups - within.len()];
+        return [&supers[..], rest].concat();
+    }
+    let modules = &within[..within.len() - ups];
+    [&["self".to_string()][..], modules, rest].concat()
 }
 
 fn use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<Import>) {
@@ -359,6 +385,14 @@ fn signature(tokens: TokenStream) -> Vec<Ref> {
     else {
         return Vec::new();
     };
+    // A function, not a type alias, constant or static of a function's
+    // type (`type F = fn(&Tensor) -> Tensor`).
+    if tokens[..at]
+        .iter()
+        .any(|t| matches!(t, TokenTree::Punct(p) if matches!(p.as_char(), '=' | ':')))
+    {
+        return Vec::new();
+    }
     let signature: TokenStream = tokens[(at + 2).min(tokens.len())..]
         .iter()
         .take_while(|token| match token {
@@ -397,6 +431,8 @@ pub fn references(tokens: TokenStream) -> Vec<Ref> {
         while i < flat.len() {
             match text(i) {
                 "<" => depth += 1,
+                // The arrow of `fn() -> T` doesn't close one.
+                ">" if text(i - 1) == "-" => {}
                 ">" => {
                     depth -= 1;
                     if depth == 0 {
@@ -1355,13 +1391,13 @@ impl Tensor {
 
 trait Shaped { fn dims(&self) -> Vec<usize>; }
 
-mod inner { pub fn deep() {} }
+mod inner { use super::Mlp; use self::below::X; pub fn deep() {} mod below {} }
 
 lazy_static! { static ref TABLE: u8 = 1; }
 candle::bail!("x");
 
 #[cfg(test)]
-mod tests { fn helper() {} }
+mod tests { use super::*; fn helper() {} }
 "#;
         let Nodes { items, imports } = nodes(source).unwrap();
         let imported: Vec<(String, Option<&str>)> = imports
@@ -1377,6 +1413,10 @@ mod tests { fn helper() {} }
                 ("candle_nn::linear".to_string(), Some("lin")),
                 ("super".to_string(), None),
                 ("crate::models".to_string(), Some("m")),
+                // An inline module's, as the file would write them; a test
+                // module's are left out.
+                ("self::Mlp".to_string(), Some("Mlp")),
+                ("self::inner::below::X".to_string(), Some("X")),
             ]
         );
         let shown: Vec<String> = items
@@ -1437,10 +1477,17 @@ mod tests { fn helper() {} }
         // declare.
         let device = nodes(
             "enum Device { Cpu, Cuda(CudaDevice), Metal { dev: MetalDevice } }\n\
-             trait Run { fn run(&self); fn twice(&self) { self.run() } }",
+             trait Run { fn run(&self); fn twice(&self) { self.run() } }\n\
+             type Op = fn(&Tensor) -> Shape;\n\
+             const ID: fn(u8) -> Shape = id;\n\
+             fn each(xs: Xs) { xs.map::<fn(&Tensor) -> Result<Tensor>>(g); }",
         )
         .unwrap()
         .items;
+        // Only a function has a signature, not a type of a function.
+        assert!(device[3..5].iter().all(|n| n.signature.is_empty()));
+        // A turbofish ends at its last `>`, not an arrow's.
+        assert_eq!(device[5].refs, [p("Xs"), Ref::Method("map".into())]);
         assert_eq!(device[0].refs, [p("CudaDevice"), p("MetalDevice")]);
         let declares: Vec<(&str, bool)> = device
             .iter()
@@ -1448,7 +1495,14 @@ mod tests { fn helper() {} }
             .collect();
         assert_eq!(
             declares,
-            [("Device", true), ("Run::run", true), ("Run::twice", false)]
+            [
+                ("Device", true),
+                ("Run::run", true),
+                ("Run::twice", false),
+                ("Op", true),
+                ("ID", false),
+                ("each", false)
+            ]
         );
         // What a function's signature names, for what its callers' values
         // can be.

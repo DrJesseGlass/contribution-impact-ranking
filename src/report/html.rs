@@ -2134,14 +2134,22 @@ fn glossary(out: &mut String, report: &Report) {
                  ~N it edits. Shared files, which other code depends on, are in no end point. Its \
                  blast radius is, of each kind's end points, those it edits and those whose code \
                  uses code it edits, directly or through other code: a change to \
-                 Tensor::matmul reaches every model that multiplies. The uses come \
-                 from a graph of the {} items of the code at the revision, each with the items \
-                 its code names: a path names what its file imports or defines, and a method \
-                 call the methods of that name of the types the item names, or the signatures of \
-                 the code it calls name. It is approximate: a call through a value whose type \
-                 none of those says is missed, every method of a name such a type has counts as \
-                 called, and every path counts, whatever the config.",
-                report.graph.items
+                 Tensor::matmul reaches every model that multiplies. {}",
+                match &report.graph.error {
+                    Some(_) => "The code graph wasn't built for this report, so it reaches \
+                                none through code."
+                        .to_string(),
+                    None => format!(
+                        "The uses come from a graph of the {} items of the code at the \
+                         revision, each with the items its code names: a path names what its \
+                         file imports or defines, and a method call the methods of that name of \
+                         the types the item names, or the signatures of the code it calls name. \
+                         It is approximate: a call through a value whose type none of those says \
+                         is missed, every method of a name such a type has counts as called, and \
+                         every path counts, whatever the config.",
+                        report.graph.items
+                    ),
+                }
             ),
         ),
         (
