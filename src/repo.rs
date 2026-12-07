@@ -103,8 +103,9 @@ pub fn branch_name(repo: &Path, spec: &str) -> Result<Option<String>> {
     let out = match spec {
         "HEAD" => run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?,
         _ => {
+            // An exact ref: `topic~1` resolves, but isn't a branch.
             let full = format!("refs/heads/{spec}");
-            let out = run(repo, &["rev-parse", "--verify", "--quiet", &full])?;
+            let out = run(repo, &["show-ref", "--verify", "--quiet", &full])?;
             return Ok(out.status.success().then(|| spec.to_string()));
         }
     };
@@ -433,6 +434,25 @@ impl WorkClone {
             commits,
             files,
         }))
+    }
+
+    /// Whether `ancestor` is `head` or one of its ancestors. False when the
+    /// work clone lacks either.
+    pub fn is_ancestor(&self, ancestor: &str, head: &str) -> Result<bool> {
+        let mut args: Vec<&str> = PINNED.to_vec();
+        args.extend(["merge-base", "--is-ancestor", ancestor, head]);
+        let out = run(&self.path, &args)?;
+        Ok(out.status.success())
+    }
+
+    /// Whether `a` and `b` share a commit `rev` lacks: one is the other
+    /// with commits added, or both are another with some changed. False
+    /// when the work clone lacks either.
+    pub fn share_work(&self, a: &str, b: &str, rev: &str) -> Result<bool> {
+        let Ok(Some(base)) = self.merge_base(a, b) else {
+            return Ok(false);
+        };
+        Ok(!self.is_ancestor(&base, rev)?)
     }
 
     /// The merge base of `rev` and `head`, or `None` if they share no
@@ -1760,6 +1780,18 @@ pub fn gone() {}
             [("Add c", "Fixes #12.\nSecond line."), ("Move b", "")]
         );
         assert_eq!(branch.commits[1].sha, head);
+        assert!(work.is_ancestor(&branch.commits[0].sha, &head).unwrap());
+        assert!(work.is_ancestor(&head, &head).unwrap());
+        assert!(!work.is_ancestor(&head, &main).unwrap());
+        let absent = "0000000000000000000000000000000000000000";
+        assert!(!work.is_ancestor(absent, &head).unwrap());
+        // The branch's two commits share work; each with main doesn't.
+        assert!(
+            work.share_work(&branch.commits[0].sha, &head, &main)
+                .unwrap()
+        );
+        assert!(!work.share_work(&main, &head, &main).unwrap());
+        assert!(!work.share_work(absent, &head, &main).unwrap());
         let files: Vec<(&str, FileStatus, u64, u64)> = branch
             .files
             .iter()
@@ -1781,6 +1813,7 @@ pub fn gone() {}
             Some("topic")
         );
         assert_eq!(branch_name(&root, &head).unwrap(), None);
+        assert_eq!(branch_name(&root, "topic~1").unwrap(), None);
         git(&root, &["checkout", "-q", "--detach", &head]);
         assert_eq!(branch_name(&root, "HEAD").unwrap(), None);
         // None for a head that shares no history.

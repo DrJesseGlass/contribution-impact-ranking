@@ -2,13 +2,16 @@
 //! the report can say where it would go and what open work it relates to.
 //! It is reported as change #0, a number no pull request has.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use regex::Regex;
 
 use crate::model::{Change, Commit, Item, ItemKind, ItemRef, ItemState};
-use crate::repo::Branch;
+use crate::relations;
+use crate::repo::{self, Branch, WorkClone};
 
 /// The number a branch is reported as.
 pub const NUMBER: u64 = 0;
@@ -21,6 +24,160 @@ pub const NUMBER: u64 = 0;
 pub struct Proposal {
     pub title: Option<String>,
     pub body: Option<String>,
+}
+
+/// A branch to check as the pull request it would open.
+#[derive(Debug, Clone, Default)]
+pub struct Proposing {
+    /// A branch or commit of the local clone; HEAD by default.
+    pub head: Option<String>,
+    /// An open pull request to leave out, as if it weren't opened yet. Its
+    /// head is the branch unless `head` says otherwise, and its title and
+    /// body aren't used: what its author had before writing them.
+    pub instead_of: Option<u64>,
+    pub proposal: Proposal,
+}
+
+/// What a branch is compared with.
+pub struct Base<'a> {
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// The revision, as given.
+    pub rev: &'a str,
+    /// Its commit, in the work clone.
+    pub commit: &'a str,
+}
+
+/// Adds the branch `proposing` names, in the local clone at `clone`, to
+/// `items` as the open pull request it would be, opened at `now`, and says
+/// which change to ask about: [`NUMBER`] with the branch, or an open pull
+/// request.
+///
+/// A branch whose head is an open pull request's is that pull request,
+/// unless a title or body is given for it. A pull request's own branch at
+/// another head (its name, and a commit in common the revision lacks: with
+/// commits added, behind, or amended) is that pull request as it will be,
+/// and so is one given a title or body: it is checked in the pull
+/// request's place, with its title, body and age unless given, so that its
+/// own pull request isn't other work. Any other branch is new.
+pub fn propose(
+    work: &WorkClone,
+    clone: &Path,
+    base: &Base,
+    items: &mut Vec<Item>,
+    proposing: &Proposing,
+    now: Timestamp,
+) -> Result<(u64, Option<relations::Branch>)> {
+    let open = |item: &Item| item.kind == ItemKind::Change && item.state == ItemState::Open;
+    let given = proposing.proposal.title.is_some() || proposing.proposal.body.is_some();
+    // As given, its commit, the local branch it is, and the open pull
+    // request it is checked in place of.
+    let (name, head, branch_name, replaced) = match proposing.instead_of {
+        Some(number) => {
+            let Some(at) = items.iter().position(|i| open(i) && i.number == number) else {
+                bail!("#{number} is not an open pull request in the snapshot");
+            };
+            let item = items.remove(at);
+            let head = match &proposing.head {
+                Some(head) => repo::resolve_commit(clone, head)?,
+                None => {
+                    let recorded = recorded(&item).to_string();
+                    match work.present(&[recorded.as_str()])?.contains(&recorded) {
+                        true => recorded,
+                        false => work
+                            .commit_of(&format!("refs/pull/{number}"))?
+                            .with_context(|| {
+                                format!(
+                                    "#{number}'s head isn't in {}; `report` fetches it",
+                                    work.path().display()
+                                )
+                            })?,
+                    }
+                }
+            };
+            // Titled as GitHub titles it, from its branch's name.
+            let branch_name = item.change.as_ref().map(|c| c.head_ref.clone());
+            (format!("#{number}'s head"), head, branch_name, Some(item))
+        }
+        None => {
+            let spec = proposing.head.clone().unwrap_or_else(|| "HEAD".into());
+            let head = repo::resolve_commit(clone, &spec)?;
+            let branch_name = repo::branch_name(clone, &spec)?;
+            let name = branch_name.clone().unwrap_or(spec);
+            let at_head = items.iter().position(|i| open(i) && recorded(i) == head);
+            let its_own = || {
+                items.iter().position(|i| {
+                    open(i)
+                        && i.change.as_ref().map(|c| &c.head_ref) == branch_name.as_ref()
+                        && work
+                            .share_work(recorded(i), &head, base.commit)
+                            .unwrap_or(false)
+                })
+            };
+            match at_head {
+                Some(at) if !given => {
+                    eprintln!("{name} is the head of #{}", items[at].number);
+                    return Ok((items[at].number, None));
+                }
+                Some(at) => {
+                    let item = items.remove(at);
+                    (name, head, branch_name, Some(item))
+                }
+                None => match its_own() {
+                    Some(at) => {
+                        let item = items.remove(at);
+                        eprintln!(
+                            "{name} is #{}'s branch at another head: checked in its place",
+                            item.number
+                        );
+                        (name, head, branch_name, Some(item))
+                    }
+                    None => (name, head, branch_name, None),
+                },
+            }
+        }
+    };
+    // The work clone has every commit on a ref of the local clone.
+    if work.commit_of(&head)?.is_none() {
+        bail!(
+            "{name} ({head}) is on no branch or tag of {}",
+            clone.display()
+        );
+    }
+    let Some(branch) = work.branch(&head, base.commit)? else {
+        bail!("{name} shares no history with {}", base.rev);
+    };
+    if branch.commits.is_empty() {
+        bail!("{name} has no commits that {} lacks", base.rev);
+    }
+    // In a pull request's place, it was opened when that was, and has its
+    // title and body unless they are what is checked.
+    let mut proposal = proposing.proposal.clone();
+    let mut at = now;
+    if let Some(item) = &replaced {
+        at = item.created_at;
+        if proposing.instead_of.is_none() {
+            proposal.title.get_or_insert_with(|| item.title.clone());
+            proposal.body.get_or_insert_with(|| item.body.clone());
+        }
+    }
+    let commits = branch.commits.len();
+    items.push(self::item(
+        base.repo,
+        base.rev,
+        &name,
+        branch_name.as_deref(),
+        &branch,
+        &proposal,
+        at,
+    ));
+    let branch = relations::Branch {
+        name,
+        head,
+        commits,
+        in_place_of: replaced.map(|item| item.number),
+    };
+    Ok((NUMBER, Some(branch)))
 }
 
 /// `branch`, with at least one commit, as an open pull request of `repo`
@@ -141,6 +298,11 @@ fn closes(body: &str, repo: &str) -> Vec<ItemRef> {
     found
 }
 
+/// The head a pull request's snapshot records.
+fn recorded(item: &Item) -> &str {
+    item.change.as_ref().map_or("", |c| c.head_sha.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +408,147 @@ mod tests {
         let mut one = branch();
         one.commits.truncate(1);
         assert_eq!(named(&one, "vulkan"), "Add the Vulkan backend");
+    }
+
+    #[test]
+    fn a_pull_requests_own_branch_is_checked_in_its_place() {
+        use crate::repo::testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("clone");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.rs", "fn a() {}\n");
+        let main = commit(&root, "base");
+        // #42 is `topic` at its second commit; a third is local.
+        git(&root, &["checkout", "-q", "-b", "topic"]);
+        write(&root, "b.rs", "fn b() {}\n");
+        let one = commit(&root, "one");
+        write(&root, "c.rs", "fn c() {}\n");
+        let two = commit(&root, "two");
+        // `other` builds on #42's head: work stacked on it.
+        git(&root, &["checkout", "-q", "-b", "other"]);
+        write(&root, "d.rs", "fn d() {}\n");
+        commit(&root, "four");
+        git(&root, &["checkout", "-q", "topic"]);
+        write(&root, "e.rs", "fn e() {}\n");
+        commit(&root, "three");
+        // A branch behind its pull request, one amended since it was
+        // pushed, and one that shares only a name with its pull request.
+        git(&root, &["checkout", "-q", "-b", "behind", &one]);
+        git(&root, &["checkout", "-q", "-b", "amended", &one]);
+        write(&root, "c.rs", "fn c2() {}\n");
+        commit(&root, "two, amended");
+        git(&root, &["checkout", "-q", "-b", "fresh", &main]);
+        write(&root, "f.rs", "fn f() {}\n");
+        commit(&root, "fresh");
+        git(&root, &["checkout", "-q", "topic"]);
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let opened = Timestamp::from_second(1_700_000_000).unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        // Each pull request is at `two`, on a branch of its own name.
+        let pr_of = |number: u64, branch_name: &str| {
+            let branch = work.branch(&two, &main).unwrap().unwrap();
+            let none = Proposal::default();
+            let name = Some(branch_name);
+            let mut pr = item("o/n", "main", "", name, &branch, &none, opened);
+            pr.number = number;
+            pr.title = "Add b and c".into();
+            pr.body = "Fixes #7".into();
+            pr
+        };
+        let pr = pr_of(42, "topic");
+        let base = Base {
+            repo: "o/n",
+            rev: "main",
+            commit: &main,
+        };
+        let check = |proposing: Proposing| {
+            let mut items = vec![pr.clone()];
+            let (number, branch) =
+                propose(&work, &root, &base, &mut items, &proposing, now).unwrap();
+            (number, branch, items)
+        };
+        let ours = |items: &[Item]| items.iter().find(|i| i.number == NUMBER).cloned();
+
+        // Its branch with a commit on top: #42 as it will be, in its place.
+        let (number, branch, items) = check(Proposing::default());
+        assert_eq!(number, NUMBER);
+        let branch = branch.unwrap();
+        assert_eq!(
+            (branch.name.as_str(), branch.in_place_of),
+            ("topic", Some(42))
+        );
+        assert_eq!(branch.commits, 3);
+        assert!(items.iter().all(|i| i.number != 42));
+        let checked = ours(&items).unwrap();
+        assert_eq!(
+            (checked.title.as_str(), checked.body.as_str()),
+            ("Add b and c", "Fixes #7")
+        );
+        assert_eq!(checked.created_at, opened);
+
+        // Its head is #42 itself, unless it is given a new title or body.
+        let at = |head: &str, title: Option<&str>| Proposing {
+            head: Some(head.to_string()),
+            proposal: Proposal {
+                title: title.map(String::from),
+                body: None,
+            },
+            ..Proposing::default()
+        };
+        let (number, branch, items) = check(at(&two, None));
+        assert_eq!((number, branch.is_none(), items.len()), (42, true, 1));
+        let (number, branch, items) = check(at(&two, Some("Add b, c")));
+        assert_eq!((number, branch.unwrap().in_place_of), (NUMBER, Some(42)));
+        let checked = ours(&items).unwrap();
+        assert_eq!(
+            (checked.title.as_str(), checked.body.as_str()),
+            ("Add b, c", "Fixes #7")
+        );
+
+        // Work on top of it under another name is new, and stacked on it.
+        let (number, branch, items) = check(at("other", None));
+        assert_eq!((number, branch.unwrap().in_place_of), (NUMBER, None));
+        assert!(items.iter().any(|i| i.number == 42));
+        assert_eq!(ours(&items).unwrap().created_at, now);
+
+        // In place of #42 as if it weren't open: its head, with neither its
+        // title nor its body, titled from its branch as GitHub would, and
+        // opened when it was.
+        let (number, branch, items) = check(Proposing {
+            instead_of: Some(42),
+            ..Proposing::default()
+        });
+        assert_eq!((number, branch.unwrap().in_place_of), (NUMBER, Some(42)));
+        let checked = ours(&items).unwrap();
+        assert_eq!(
+            (checked.title.as_str(), checked.body.as_str()),
+            ("Topic", "")
+        );
+        assert_eq!(checked.change.unwrap().head_sha, two);
+        assert_eq!(checked.created_at, opened);
+
+        // Behind its pull request, or amended since: its own still. By
+        // name alone, not.
+        let prs = [
+            pr_of(43, "behind"),
+            pr_of(44, "amended"),
+            pr_of(45, "fresh"),
+        ];
+        for (head, own) in [("behind", Some(43)), ("amended", Some(44)), ("fresh", None)] {
+            let mut items = prs.to_vec();
+            let (number, branch) =
+                propose(&work, &root, &base, &mut items, &at(head, None), now).unwrap();
+            let in_place_of = branch.unwrap().in_place_of;
+            assert_eq!((head, number, in_place_of), (head, NUMBER, own));
+            // Its own is replaced; any other is kept.
+            let numbers: Vec<u64> = items.iter().map(|i| i.number).collect();
+            let kept: Vec<u64> = [43, 44, 45]
+                .into_iter()
+                .filter(|n| Some(*n) != own)
+                .collect();
+            assert_eq!(numbers, [kept, vec![NUMBER]].concat(), "{head}");
+        }
     }
 
     #[test]

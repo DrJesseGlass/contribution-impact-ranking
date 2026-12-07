@@ -2504,6 +2504,34 @@ fn relations_say_how_each_pair_of_open_changes_relates() {
     };
     assert_eq!(name, "minijinja");
     assert!(manifests.contains(&"candle-examples/Cargo.toml".to_string()));
+    // One relation per dependency, though a change takes it to one
+    // version in one manifest and another in the next.
+    let (split, _) = built_editing(&[], &candle_config(), |_, git| {
+        let facts = git.facts.iter_mut().find(|f| f.number == 4137).unwrap();
+        let file = facts
+            .files
+            .iter_mut()
+            .find(|f| f.path == "candle-wasm-examples/chat-template/Cargo.toml")
+            .unwrap();
+        file.bumps[0].to = "4".into();
+    });
+    assert_eq!(split.change(4137).unwrap().bumps.len(), 2);
+    let bumps: Vec<Relation> = Relations::new(&split)
+        .between(4036, 4137)
+        .iter()
+        .filter(|r| r.kind() == "bump-same-dependency")
+        .cloned()
+        .collect();
+    assert_eq!(
+        bumps,
+        [Relation::BumpSameDependency {
+            name: "minijinja".into(),
+            manifests: vec![
+                "candle-examples/Cargo.toml".into(),
+                "candle-wasm-examples/chat-template/Cargo.toml".into()
+            ]
+        }]
+    );
     assert!(relations.between(3668, 3612).is_empty());
     // Each relation is seen from both sides.
     for change in &report.changes {
@@ -2654,6 +2682,7 @@ fn a_branch_relates_to_open_work_as_the_pull_request_it_would_open() {
         name: "topic".into(),
         head: "abc".into(),
         commits: 1,
+        in_place_of: None,
     };
     let related = Related::new(&bare, &relations, &[proposed::NUMBER], Some(&named));
     let text = report::related_text(&related, &bare);

@@ -87,7 +87,8 @@ branch touches: run in a clone with the branch checked out, it checks it as
 the pull request it would open, and lists the open PRs it is stacked on,
 duplicates, conflicts with, fixes the same issues as, or changes the same
 items as, each with the evidence, and where the report would place it.
-`--json` is for agents:
+On a branch that is already a pull request, with new commits, it checks
+the branch in that pull request's place. `--json` is for agents:
 
 ```sh
 cargo run --release -- related --target targets/huggingface-candle.toml \

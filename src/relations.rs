@@ -132,18 +132,22 @@ impl Relations {
                 },
             );
         }
-        // By dependency, each change that bumps it and where.
-        let mut bumps: BTreeMap<&str, Vec<(u64, BTreeSet<&str>)>> = BTreeMap::new();
+        // By dependency, each change that bumps it and where: in every
+        // manifest, though a change may take it to one version here and
+        // another there.
+        let mut bumps: BTreeMap<&str, BTreeMap<u64, BTreeSet<&str>>> = BTreeMap::new();
         for change in &report.changes {
             for bump in &change.bumps {
-                let manifests = bump.manifests.iter().map(String::as_str).collect();
                 bumps
                     .entry(bump.name.as_str())
                     .or_default()
-                    .push((change.number, manifests));
+                    .entry(change.number)
+                    .or_default()
+                    .extend(bump.manifests.iter().map(String::as_str));
             }
         }
         for (name, changes) in bumps {
+            let changes: Vec<(u64, BTreeSet<&str>)> = changes.into_iter().collect();
             for (i, (a, in_a)) in changes.iter().enumerate() {
                 for (b, in_b) in &changes[i + 1..] {
                     let manifests = in_a.intersection(in_b).map(|m| m.to_string()).collect();
@@ -218,6 +222,10 @@ pub struct Branch {
     pub name: String,
     pub head: String,
     pub commits: usize,
+    /// The open pull request it is checked in place of: one it is the
+    /// branch of, with commits on top, or the one `--instead-of` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_place_of: Option<u64>,
 }
 
 /// A change asked about.

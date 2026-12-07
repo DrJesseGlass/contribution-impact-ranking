@@ -34,8 +34,12 @@ fn describe_asked(out: &mut String, related: &Related, report: &Report, asked: &
             line(
                 0,
                 &format!(
-                    "{} as a pull request against {} ({}), {} commit{}: {}",
+                    "{}{} as a pull request against {} ({}), {} commit{}: {}",
                     branch.name,
+                    match branch.in_place_of {
+                        Some(n) => format!(", in place of #{n},"),
+                        None => String::new(),
+                    },
                     related.rev,
                     report.short_commit(),
                     branch.commits,

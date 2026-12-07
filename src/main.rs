@@ -11,10 +11,10 @@ use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local;
-use contribution_impact_ranking::model::{Item, ItemKind, ItemState};
+use contribution_impact_ranking::model::{Item, ItemKind};
 use contribution_impact_ranking::order::Lane;
 use contribution_impact_ranking::project::{self, BoardRef, Sync};
-use contribution_impact_ranking::proposed::{self, Proposal};
+use contribution_impact_ranking::proposed::{self, Base, Proposal, Proposing};
 use contribution_impact_ranking::relations::{self, Related, Relations};
 use contribution_impact_ranking::repeats;
 use contribution_impact_ranking::repo::{self, WorkClone};
@@ -422,8 +422,19 @@ fn build_report(
     }
     let (asked, branch) = match proposing {
         Some(proposing) => {
-            let (number, branch) =
-                propose(&work, repo_path, rev, &commit, &repo, &mut items, proposing)?;
+            let base = Base {
+                repo: &repo,
+                rev,
+                commit: &commit,
+            };
+            let (number, branch) = proposed::propose(
+                &work,
+                repo_path,
+                &base,
+                &mut items,
+                proposing,
+                Timestamp::now(),
+            )?;
             (Some(number), branch)
         }
         None => (None, None),
@@ -494,104 +505,6 @@ struct Built {
     asked: Option<u64>,
     /// The branch, if it is #0.
     branch: Option<relations::Branch>,
-}
-
-/// A branch to report as the pull request it would open.
-#[derive(Default)]
-struct Proposing {
-    /// A branch or commit of the local clone; HEAD by default.
-    head: Option<String>,
-    /// An open pull request to leave out, as if it weren't opened yet. Its
-    /// head is the branch, unless `head` says otherwise.
-    instead_of: Option<u64>,
-    proposal: Proposal,
-}
-
-/// Adds the branch `proposing` names to `items` as the open pull request it
-/// would be, compared with `commit` (`rev`), and says which change it is:
-/// [`proposed::NUMBER`] with the branch, or the open pull request whose
-/// head it already is.
-fn propose(
-    work: &WorkClone,
-    repo_path: &Path,
-    rev: &str,
-    commit: &str,
-    repo: &str,
-    items: &mut Vec<Item>,
-    proposing: &Proposing,
-) -> Result<(u64, Option<relations::Branch>)> {
-    let open = |item: &Item| item.kind == ItemKind::Change && item.state == ItemState::Open;
-    // As given, its commit, and the local branch it is, whose name titles a
-    // pull request of several commits.
-    let (name, head, branch_name) = match proposing.instead_of {
-        Some(number) => {
-            let Some(at) = items.iter().position(|i| open(i) && i.number == number) else {
-                bail!("#{number} is not an open pull request in the snapshot");
-            };
-            let item = items.remove(at);
-            let head = match &proposing.head {
-                Some(head) => repo::resolve_commit(repo_path, head)?,
-                None => {
-                    let recorded = item.change.map(|c| c.head_sha).unwrap_or_default();
-                    match work.present(&[recorded.as_str()])?.contains(&recorded) {
-                        true => recorded,
-                        false => work
-                            .commit_of(&format!("refs/pull/{number}"))?
-                            .with_context(|| {
-                                format!(
-                                    "#{number}'s head isn't in {}; `report` fetches it",
-                                    work.path().display()
-                                )
-                            })?,
-                    }
-                }
-            };
-            (format!("#{number}'s head"), head, None)
-        }
-        None => {
-            let spec = proposing.head.clone().unwrap_or_else(|| "HEAD".into());
-            let head = repo::resolve_commit(repo_path, &spec)?;
-            let branch_name = repo::branch_name(repo_path, &spec)?;
-            let name = branch_name.clone().unwrap_or(spec);
-            let already = items.iter().find(|item| {
-                open(item) && item.change.as_ref().is_some_and(|c| c.head_sha == head)
-            });
-            if let Some(item) = already {
-                eprintln!("{name} is the head of #{}", item.number);
-                return Ok((item.number, None));
-            }
-            (name, head, branch_name)
-        }
-    };
-    // The work clone has every commit on a ref of the local clone.
-    if work.commit_of(&head)?.is_none() {
-        bail!(
-            "{name} ({head}) is on no branch or tag of {}",
-            repo_path.display()
-        );
-    }
-    let Some(branch) = work.branch(&head, commit)? else {
-        bail!("{name} shares no history with {rev}");
-    };
-    if branch.commits.is_empty() {
-        bail!("{name} has no commits that {rev} lacks");
-    }
-    let commits = branch.commits.len();
-    items.push(proposed::item(
-        repo,
-        rev,
-        &name,
-        branch_name.as_deref(),
-        &branch,
-        &proposing.proposal,
-        Timestamp::now(),
-    ));
-    let branch = relations::Branch {
-        name,
-        head,
-        commits,
-    };
-    Ok((proposed::NUMBER, Some(branch)))
 }
 
 fn related(
