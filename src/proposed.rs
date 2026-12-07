@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use regex::Regex;
 
+use crate::local;
 use crate::model::{Change, Commit, Item, ItemKind, ItemRef, ItemState};
 use crate::relations;
 use crate::repo::{self, Branch, WorkClone};
@@ -46,6 +47,8 @@ pub struct Base<'a> {
     pub rev: &'a str,
     /// Its commit, in the work clone.
     pub commit: &'a str,
+    /// Where pull requests' heads are fetched from.
+    pub url: &'a str,
 }
 
 /// Adds the branch `proposing` names, in the local clone at `clone`, to
@@ -59,7 +62,14 @@ pub struct Base<'a> {
 /// commits added, behind, or amended) is that pull request as it will be,
 /// and so is one given a title or body: it is checked in the pull
 /// request's place, with its title, body and age unless given, so that its
-/// own pull request isn't other work. Any other branch is new.
+/// own pull request isn't other work. Any other branch is new. In a pull
+/// request's place, it is that pull request but for its commits: its
+/// author, labels, votes and draft state, and the issues it closes unless
+/// given a body. In place of one `--instead-of` names, it is none of that:
+/// the pull request before it was opened.
+///
+/// The heads of the pull requests it may be checked in place of are
+/// fetched first, if the work clone lacks them.
 pub fn propose(
     work: &WorkClone,
     clone: &Path,
@@ -78,6 +88,7 @@ pub fn propose(
                 bail!("#{number} is not an open pull request in the snapshot");
             };
             let item = items.remove(at);
+            fetch_heads(work, base.url, &[&item]);
             let head = match &proposing.head {
                 Some(head) => repo::resolve_commit(clone, head)?,
                 None => {
@@ -88,7 +99,7 @@ pub fn propose(
                             .commit_of(&format!("refs/pull/{number}"))?
                             .with_context(|| {
                                 format!(
-                                    "#{number}'s head isn't in {}; `report` fetches it",
+                                    "#{number}'s head isn't in {}, nor could it be fetched",
                                     work.path().display()
                                 )
                             })?,
@@ -105,10 +116,14 @@ pub fn propose(
             let branch_name = repo::branch_name(clone, &spec)?;
             let name = branch_name.clone().unwrap_or(spec);
             let at_head = items.iter().position(|i| open(i) && recorded(i) == head);
+            let named = |i: &Item| {
+                open(i) && i.change.as_ref().map(|c| &c.head_ref) == branch_name.as_ref()
+            };
             let its_own = || {
+                let candidates: Vec<&Item> = items.iter().filter(|i| named(i)).collect();
+                fetch_heads(work, base.url, &candidates);
                 items.iter().position(|i| {
-                    open(i)
-                        && i.change.as_ref().map(|c| &c.head_ref) == branch_name.as_ref()
+                    named(i)
                         && work
                             .share_work(recorded(i), &head, base.commit)
                             .unwrap_or(false)
@@ -162,7 +177,7 @@ pub fn propose(
         }
     }
     let commits = branch.commits.len();
-    items.push(self::item(
+    let mut checked = self::item(
         base.repo,
         base.rev,
         &name,
@@ -170,7 +185,12 @@ pub fn propose(
         &branch,
         &proposal,
         at,
-    ));
+    );
+    if let (Some(pr), None) = (&replaced, proposing.instead_of) {
+        let body_given = proposing.proposal.body.is_some();
+        as_pull_request(&mut checked, pr, body_given, now);
+    }
+    items.push(checked);
     let branch = relations::Branch {
         name,
         head,
@@ -178,6 +198,61 @@ pub fn propose(
         in_place_of: replaced.map(|item| item.number),
     };
     Ok((NUMBER, Some(branch)))
+}
+
+/// `checked`, a pull request's branch checked in its place, as that pull
+/// request, updated at `now`: what the branch doesn't change is the pull
+/// request's, and the issues GitHub links it to (some by hand, not by its
+/// body) unless it is given a body.
+fn as_pull_request(checked: &mut Item, pr: &Item, body_given: bool, now: Timestamp) {
+    checked.url = pr.url.clone();
+    checked.author = pr.author.clone();
+    checked.labels = pr.labels.clone();
+    checked.thumbs_up = pr.thumbs_up;
+    checked.comment_count = pr.comment_count;
+    checked.updated_at = now;
+    if let (Some(change), Some(of_pr)) = (checked.change.as_mut(), pr.change.as_ref()) {
+        change.draft = of_pr.draft;
+        change.head_repo = of_pr.head_repo.clone();
+        if !body_given {
+            change.closes = of_pr.closes.clone();
+        }
+    }
+}
+
+/// Fetches the recorded heads of `prs` that the work clone lacks, as the
+/// report would. One that can't be fetched is left out: a warning says why.
+fn fetch_heads(work: &WorkClone, url: &str, prs: &[&Item]) {
+    let heads: Vec<&str> = prs.iter().map(|item| recorded(item)).collect();
+    let present = match work.present(&heads) {
+        Ok(present) => present,
+        Err(error) => return eprintln!("warning: {error:#}"),
+    };
+    let wanted: Vec<(String, String)> = prs
+        .iter()
+        .filter(|item| !present.contains(recorded(item)))
+        .map(|item| {
+            (
+                format!("refs/pull/{}/head", item.number),
+                local::head_ref(item.number),
+            )
+        })
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    eprintln!(
+        "fetching {} pull request heads into {}",
+        wanted.len(),
+        work.path().display()
+    );
+    let fetched = work.fetch(url, &wanted);
+    if let Some(error) = fetched.error {
+        eprintln!("warning: {error}");
+    }
+    for reference in fetched.failed {
+        eprintln!("warning: {reference} isn't on {url}");
+    }
 }
 
 /// `branch`, with at least one commit, as an open pull request of `repo`
@@ -442,6 +517,23 @@ mod tests {
         write(&root, "f.rs", "fn f() {}\n");
         commit(&root, "fresh");
         git(&root, &["checkout", "-q", "topic"]);
+        // #46's head is a commit on `two` that only the source has.
+        let source = dir.path().join("source");
+        git(
+            dir.path(),
+            &["clone", "-q", root.to_str().unwrap(), "source"],
+        );
+        git(&source, &["checkout", "-q", "-b", "pushed", &two]);
+        write(&source, "g.rs", "fn g() {}\n");
+        let pushed = commit(&source, "pushed");
+        git(&source, &["update-ref", "refs/pull/46/head", &pushed]);
+        // And #47's, another.
+        git(&source, &["checkout", "-q", "-b", "later", &two]);
+        write(&source, "h.rs", "fn h() {}\n");
+        let later = commit(&source, "later");
+        git(&source, &["update-ref", "refs/pull/47/head", &later]);
+        // Locally, `pushed` is behind it.
+        git(&root, &["branch", "-q", "pushed", &one]);
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         let opened = Timestamp::from_second(1_700_000_000).unwrap();
         let now = Timestamp::from_second(1_800_000_000).unwrap();
@@ -454,6 +546,19 @@ mod tests {
             pr.number = number;
             pr.title = "Add b and c".into();
             pr.body = "Fixes #7".into();
+            // GitHub's: #8 linked by hand.
+            pr.author = Some("author".into());
+            pr.labels = vec!["bug".into()];
+            pr.thumbs_up = 5;
+            pr.comment_count = 3;
+            let change = pr.change.as_mut().unwrap();
+            change.draft = true;
+            change.closes = [7, 8]
+                .map(|number| ItemRef {
+                    repo: "o/n".into(),
+                    number,
+                })
+                .to_vec();
             pr
         };
         let pr = pr_of(42, "topic");
@@ -461,6 +566,7 @@ mod tests {
             repo: "o/n",
             rev: "main",
             commit: &main,
+            url: source.to_str().unwrap(),
         };
         let check = |proposing: Proposing| {
             let mut items = vec![pr.clone()];
@@ -486,6 +592,17 @@ mod tests {
             ("Add b and c", "Fixes #7")
         );
         assert_eq!(checked.created_at, opened);
+        // But for its commits, it is #42: its votes, labels, draft state,
+        // and the issues it closes.
+        assert_eq!(checked.updated_at, now);
+        assert_eq!(checked.author.as_deref(), Some("author"));
+        assert_eq!((checked.thumbs_up, checked.comment_count), (5, 3));
+        assert_eq!(checked.labels, ["bug"]);
+        let change = checked.change.unwrap();
+        assert!(change.draft);
+        let closes = |change: &Change| change.closes.iter().map(|c| c.number).collect::<Vec<u64>>();
+        assert_eq!(closes(&change), [7, 8]);
+        assert_eq!(change.commit_count, 3);
 
         // Its head is #42 itself, unless it is given a new title or body.
         let at = |head: &str, title: Option<&str>| Proposing {
@@ -505,6 +622,19 @@ mod tests {
             (checked.title.as_str(), checked.body.as_str()),
             ("Add b, c", "Fixes #7")
         );
+        assert_eq!(closes(checked.change.as_ref().unwrap()), [7, 8]);
+        // A new body closes what it says.
+        let (_, _, items) = check(Proposing {
+            head: Some(two.clone()),
+            proposal: Proposal {
+                title: None,
+                body: Some("Fixes #12".into()),
+            },
+            ..Proposing::default()
+        });
+        let checked = ours(&items).unwrap();
+        assert_eq!(closes(checked.change.as_ref().unwrap()), [12]);
+        assert_eq!(checked.thumbs_up, 5);
 
         // Work on top of it under another name is new, and stacked on it.
         let (number, branch, items) = check(at("other", None));
@@ -525,17 +655,45 @@ mod tests {
             (checked.title.as_str(), checked.body.as_str()),
             ("Topic", "")
         );
-        assert_eq!(checked.change.unwrap().head_sha, two);
         assert_eq!(checked.created_at, opened);
+        // Nor what it had once opened: votes, labels, draft state, links.
+        assert_eq!((checked.author.as_ref(), checked.thumbs_up), (None, 0));
+        assert!(checked.labels.is_empty());
+        let change = checked.change.unwrap();
+        assert_eq!(change.head_sha, two);
+        assert!(!change.draft && change.closes.is_empty());
+
+        // In place of a pull request whose head is yet to be fetched.
+        let mut unfetched = pr_of(47, "elsewhere");
+        unfetched.change.as_mut().unwrap().head_sha = later.clone();
+        let mut items = vec![unfetched];
+        let instead_of = Proposing {
+            instead_of: Some(47),
+            ..Proposing::default()
+        };
+        propose(&work, &root, &base, &mut items, &instead_of, now).unwrap();
+        assert_eq!(ours(&items).unwrap().change.unwrap().head_sha, later);
 
         // Behind its pull request, or amended since: its own still. By
         // name alone, not.
+        // #46 is at a head the work clone lacks until it is fetched.
+        let mut fetched = pr_of(46, "pushed");
+        fetched.change.as_mut().unwrap().head_sha = pushed.clone();
+        assert!(work.commit_of(&pushed).unwrap().is_none());
         let prs = [
             pr_of(43, "behind"),
             pr_of(44, "amended"),
             pr_of(45, "fresh"),
+            fetched,
         ];
-        for (head, own) in [("behind", Some(43)), ("amended", Some(44)), ("fresh", None)] {
+        let all = [43, 44, 45, 46];
+        let cases = [
+            ("behind", Some(43)),
+            ("amended", Some(44)),
+            ("fresh", None),
+            ("pushed", Some(46)),
+        ];
+        for (head, own) in cases {
             let mut items = prs.to_vec();
             let (number, branch) =
                 propose(&work, &root, &base, &mut items, &at(head, None), now).unwrap();
@@ -543,10 +701,7 @@ mod tests {
             assert_eq!((head, number, in_place_of), (head, NUMBER, own));
             // Its own is replaced; any other is kept.
             let numbers: Vec<u64> = items.iter().map(|i| i.number).collect();
-            let kept: Vec<u64> = [43, 44, 45]
-                .into_iter()
-                .filter(|n| Some(*n) != own)
-                .collect();
+            let kept: Vec<u64> = all.into_iter().filter(|n| Some(*n) != own).collect();
             assert_eq!(numbers, [kept, vec![NUMBER]].concat(), "{head}");
         }
     }

@@ -420,12 +420,14 @@ fn build_report(
             repo_path.display()
         );
     }
+    let url = format!("https://github.com/{repo}");
     let (asked, branch) = match proposing {
         Some(proposing) => {
             let base = Base {
                 repo: &repo,
                 rev,
                 commit: &commit,
+                url: &url,
             };
             let (number, branch) = proposed::propose(
                 &work,
@@ -443,7 +445,7 @@ fn build_report(
         &work,
         &mut store,
         &repo,
-        &format!("https://github.com/{repo}"),
+        &url,
         &commit,
         &report::related(&items, numbers),
         |n| {

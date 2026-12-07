@@ -60,7 +60,7 @@ impl Gathered {
 }
 
 /// The local ref a change's head is fetched to.
-fn head_ref(number: u64) -> String {
+pub fn head_ref(number: u64) -> String {
     format!("refs/pull/{number}")
 }
 

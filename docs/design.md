@@ -560,8 +560,12 @@ several commits the branch's name, and the commit messages, where
 it will have. A branch whose head is already an open pull request's is that
 pull request. A pull request's own branch with commits on top of its head
 (the same name, and its head in the branch's history), or one given a new
-title or body, is checked in that pull request's place, with its title,
-body and age unless given, so its own pull request isn't other work to it.
+title or body, is checked in that pull request's place, so its own pull
+request isn't other work to it: it is that pull request but for its
+commits, with its title, body and age unless given, its author, labels,
+votes and draft state, and the issues GitHub links it to unless given a
+body. The heads of the pull requests it may be are fetched first, as the
+report would, if the work clone lacks them.
 A branch is no pull request, so its facts and merges aren't cached in the
 snapshot.
 
@@ -576,8 +580,9 @@ relates to, those it relates to most weightily first and then in review
 order, with its lane, place, votes and review time.
 
 `--instead-of N` checks #N's head as if #N weren't open yet: opened when
-#N was, titled from its branch as GitHub would, and without #N's title or
-body, what its author would have been told before writing them. That is
+#N was, titled from its branch as GitHub would, and without #N's title,
+body, votes, labels or links, what its author would have been told before
+opening it. That is
 how the command is measured on the backlog's duplicates.
 
 ## LLM use (optional, last)
