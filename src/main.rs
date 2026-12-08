@@ -451,7 +451,7 @@ fn build_report(
     proposing: Option<&Proposing>,
 ) -> Result<Built> {
     let config = Config::load(target)?;
-    let Repository { owner, name } = &config.repository;
+    let Repository { owner, name, .. } = &config.repository;
     let repo = format!("{owner}/{name}");
     let db = db.unwrap_or_else(|| default_db(&config.repository));
     if !db.exists() {
@@ -510,6 +510,7 @@ fn build_report(
         &repo,
         &url,
         &commit,
+        &config.repository.branch,
         &report::related(&items, numbers),
         |n| {
             eprintln!(
@@ -789,6 +790,7 @@ fn record_facts(
         &repo,
         &format!("https://github.com/{repo}"),
         &commit,
+        &config.repository.branch,
         &changes,
         |n| {
             eprintln!(
@@ -841,7 +843,7 @@ fn record_facts(
 
 fn snapshot(target: &Path, db: Option<PathBuf>, full: bool) -> Result<ExitCode> {
     let config = Config::load(target)?;
-    let Repository { owner, name } = &config.repository;
+    let Repository { owner, name, .. } = &config.repository;
     let repo = format!("{owner}/{name}");
     let db = db.unwrap_or_else(|| default_db(&config.repository));
     let mut store = Store::open(&db)?;
@@ -974,7 +976,7 @@ fn print_usage<T: github::Transport>(github: &GitHub<T>) {
 
 fn record_fixtures(target: &Path, out: &Path, numbers: Vec<u64>) -> Result<ExitCode> {
     let config = Config::load(target)?;
-    let Repository { owner, name } = &config.repository;
+    let Repository { owner, name, .. } = &config.repository;
     let numbers = Fixture::numbers_to_record(out, &format!("{owner}/{name}"), numbers)?;
 
     let github = GitHub::new(Http::new(github::token()?), owner, name);

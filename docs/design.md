@@ -655,7 +655,7 @@ settle.
 | `manifest` | Cargo manifests: the version each dependency is required at, in every dependency table, and the bumps between two manifests |
 | `items` | Rust items and their line spans, from `syn`: what each changed line belongs to; and each item's tokens, names replaced, for `repeats` |
 | `repeats` | Repeated code at the revision: families of items that are near-copies in different files, grouped by type, with the shared version where there is one; and what each open change does to it, the copies it adds and those it replaces |
-| `local` | Facts for a set of PRs: fetches the heads the work clone lacks, reads facts in parallel, caches them by head and revision |
+| `local` | Facts for a set of PRs: fetches the heads the work clone lacks, and the tip of each other branch PRs land on when its copy lacks a base the snapshot recorded; reads each PR's facts from the branch it lands on, in parallel, and caches them by head and the commit compared with |
 | `classify` | Types from the config's rules; L0 reach: which end points a PR's files fall in, and which of them it adds (with facts, also the end points renamed files leave); machines |
 | `topics` | Topics from the config's rules, for PRs and issues: tags people follow and filter the report by |
 | `codegraph` | Levels L1 and L2 at the revision: the crates from the manifests, each item and the items its code names; each change's blast radius, the end points reached from the items it edits, each with its way. L3 (SCIP) later |
@@ -664,7 +664,7 @@ settle.
 | `problems` | Issues that are one problem: they share a fix and a rare word in their titles |
 | `scores` | Each with its parts: votes, own and through `fixes`; effective size; the risk tier. Later value and coverage |
 | `order` | Lanes from the risk tier; review order within each lane: a score of votes, conflicts and copies replaced over review hours, bases first, clusters together |
-| `conflicts` | `git merge-tree` of each change onto the revision and of pairs that change a file in common, in a temporary object directory, cached in the snapshot |
+| `conflicts` | `git merge-tree` of each change onto the revision (or the branch it lands on) and of pairs that land on one branch and change a file in common, in a temporary object directory, cached in the snapshot |
 | `checks` | Principle checks per open change, each with its evidence: fixes a closed issue, duplicates an open change opened before it, adds an end point and edits others, copies existing code, too large for one review |
 | `report` | The report, built once: text for `analyze`; static HTML, CSV and JSON for `report` |
 | `project` | Projects v2 sync: each open PR of the report as an item on a board, with its fields; creates the fields the board lacks, adds and archives items, and writes only what changed |
@@ -702,7 +702,8 @@ into their own repo.
 
 The Candle config is
 [`targets/huggingface-candle.toml`](../targets/huggingface-candle.toml), and
-its comments document the schema: `[repository]`, `[endpoints.<kind>]` with
+its comments document the schema: `[repository]` with `owner`, `name` and
+`branch`, `[endpoints.<kind>]` with
 `paths` and `exclude`, `[[types.<name>]]` rules with `match`, `paths`,
 `files`, `adds`, `allow_edits` and `title`, `[[topics.<name>]]` rules with
 `kind`, `types`, `title`, `title_not`, `labels`, `authors` and `mentions`,
@@ -830,7 +831,7 @@ Plan:
 1. **Shared fixes first.** The next-targets research of 2026-12-05 found
    what any second target needs before its features, and Mathlib needs
    each: comparing a PR with its own base branch rather than always
-   `--rev`; a workflow with a page, history and board per target, not one
+   `--rev` (step 1, below); a workflow with a page, history and board per target, not one
    wired to Candle; and scale, as merges are cached by revision, so every
    pair is merged again each day, and the work clone copies the whole
    object store. Merges cached by heads and the work clone through git
@@ -926,6 +927,14 @@ Plan:
    an issue leaves the list once a branch fixes it.
 4. **Batteries** then needs only a new TOML file, as a Lean repository
    should after Mathlib.
+
+#### M4 steps
+
+Each step is one PR.
+
+| Step | Scope | Done when |
+|---|---|---|
+| 1 (done) | Base branches. A pull request is compared with the branch it lands on: the one it targets, or for one that targets the branch of another open pull request in the repository (a stack), the branch that one lands on. `[repository] branch` names the revision's branch (`main` unless given), on which most land, and they are compared with `--rev` as before. A branch other than that, such as a release line, has its tip fetched into the work clone's `refs/branches/`, only when the copy there lacks a base commit the snapshot recorded for a pull request that targets it, so a run with nothing new needs no network. A pull request that lands on it has as facts its own commits since their merge base with that tip, is merged onto that tip, and is compared, for conflicts, stacks, duplicates and overlaps, only with the pull requests that land there too: a backport holds the patches of the change it backports and fixes the same issue, but is neither stacked on it nor the same work. Its row says where it lands, and that it conflicts with that branch when it does; a merge plan leaves it out; a branch that can't be fetched is a warning, and its pull requests have no facts. Merges onto other branches aren't cached, as the cache keeps one revision's. Stacks named by base branch need no rule of their own while shared commits find them; ghstack's share no commits, and wait for PyTorch | Each pull request on another branch is compared with that branch and the pull requests on it alone, and a run with nothing new fetches nothing. Measured 2026-12-08 on tokenizers (140 open pull requests, with the research's draft config, not shipped): 20 target a branch other than `main`. 15 are stacks that land on `main`, each on the branch of an open pull request, and shared commits find all 18 stacks the names declare. 5 land elsewhere: #2741 and #2787 on `release/v0.23.3`, #2055 on `v0.23-release`, and #2622, with #2623 stacked on it, on `feat/cpp-bindings`, the branch of #2375, closed. Compared with `main`, all 5 conflicted with it, and #2622, #2741, #2787 and #2055 held 18, 19, 22 and 5 commits; compared with their branches, none conflicts with its branch, and they hold 1, 1, 4 and 2, as GitHub counts them. #2741 and #2787 now conflict, in `bpe/model.rs` and `bpe/serialization.rs`, and are no longer the same work by the release line's 18 commits; #2622 and #2623 are no longer the same work as #2814, the C bindings, by the modules both seemed to add; 19 overlaps across branches are gone. 29 places change, most by one; #2814, a draft that conflicts with `main`, followed #2622 at 47th of the standard lane as the first of their cluster, and is now 69th, last of the drafts. On Candle, whose 496 open pull requests all target `main`, the report is the same but for each row's `branch`, none. A report from cached facts takes 2.1 to 2.3 s on tokenizers, against main's 1.9 s, as the pull requests on other branches are merged again each run, and 6.3 to 6.7 s on Candle, against 6.6 to 7.1 s (three runs each, interleaved) |
 
 ### M5: Hugging Face and PyTorch
 

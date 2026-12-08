@@ -1043,6 +1043,7 @@
   function why(w) {
     switch (w.kind) {
       case 'draft': return 'a draft';
+      case 'other-branch': return 'lands on ' + w.branch;
       case 'conflicts-with-rev': return 'conflicts with the revision';
       case 'same-work': return 'the same work as #' + w.with;
       case 'conflicts': return 'conflicts with #' + w.with;

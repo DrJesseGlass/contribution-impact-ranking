@@ -80,7 +80,7 @@ fn describe_asked(out: &mut String, related: &Related, report: &Report, asked: &
             2,
             &format!(
                 "doesn't merge cleanly onto {}, so which open work it conflicts with isn't known",
-                related.rev
+                change.compared_with(related.rev)
             ),
         );
     }

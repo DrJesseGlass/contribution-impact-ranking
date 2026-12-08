@@ -12,6 +12,11 @@
 [repository]
 owner = "huggingface"
 name = "candle"
+# The branch `--rev` is, which pull requests merge into ("main" if not
+# given). A pull request that targets another branch, such as a release
+# line, is compared with that branch; one that targets another open pull
+# request's branch lands where that one does.
+branch = "main"
 
 # End points: the units blast radius is counted in. Each path a pattern
 # matches (a file or a directory) is one end point, and anything inside a

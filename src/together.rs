@@ -69,6 +69,8 @@ pub struct LeftOut {
 pub enum Why {
     /// A draft isn't ready to merge.
     Draft,
+    /// It lands on this branch, not the revision's.
+    OtherBranch { branch: String },
     /// It doesn't merge cleanly onto the revision.
     ConflictsWithRev,
     /// It looks like the same work as one to merge.
@@ -91,6 +93,7 @@ impl Why {
     pub fn describe(&self, link: &dyn Fn(u64) -> String, file: &dyn Fn(&str) -> String) -> String {
         match self {
             Why::Draft => "a draft".to_string(),
+            Why::OtherBranch { branch } => format!("lands on {branch}, not the revision"),
             Why::ConflictsWithRev => {
                 "conflicts with the revision, so needs a rebase first".to_string()
             }
@@ -272,6 +275,13 @@ fn choose(
             left_out.insert(n, why.clone());
         } else if change.draft {
             left_out.insert(n, Why::Draft);
+        } else if let Some(branch) = &change.branch {
+            left_out.insert(
+                n,
+                Why::OtherBranch {
+                    branch: branch.clone(),
+                },
+            );
         } else if change.conflicts_with_rev {
             left_out.insert(n, Why::ConflictsWithRev);
         } else {

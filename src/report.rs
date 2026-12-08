@@ -162,11 +162,15 @@ pub struct ChangeReport {
     pub ahead_of_ready: bool,
     /// What its place comes from: see [`order::score`].
     pub score: f64,
+    /// The branch it lands on, when it isn't the revision's: it targets
+    /// it, or a change that lands there. It is compared with that branch,
+    /// and with the changes that land on it too.
+    pub branch: Option<String>,
     /// The open changes it conflicts with: each merges cleanly onto the
     /// revision, as it does, but not together with it.
     pub conflicts: Vec<u64>,
-    /// It doesn't merge cleanly onto the revision, so its conflicts with
-    /// others aren't known.
+    /// It doesn't merge cleanly onto the revision, or onto the branch it
+    /// lands on, so its conflicts with others aren't known.
     pub conflicts_with_rev: bool,
     /// The copies of repeated code it replaces with a shared version, as
     /// [`crate::repeats::ChangeCopies::replaced`] counts them; which they
@@ -210,6 +214,11 @@ pub struct Bumped {
 }
 
 impl ChangeReport {
+    /// What it is compared with: the branch it lands on, or `rev`.
+    pub fn compared_with<'a>(&'a self, rev: &'a str) -> &'a str {
+        self.branch.as_deref().unwrap_or(rev)
+    }
+
     pub fn has_topic(&self, name: &str) -> bool {
         self.topics.iter().any(|t| t.name == name)
     }
@@ -446,7 +455,30 @@ impl Report {
             .map(|item| (item.number, item))
             .collect();
 
-        let stacks = workgraph::stacks(&gathered.facts);
+        // Changes that land on different branches never merge into one,
+        // so a change is compared only with those that land on its own: a
+        // backport holds the same patches as the change it backports, and
+        // says it fixes the same issue, but is neither stacked on it nor
+        // the same work.
+        let branch = |n: u64| gathered.branch(n);
+        let mut by_branch: BTreeMap<Option<&str>, Vec<&Facts>> = BTreeMap::new();
+        for facts in &gathered.facts {
+            by_branch
+                .entry(branch(facts.number))
+                .or_default()
+                .push(facts);
+        }
+        let mut stacks: Vec<Stack> = by_branch
+            .values()
+            .flat_map(|facts| workgraph::stacks_of(facts))
+            .collect();
+        let at: HashMap<u64, usize> = gathered
+            .facts
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.number, i))
+            .collect();
+        stacks.sort_by_key(|stack| at[&stack.number]);
         let series = workgraph::series(&stacks);
         let works: Vec<Work> = gathered
             .facts
@@ -460,8 +492,11 @@ impl Report {
                 })
             })
             .collect();
-        let overlaps = workgraph::overlaps(&gathered.facts);
-        let duplicates = workgraph::duplicates(&works);
+        let together = |(a, b): (u64, u64)| branch(a) == branch(b);
+        let mut overlaps = workgraph::overlaps(&gathered.facts);
+        overlaps.retain(|overlap| together(overlap.pair));
+        let mut duplicates = workgraph::duplicates(&works);
+        duplicates.retain(|duplicate| together(duplicate.pair));
         let clusters = workgraph::clusters(&duplicates);
 
         let finder = Finder::new(repo);
@@ -606,6 +641,7 @@ impl Report {
                 rank: 0,
                 ahead_of_ready: false,
                 score: 0.0,
+                branch: gathered.branch(item.number).map(String::from),
                 conflicts: {
                     let mut others: Vec<u64> =
                         gathered.conflicts.of(item.number).map(|(o, _)| o).collect();
@@ -934,9 +970,22 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
     }
     if !gathered.unrelated.is_empty() {
         warnings.push(format!(
-            "{} share no history with {rev}; they have no stacks or machines",
+            "{} share no history with what they are compared with, {rev} or the branch they \
+             land on; they have no stacks or machines",
             numbered(&gathered.unrelated)
         ));
+    }
+    for (branch, tip) in &gathered.branches {
+        let on: Vec<u64> = (gathered.landing.iter())
+            .filter(|(_, b)| *b == branch)
+            .map(|(n, _)| *n)
+            .collect();
+        if tip.is_none() {
+            warnings.push(format!(
+                "could not fetch {branch}, which {} land on; they have no stacks or machines",
+                numbered(&on)
+            ));
+        }
     }
     if let Some(error) = &gathered.conflicts_error {
         warnings.push(format!(
@@ -987,13 +1036,8 @@ mod tests {
     #[test]
     fn conflicts_not_found_are_a_warning() {
         let gathered = Gathered {
-            facts: Vec::new(),
-            unfetched: Vec::new(),
-            fetch_error: None,
-            moved: Vec::new(),
-            unrelated: Vec::new(),
-            conflicts: Conflicts::default(),
             conflicts_error: Some("git merge-tree failed".into()),
+            ..Default::default()
         };
         assert_eq!(
             warnings(&gathered, "main"),

@@ -75,6 +75,17 @@ fn built_moving(
     edit: impl Fn(&mut Vec<Item>, &mut GitFixture),
     moved: &[u64],
 ) -> (Report, Views) {
+    built_landing(numbers, text, edit, moved, &[])
+}
+
+/// [`built_moving`], with each change of `landing` landing on its branch.
+fn built_landing(
+    numbers: &[u64],
+    text: &str,
+    edit: impl Fn(&mut Vec<Item>, &mut GitFixture),
+    moved: &[u64],
+    landing: &[(u64, &str)],
+) -> (Report, Views) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::parse(text).unwrap();
     let listing =
@@ -89,12 +100,12 @@ fn built_moving(
     edit(&mut items.items, &mut git);
     let gathered = Gathered {
         facts: git.facts,
-        unfetched: Vec::new(),
-        fetch_error: None,
         moved: moved.to_vec(),
-        unrelated: Vec::new(),
+        landing: (landing.iter())
+            .map(|(n, branch)| (*n, branch.to_string()))
+            .collect(),
         conflicts: git.conflicts,
-        conflicts_error: None,
+        ..Default::default()
     };
     let report = Report::build(&Inputs {
         repo: "huggingface/candle",
@@ -3161,4 +3172,63 @@ fn together_says_a_plan_in_text_and_json() {
         serde_json::json!({"kind": "same-work", "with": 3823})
     );
     assert_eq!(json["rebase"][0]["with"][0]["number"], 3823);
+}
+
+/// The report of every open pull request, with each of `landing` landing
+/// on its branch.
+fn landing_on(landing: &[(u64, &str)]) -> (Report, Views) {
+    built_landing(&[], &candle_config(), |_, _| {}, &[], landing)
+}
+
+#[test]
+fn changes_on_another_branch_are_compared_only_with_changes_there() {
+    let (on_main, _) = landing_on(&[]);
+    let touching = |report: &Report, n: u64| {
+        let duplicates = (report.duplicates.iter()).filter(|d| [d.pair.0, d.pair.1].contains(&n));
+        let overlaps = (report.overlaps.iter()).filter(|o| [o.pair.0, o.pair.1].contains(&n));
+        (duplicates.count(), overlaps.count())
+    };
+    let (duplicates, overlaps) = touching(&on_main, 4082);
+    assert!(duplicates > 0 && overlaps > 0);
+    assert!(on_main.stack(3668).is_some());
+
+    // #4082 lands on a release line, as #4079, its duplicate, doesn't;
+    // #3668 does too, without the four it is stacked on.
+    let (report, views) = landing_on(&[(4082, "release"), (3668, "release")]);
+    assert_eq!(touching(&report, 4082), (0, 0));
+    assert!(report.stack(3668).is_none());
+    assert!(!report.change(3664).unwrap().base_of.contains(&3668));
+    let change = report.change(4082).unwrap();
+    assert_eq!(change.branch.as_deref(), Some("release"));
+    assert_eq!(report.change(4079).unwrap().branch, None);
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains(
+        "lands on <code>release</code>, so it is compared with that branch, not \
+         <code>upstream/main</code>"
+    ));
+    assert!(report::text(&report).contains("lands on release, so it is compared with it"));
+    // A plan merges onto the revision, so leaves it out.
+    let relations = Relations::new(&report);
+    let plan = together::plan(&report, &relations, &Scope::Chosen(vec![4079, 4082]));
+    assert_eq!(
+        why(&plan, 4082),
+        Some(Why::OtherBranch {
+            branch: "release".into()
+        })
+    );
+    assert!(!plan.left_out.iter().any(|l| l.number == 4079));
+
+    // On one branch, they are compared again.
+    let all: Vec<(u64, &str)> = [4079, 4082, 3664, 3665, 3666, 3667, 3668]
+        .into_iter()
+        .map(|n| (n, "release"))
+        .collect();
+    let (together_on, _) = landing_on(&all);
+    assert!(
+        together_on
+            .duplicates
+            .iter()
+            .any(|d| d.pair == (4079, 4082))
+    );
+    assert_eq!(together_on.stack(3668).unwrap().bases.len(), 4);
 }

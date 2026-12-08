@@ -282,6 +282,15 @@ pub struct Machine {
 pub struct Repository {
     pub owner: String,
     pub name: String,
+    /// The branch the revision compared with is, which pull requests merge
+    /// into: `main` unless given. One that targets another branch is
+    /// compared with that branch.
+    #[serde(default = "main_branch")]
+    pub branch: String,
+}
+
+fn main_branch() -> String {
+    "main".to_string()
 }
 
 /// Each path the `paths` patterns match (a file or a directory), minus

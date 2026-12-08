@@ -40,7 +40,8 @@ pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
     stacks_of(&facts.iter().collect::<Vec<_>>())
 }
 
-fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
+/// [`stacks`] of borrowed facts.
+pub fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
     let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
     let on = stacked_on(&sets);
     on.iter()
