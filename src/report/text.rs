@@ -85,8 +85,20 @@ pub fn text(report: &Report) -> String {
                 change.score
             ),
         );
+        if let Some(branch) = &change.branch {
+            line(
+                &mut out,
+                &format!("       lands on {branch}, so it is compared with it"),
+            );
+        }
         if change.conflicts_with_rev {
-            line(&mut out, &format!("       conflicts with {}", report.rev));
+            line(
+                &mut out,
+                &format!(
+                    "       conflicts with {}",
+                    change.compared_with(&report.rev)
+                ),
+            );
         }
         if !change.conflicts.is_empty() {
             line(

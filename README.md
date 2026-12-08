@@ -108,6 +108,13 @@ cargo run --release -- together --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main --lane fast
 ```
 
+Milestone 4 widens the tool to Lean, after the fixes any second target
+needs. The first (M4 step 1): a pull request that targets another branch,
+such as a release line, or another pull request's branch that lands there,
+is compared with that branch, and only with the pull requests that land
+there too. `[repository] branch` in the target's TOML names the branch
+`--rev` is.
+
 ## Documents
 
 | Document | Contents |

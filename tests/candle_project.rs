@@ -40,12 +40,8 @@ fn report() -> Report {
     let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
     let gathered = Gathered {
         facts: git.facts,
-        unfetched: Vec::new(),
-        fetch_error: None,
-        moved: Vec::new(),
-        unrelated: Vec::new(),
         conflicts: git.conflicts,
-        conflicts_error: None,
+        ..Default::default()
     };
     Report::build(&Inputs {
         repo: REPO,

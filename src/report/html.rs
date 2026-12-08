@@ -915,7 +915,7 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
     if change.conflicts_with_rev && report.rank_weights.conflicts > 0.0 {
         why.push(format!(
             "it conflicts with <code>{}</code>, so its conflicts with others aren't known",
-            esc(&report.rev)
+            esc(change.compared_with(&report.rev))
         ));
     }
     if change.draft {
@@ -971,6 +971,14 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
 /// Stacks, clusters, duplicates and overlaps of a change.
 fn work(out: &mut String, report: &Report, change: &ChangeReport) {
     let mut parts = Vec::new();
+    if let Some(branch) = &change.branch {
+        parts.push(format!(
+            "lands on <code>{}</code>, so it is compared with that branch, not <code>{}</code>, \
+             and with the pull requests that land there",
+            esc(branch),
+            esc(&report.rev)
+        ));
+    }
     if let Some(stack) = report.stack(change.number) {
         parts.push(stacked(stack));
     }
@@ -1013,7 +1021,7 @@ fn work(out: &mut String, report: &Report, change: &ChangeReport) {
         parts.push(format!(
             "<a href=\"#term-conflicts\">conflicts</a> with <code>{}</code>, so it needs a \
              rebase",
-            esc(&report.rev)
+            esc(change.compared_with(&report.rev))
         ));
     }
     let mut conflicts: Vec<(u64, &Conflict)> = report.conflicts.of(change.number).collect();

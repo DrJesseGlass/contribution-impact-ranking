@@ -40,7 +40,8 @@ pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
     stacks_of(&facts.iter().collect::<Vec<_>>())
 }
 
-fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
+/// [`stacks`] of borrowed facts.
+pub fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
     let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
     let on = stacked_on(&sets);
     on.iter()
@@ -357,6 +358,26 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
         .collect();
     duplicates.sort_by_key(|duplicate| duplicate.pair);
     duplicates
+}
+
+/// [`duplicates`] within each group of `works`, as `group` gives each
+/// number one. Changes that land on different branches never merge into
+/// one: a change on one branch is no base of a change on another, and
+/// doesn't make an item less rare, or a title's word more common, for it.
+pub fn duplicates_by<K: Ord>(works: &[Work], group: impl Fn(u64) -> K) -> Vec<Duplicate> {
+    let mut groups: BTreeMap<K, Vec<Work>> = BTreeMap::new();
+    for work in works {
+        groups
+            .entry(group(work.facts.number))
+            .or_default()
+            .push(*work);
+    }
+    let mut found: Vec<Duplicate> = groups
+        .values()
+        .flat_map(|works| duplicates(works))
+        .collect();
+    found.sort_by_key(|duplicate| duplicate.pair);
+    found
 }
 
 /// Clusters: groups of changes connected by `duplicates`, each in number
@@ -900,6 +921,47 @@ mod tests {
                 evidence: vec![Evidence::SharedCommits(1)],
             }]
         );
+    }
+
+    #[test]
+    fn duplicates_are_found_within_each_group() {
+        // #2 and #3 hold #1's commits, each with its own: stacked on #1,
+        // they are no copies of each other. Without #1, as on another
+        // branch, they hold the same commits.
+        let base = vec![commit("a1", Some("p1")), commit("a2", Some("p2"))];
+        let on_base = |number, own: Vec<CommitFacts>| {
+            change(number, base.iter().cloned().chain(own).collect())
+        };
+        let facts = [
+            change(1, base.clone()),
+            on_base(2, vec![commit("b", Some("pb"))]),
+            on_base(3, vec![commit("c", Some("pc"))]),
+        ];
+        let stacked = works(&facts, &["a", "b", "c"]);
+        assert_eq!(duplicates(&stacked), []);
+        assert_eq!(duplicates_by(&stacked, |_| ()), []);
+        assert_eq!(
+            duplicates_by(&stacked, |n| n == 1),
+            [Duplicate {
+                pair: (2, 3),
+                evidence: vec![Evidence::SharedCommits(2)],
+            }]
+        );
+        // Each by itself, none is the same work as another.
+        assert_eq!(duplicates_by(&stacked, |n| n), []);
+        // Two groups' duplicates, in number order, not the groups'.
+        let facts = [
+            change(4, vec![commit("s", Some("ps")), commit("d4", Some("p4"))]),
+            change(5, vec![commit("s", Some("ps")), commit("d5", Some("p5"))]),
+            change(6, vec![commit("t", Some("pt")), commit("d6", Some("p6"))]),
+            change(7, vec![commit("t", Some("pt")), commit("d7", Some("p7"))]),
+        ];
+        let two = works(&facts, &["d", "e", "f", "g"]);
+        let pairs: Vec<(u64, u64)> = duplicates_by(&two, |n| n < 6)
+            .iter()
+            .map(|duplicate| duplicate.pair)
+            .collect();
+        assert_eq!(pairs, [(4, 5), (6, 7)]);
     }
 
     #[test]

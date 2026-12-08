@@ -69,6 +69,8 @@ pub struct LeftOut {
 pub enum Why {
     /// A draft isn't ready to merge.
     Draft,
+    /// It lands on this branch, not the revision's.
+    OtherBranch { branch: String },
     /// It doesn't merge cleanly onto the revision.
     ConflictsWithRev,
     /// It looks like the same work as one to merge.
@@ -86,22 +88,23 @@ pub enum Why {
 }
 
 impl Why {
-    /// Why, in words, with each change as `link` gives it and each file as
-    /// `file` does, at most three named.
-    pub fn describe(&self, link: &dyn Fn(u64) -> String, file: &dyn Fn(&str) -> String) -> String {
+    /// Why, in words, with each change as `link` gives it and each file
+    /// or branch as `name` does, at most three files named.
+    pub fn describe(&self, link: &dyn Fn(u64) -> String, name: &dyn Fn(&str) -> String) -> String {
         match self {
             Why::Draft => "a draft".to_string(),
+            Why::OtherBranch { branch } => format!("lands on {}, not the revision", name(branch)),
             Why::ConflictsWithRev => {
                 "conflicts with the revision, so needs a rebase first".to_string()
             }
             Why::SameWork { with } => format!("the same work as {}", link(*with)),
             Why::Conflicts { with, files } => {
-                format!("conflicts with {} in {}", link(*with), some(files, file))
+                format!("conflicts with {} in {}", link(*with), some(files, name))
             }
             Why::StackedOn { base } => format!("stacked on {}, which isn't merged", link(*base)),
             Why::Together { files } => format!(
                 "merges with each before it, but not with them all merged, in {}",
-                some(files, file)
+                some(files, name)
             ),
             Why::Unread => "its head isn't in the work clone".to_string(),
         }
@@ -272,6 +275,13 @@ fn choose(
             left_out.insert(n, why.clone());
         } else if change.draft {
             left_out.insert(n, Why::Draft);
+        } else if let Some(branch) = &change.branch {
+            left_out.insert(
+                n,
+                Why::OtherBranch {
+                    branch: branch.clone(),
+                },
+            );
         } else if change.conflicts_with_rev {
             left_out.insert(n, Why::ConflictsWithRev);
         } else {

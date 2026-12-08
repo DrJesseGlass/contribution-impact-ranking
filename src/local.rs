@@ -1,16 +1,23 @@
 //! Facts about changes from the work clone: fetches the heads it lacks, then
 //! reads each change's commits and diff, or takes them from the cache.
+//!
+//! A change is compared with the branch it lands on: the one it targets, or
+//! for one that targets another open change's branch, the branch that one
+//! lands on. Most land on the revision's branch, and are compared with the
+//! revision; one that lands on another, such as a release line, is compared
+//! with that branch's tip, and with the changes that land there too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 
 use crate::conflicts::{self, Conflicts};
-use crate::model::{Item, ItemState};
+use crate::model::{Change, Item, ItemState};
 use crate::proposed;
 use crate::repo::{Facts, WorkClone};
 use crate::store::Store;
 
+#[derive(Default)]
 pub struct Gathered {
     /// One per change that has a head in the work clone sharing history
     /// with the revision, in the order given.
@@ -23,10 +30,22 @@ pub struct Gathered {
     /// Changes whose recorded head is gone from the source: GitHub has a
     /// newer one, which their facts describe instead.
     pub moved: Vec<u64>,
-    /// Changes whose head shares no history with the revision.
+    /// Changes whose head shares no history with the branch they land on.
     pub unrelated: Vec<u64>,
+    /// Each change that lands on a branch other than the revision's, with
+    /// the branch (see [`landing`]).
+    pub landing: BTreeMap<u64, String>,
+    /// Each such branch, with the commit its changes are compared with: its
+    /// tip, or none when it couldn't be fetched, and then they have no
+    /// facts.
+    pub branches: BTreeMap<String, Option<String>>,
+    /// The revision's branch, when open changes target others but none
+    /// lands on it: most likely not the repository's default branch.
+    pub stray_default: Option<String>,
     /// Conflicts among the open changes with facts, at the heads they
-    /// describe: a closed change, reported or not, conflicts with none.
+    /// describe: a closed change, reported or not, conflicts with none. A
+    /// change that lands on another branch is merged onto it, and with
+    /// the changes that land there too.
     pub conflicts: Conflicts,
     /// Why conflicts couldn't be found, e.g. a git too old: then there are
     /// none.
@@ -47,6 +66,11 @@ impl Gathered {
         self.facts(number).filter(|_| !self.moved.contains(&number))
     }
 
+    /// The branch `number` lands on, when it isn't the revision's.
+    pub fn branch(&self, number: u64) -> Option<&str> {
+        self.landing.get(&number).map(String::as_str)
+    }
+
     /// Changes with a Rust file that doesn't parse, whose items there
     /// can't be compared.
     pub fn unparsed(&self) -> Vec<u64> {
@@ -64,21 +88,170 @@ pub fn head_ref(number: u64) -> String {
     format!("refs/pull/{number}")
 }
 
-/// Gathers facts for `changes` compared with `rev`, a commit in the work
-/// clone. Facts describe the head the snapshot recorded whenever the work
-/// clone has that commit, so they agree with the snapshot's file lists.
-/// Only changes whose recorded head is missing are fetched from `url`, so a
-/// second run with an unchanged snapshot needs no network, unless a head
-/// was pushed over or can't be fetched. Facts come from `store`'s cache
-/// when it has them for the same head and `rev`; the rest are read from
-/// git, in parallel, and cached. `progress` hears about a fetch before it
-/// starts.
+/// The local ref a branch other than the revision's is fetched to: one
+/// name under `refs/branches/`, each `/` written `%2F` (and `%` `%25`), as
+/// git can't keep `release` beside `release/v1`, and a branch's copy
+/// outlives the branch.
+pub fn branch_ref(branch: &str) -> String {
+    let name = branch.replace('%', "%25").replace('/', "%2F");
+    format!("refs/branches/{name}")
+}
+
+/// Both errors, or the one there is.
+fn either(first: Option<String>, then: Option<String>) -> Option<String> {
+    match (first, then) {
+        (Some(first), Some(then)) if first != then => Some(format!("{first}; then {then}")),
+        (first, then) => first.or(then),
+    }
+}
+
+/// The branch each of `changes` lands on, when it isn't `default`, the
+/// revision's: the one it targets, or for one that targets the branch of
+/// another open change in `repo`, a stack, the branch that one lands on;
+/// of two open changes from one branch, the first. A change that targets
+/// `default` lands on it, even when an open change merges `default` into
+/// another branch. One that targets a branch an open change merges
+/// elsewhere, such as a release line merged back into `default`, lands
+/// where that change does, as a stack does: nothing in the snapshot tells
+/// a branch that stays from one made for a pull request. A branch checked
+/// as a pull request is compared with the revision, and so is one stacked
+/// on it.
+pub fn landing(changes: &[&Item], repo: &str, default: &str) -> BTreeMap<u64, String> {
+    let of: HashMap<u64, &Change> = changes
+        .iter()
+        .filter_map(|item| Some((item.number, item.change.as_ref()?)))
+        .collect();
+    // Each open change's head branch in `repo`; of two with one, the first.
+    let mut heads: HashMap<&str, u64> = HashMap::new();
+    for item in changes {
+        if let Some(change) = &item.change
+            && item.state == ItemState::Open
+            && change.head_repo.as_deref() == Some(repo)
+        {
+            let first = heads.entry(change.head_ref.as_str()).or_insert(item.number);
+            *first = (*first).min(item.number);
+        }
+    }
+    let mut landing = BTreeMap::new();
+    for item in changes {
+        // A branch checked as a pull request is compared with the revision.
+        let (Some(mut change), false) = (item.change.as_ref(), item.number == proposed::NUMBER)
+        else {
+            continue;
+        };
+        let mut seen = HashSet::from([item.number]);
+        while change.base_ref != default {
+            match heads.get(change.base_ref.as_str()) {
+                // Its `base_ref` is the revision as given.
+                Some(&proposed::NUMBER) => break,
+                Some(&base) if seen.insert(base) => change = of[&base],
+                _ => {
+                    landing.insert(item.number, change.base_ref.clone());
+                    break;
+                }
+            }
+        }
+    }
+    landing
+}
+
+/// Whether every open change lands on another branch than the revision's.
+fn stray(changes: &[&Item], landing: &BTreeMap<u64, String>) -> bool {
+    let mut open = changes
+        .iter()
+        .filter(|item| item.state == ItemState::Open && item.number != proposed::NUMBER)
+        .filter(|item| item.change.is_some())
+        .peekable();
+    open.peek().is_some() && open.all(|item| landing.contains_key(&item.number))
+}
+
+/// Whether git may be given `branch` as part of a refspec: a name GitHub
+/// would give, not one that reads as an option or another ref.
+fn fetchable(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with(['-', '/'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch
+            .chars()
+            .any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+}
+
+/// Each branch's tip, or none.
+type Tips = BTreeMap<String, Option<String>>;
+
+/// The tip of each branch in `landing`, fetched from `url` when the work
+/// clone's copy lacks a base commit the snapshot recorded for a change
+/// that targets it: so a run with nothing new needs no network. A branch
+/// that can't be fetched has none: an older copy isn't used.
+fn tips(
+    work: &WorkClone,
+    url: &str,
+    changes: &[&Item],
+    landing: &BTreeMap<u64, String>,
+) -> Result<(Tips, Option<String>)> {
+    let mut recorded: BTreeMap<&str, Vec<&str>> = landing
+        .values()
+        .map(|branch| (branch.as_str(), Vec::new()))
+        .collect();
+    for change in changes.iter().filter_map(|item| item.change.as_ref()) {
+        if let Some(shas) = recorded.get_mut(change.base_ref.as_str())
+            && !change.base_sha.is_empty()
+        {
+            shas.push(&change.base_sha);
+        }
+    }
+    let mut wanted = Vec::new();
+    for (branch, shas) in &recorded {
+        if !fetchable(branch) {
+            continue;
+        }
+        let holds = match work.commit_of(&branch_ref(branch))? {
+            Some(tip) => shas
+                .iter()
+                .map(|sha| work.is_ancestor(sha, &tip))
+                .collect::<Result<Vec<bool>>>()?
+                .into_iter()
+                .all(|held| held),
+            None => false,
+        };
+        if !holds {
+            wanted.push((format!("refs/heads/{branch}"), branch_ref(branch)));
+        }
+    }
+    let fetched = work.fetch(url, &wanted);
+    let mut tips = Tips::new();
+    for branch in recorded.keys() {
+        let failed = fetched.failed.contains(&format!("refs/heads/{branch}"));
+        let tip = match fetchable(branch) && !failed {
+            true => work.commit_of(&branch_ref(branch))?,
+            false => None,
+        };
+        tips.insert(branch.to_string(), tip);
+    }
+    Ok((tips, fetched.error))
+}
+
+/// Gathers facts for `changes`, each compared with the branch it lands on
+/// (see [`landing`]): with `rev`, a commit in the work clone, for those
+/// that land on `default`, the branch it is, and with the tip of another
+/// branch for the rest. Facts describe the head the snapshot recorded
+/// whenever the work clone has that commit, so they agree with the
+/// snapshot's file lists. Only changes whose recorded head is missing are
+/// fetched from `url`, so a second run with an unchanged snapshot needs no
+/// network, unless a head was pushed over or can't be fetched. Facts come
+/// from `store`'s cache when it has them for the same head and commit
+/// compared with; the rest are read from git, in parallel, and cached.
+/// `progress` hears about a fetch before it starts.
+#[allow(clippy::too_many_arguments)]
 pub fn gather(
     work: &WorkClone,
     store: &mut Store,
     repo: &str,
     url: &str,
     rev: &str,
+    default: &str,
     changes: &[&Item],
     progress: impl Fn(usize),
 ) -> Result<Gathered> {
@@ -107,19 +280,29 @@ pub fn gather(
         present = work.present(&all)?;
     }
     let heads = work.heads()?;
+    let landing = landing(changes, repo, default);
+    let (branches, branch_error) = tips(work, url, changes, &landing)?;
+    // The commit each change is compared with, or none.
+    let base = |number: u64| match landing.get(&number) {
+        Some(branch) => branches[branch].as_deref(),
+        None => Some(rev),
+    };
 
     let mut gathered = Gathered {
-        facts: Vec::new(),
-        unfetched: Vec::new(),
-        fetch_error,
-        moved: Vec::new(),
-        unrelated: Vec::new(),
-        conflicts: Conflicts::default(),
-        conflicts_error: None,
+        fetch_error: either(fetch_error, branch_error),
+        stray_default: stray(changes, &landing).then(|| default.to_string()),
+        landing: landing.clone(),
+        branches: branches.clone(),
+        ..Default::default()
     };
-    // (number, head) of each change whose facts are not cached.
+    // (number, head, commit compared with) of each change whose facts are
+    // not cached.
     let mut misses = Vec::new();
     for item in changes {
+        // Its branch couldn't be fetched: the warnings say so.
+        let Some(base) = base(item.number) else {
+            continue;
+        };
         let head = if present.contains(recorded(item)) {
             recorded(item).to_string()
         } else if failed.contains(&format!("refs/pull/{}/head", item.number)) {
@@ -133,22 +316,26 @@ pub fn gather(
             gathered.unfetched.push(item.number);
             continue;
         };
-        match store.facts(repo, item.number, &head, rev)? {
+        match store.facts(repo, item.number, &head, base)? {
             Some(facts) => gathered.facts.push(facts),
-            None => misses.push((item.number, head)),
+            None => misses.push((item.number, head, base.to_string())),
         }
     }
-    let read = read_all(work, rev, &misses)?;
+    let read = read_all(work, &misses)?;
     // A branch checked as the pull request it would be isn't one: its
     // facts aren't kept.
-    let found: Vec<Facts> = read
-        .iter()
-        .flatten()
-        .filter(|f| f.number != proposed::NUMBER)
-        .cloned()
-        .collect();
-    store.save_facts(repo, rev, &found)?;
-    for ((number, _), facts) in misses.iter().zip(read) {
+    let mut found: BTreeMap<&str, Vec<Facts>> = BTreeMap::new();
+    for ((number, _, base), facts) in misses.iter().zip(&read) {
+        if let Some(facts) = facts
+            && *number != proposed::NUMBER
+        {
+            found.entry(base).or_default().push(facts.clone());
+        }
+    }
+    for (base, facts) in found {
+        store.save_facts(repo, base, &facts)?;
+    }
+    for ((number, _, _), facts) in misses.iter().zip(read) {
         match facts {
             Some(facts) => gathered.facts.push(facts),
             None => gathered.unrelated.push(*number),
@@ -168,23 +355,49 @@ pub fn gather(
         .filter(|item| item.state == ItemState::Open)
         .map(|item| item.number)
         .collect();
-    let compared: Vec<&Facts> = gathered
-        .facts
+    // The open changes with facts, by the branch they land on: none for
+    // the revision's.
+    let mut compared: BTreeMap<Option<&str>, Vec<&Facts>> = BTreeMap::new();
+    for f in gathered.facts.iter().filter(|f| open.contains(&f.number)) {
+        let branch = gathered.landing.get(&f.number).map(String::as_str);
+        compared.entry(branch).or_default().push(f);
+    }
+    // Changes that land on different branches never merge into one, so
+    // each is merged only with those that land on its own. The changes on
+    // other branches are few, so their merges aren't cached: the cache
+    // keeps one commit's.
+    let found = compared
         .iter()
-        .filter(|f| open.contains(&f.number))
-        .collect();
+        .map(|(branch, facts)| match branch {
+            None => conflicts::find(work, store, repo, rev, facts),
+            Some(branch) => {
+                let tip = branches[*branch].as_deref().unwrap_or(rev);
+                conflicts::find(work, &mut Store::in_memory()?, repo, tip, facts)
+            }
+        })
+        .collect::<Result<Vec<Conflicts>>>();
     // Without them the report still says the rest.
-    match conflicts::find(work, store, repo, rev, &compared) {
-        Ok(found) => gathered.conflicts = found,
+    match found {
+        Ok(found) => {
+            for part in found {
+                gathered.conflicts.with_rev.extend(part.with_rev);
+                gathered.conflicts.pairs.extend(part.pairs);
+            }
+            gathered.conflicts.with_rev.sort_unstable();
+            gathered.conflicts.pairs.sort_by_key(|c| c.pair);
+        }
         Err(err) => gathered.conflicts_error = Some(format!("{err:#}")),
     }
     Ok(gathered)
 }
 
-/// Reads facts for each `(number, head)` from git, on a few threads. `None`
-/// for a head sharing no history with `rev`.
-fn read_all(work: &WorkClone, rev: &str, wanted: &[(u64, String)]) -> Result<Vec<Option<Facts>>> {
-    parallel(wanted, |(number, head)| work.facts(*number, head, rev))
+/// Reads facts for each `(number, head, commit)` from git, compared with
+/// the commit, on a few threads. `None` for a head sharing no history with
+/// it.
+fn read_all(work: &WorkClone, wanted: &[(u64, String, String)]) -> Result<Vec<Option<Facts>>> {
+    parallel(wanted, |(number, head, base)| {
+        work.facts(*number, head, base)
+    })
 }
 
 /// `f` of each of `items`, in order, on up to 8 threads.
@@ -236,6 +449,7 @@ fn said(panic: &(dyn std::any::Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use super::*;
@@ -270,6 +484,130 @@ mod tests {
         assert_eq!(err, "a worker panicked: item 15 panicked");
     }
 
+    /// #`number`, open, from branch `head` of `head_repo` into `base`.
+    fn based(number: u64, head_repo: &str, head: &str, base: &str) -> Item {
+        let mut item = pr(number, ABSENT);
+        let change = item.change.as_mut().unwrap();
+        change.head_repo = Some(head_repo.to_string());
+        change.head_ref = head.to_string();
+        change.base_ref = base.to_string();
+        item
+    }
+
+    #[test]
+    fn a_change_lands_on_its_base_or_where_the_change_it_is_based_on_does() {
+        let mut items = vec![
+            based(1, "o/n", "fix", "main"),
+            // A release line, and a stack on it: #3 is based on #2's
+            // branch, #4 on #3's.
+            based(2, "o/n", "backport", "release"),
+            based(3, "o/n", "more", "backport"),
+            based(4, "o/n", "most", "more"),
+            // A stack on main.
+            based(5, "o/n", "next", "fix"),
+            // A fork's branch of the name is not this repository's.
+            based(6, "f/n", "feature", "main"),
+            based(7, "o/n", "on-feature", "feature"),
+            // An open change merges main elsewhere: a change based on main
+            // still lands on it.
+            based(8, "o/n", "main", "release"),
+            based(9, "o/n", "to-main", "main"),
+            // Each based on the other's branch: each lands on its own,
+            // where the loop closes.
+            based(10, "o/n", "ten", "eleven"),
+            based(11, "o/n", "eleven", "ten"),
+            // Based on a closed change's branch.
+            based(12, "o/n", "closed", "main"),
+            based(13, "o/n", "on-closed", "closed"),
+            // Two open changes from one branch: one based on it follows
+            // the first.
+            based(14, "o/n", "shared", "main"),
+            based(15, "o/n", "shared", "release"),
+            based(16, "o/n", "on-shared", "shared"),
+            // A release line merged back into main: a change based on it
+            // lands on main, as one stacked on it does.
+            based(17, "o/n", "line", "main"),
+            based(18, "o/n", "on-line", "line"),
+            based(proposed::NUMBER, "o/n", "branch", "upstream/main"),
+            // Stacked on the branch checked: compared with the revision,
+            // as it is.
+            based(19, "o/n", "on-branch", "branch"),
+        ];
+        items[11].state = ItemState::Closed;
+        let changes: Vec<&Item> = items.iter().collect();
+        let landing = landing(&changes, "o/n", "main");
+        let expected: BTreeMap<u64, String> = [
+            (2, "release"),
+            (3, "release"),
+            (4, "release"),
+            (7, "feature"),
+            (8, "release"),
+            (10, "ten"),
+            (11, "eleven"),
+            (13, "closed"),
+            (15, "release"),
+        ]
+        .into_iter()
+        .map(|(n, branch)| (n, branch.to_string()))
+        .collect();
+        assert_eq!(landing, expected);
+    }
+
+    #[test]
+    fn a_branch_is_kept_under_one_name() {
+        assert_eq!(branch_ref("release"), "refs/branches/release");
+        assert_eq!(branch_ref("release/v1"), "refs/branches/release%2Fv1");
+        assert_ne!(branch_ref("a%2Fb"), branch_ref("a/b"));
+    }
+
+    #[test]
+    fn both_fetch_errors_are_kept() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(either(some("a"), some("b")), some("a; then b"));
+        assert_eq!(either(some("a"), some("a")), some("a"));
+        assert_eq!(either(None, some("b")), some("b"));
+        assert_eq!(either(some("a"), None), some("a"));
+        assert_eq!(either(None, None), None);
+    }
+
+    #[test]
+    fn a_revision_branch_no_change_lands_on_is_strange() {
+        let mut items = vec![
+            based(1, "o/n", "fix", "master"),
+            based(2, "o/n", "more", "master"),
+        ];
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(stray(&changes, &landing(&changes, "o/n", "main")));
+        assert!(!stray(&changes, &landing(&changes, "o/n", "master")));
+        // One open change on main is enough, and a closed one isn't.
+        items.push(based(3, "o/n", "old", "main"));
+        items[2].state = ItemState::Closed;
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(stray(&changes, &landing(&changes, "o/n", "main")));
+        items[2].state = ItemState::Open;
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(!stray(&changes, &landing(&changes, "o/n", "main")));
+        // Nothing open is nothing strange.
+        assert!(!stray(&[], &BTreeMap::new()));
+    }
+
+    #[test]
+    fn only_a_branch_name_github_would_give_is_fetched() {
+        for name in [
+            "release",
+            "releases/v4.7.0",
+            "joachim/issue11342",
+            "a-b_c.d",
+        ] {
+            assert!(fetchable(name), "{name}");
+        }
+        for name in [
+            "", "-x", "/x", "x/", "x.", "a..b", "a:b", "a b", "a~1", "a^", "a@{1}", "a*",
+        ] {
+            assert!(!fetchable(name), "{name}");
+        }
+    }
+
     #[test]
     fn changes_with_a_file_that_does_not_parse_are_listed() {
         let facts = |number: u64, unparsed: bool| Facts {
@@ -283,12 +621,7 @@ mod tests {
         };
         let gathered = Gathered {
             facts: vec![facts(1, false), facts(2, true)],
-            unfetched: Vec::new(),
-            fetch_error: None,
-            moved: Vec::new(),
-            unrelated: Vec::new(),
-            conflicts: Conflicts::default(),
-            conflicts_error: None,
+            ..Default::default()
         };
         assert_eq!(gathered.unparsed(), [2]);
     }
@@ -350,7 +683,170 @@ mod tests {
         let url = setup.github.to_str().unwrap();
         let changes: Vec<&Item> = items.iter().collect();
         let count = |n: usize| fetches.set(fetches.get() + n);
-        gather(&setup.work, store, "o/n", url, &setup.main, &changes, count).unwrap()
+        gather(
+            &setup.work,
+            store,
+            "o/n",
+            url,
+            &setup.main,
+            "main",
+            &changes,
+            count,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_change_on_another_branch_is_compared_with_it_and_with_its_changes() {
+        let s = setup();
+        // GitHub's release branch has a commit main lacks.
+        git(&s.github, &["checkout", "-q", "-b", "release", &s.main]);
+        write(&s.github, "r.rs", "fn r() {}\n");
+        let release = commit(&s.github, "release");
+        let change = |number: u64, from: &str, path: &str, text: &str| {
+            git(&s.github, &["checkout", "-q", "--detach", from]);
+            write(&s.github, path, text);
+            let head = commit(&s.github, &format!("#{number}"));
+            let pull = format!("refs/pull/{number}/head");
+            git(&s.github, &["update-ref", &pull, &head]);
+            head
+        };
+        // #4 and #5 change r.rs each their way on it; #6 makes #4's change
+        // on main, which lacks r.rs; #7, from main, adds another r.rs and
+        // targets release.
+        let four = change(4, &release, "r.rs", "fn four() {}\n");
+        let five = change(5, &release, "r.rs", "fn five() {}\n");
+        let six = change(6, &s.main, "r.rs", "fn four() {}\n");
+        let seven = change(7, &s.main, "r.rs", "fn seven() {}\n");
+        git(&s.github, &["checkout", "-q", "main"]);
+        let on_release = |number: u64, head: &str, base: &str| {
+            let mut item = pr(number, head);
+            let change = item.change.as_mut().unwrap();
+            change.base_ref = "release".into();
+            change.base_sha = base.to_string();
+            item
+        };
+        let items = |base: &str| {
+            vec![
+                pr(1, &s.one),
+                on_release(4, &four, base),
+                on_release(5, &five, base),
+                pr(6, &six),
+                on_release(7, &seven, base),
+            ]
+        };
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        let gathered = run(&s, &mut store, &items(&release), &fetches);
+        let on: Vec<u64> = gathered.landing.keys().copied().collect();
+        assert_eq!(on, [4, 5, 7]);
+        assert_eq!(gathered.branch(4), Some("release"));
+        assert_eq!(
+            gathered.branches["release"].as_deref(),
+            Some(release.as_str())
+        );
+        // Its own commit only: from main, it would have release's too.
+        assert_eq!(gathered.facts(4).unwrap().commits.len(), 1);
+        assert_eq!(gathered.facts(6).unwrap().commits.len(), 1);
+        // #4 and #6 make one change, but on different branches.
+        let pairs: Vec<(u64, u64)> = gathered.conflicts.pairs.iter().map(|c| c.pair).collect();
+        assert_eq!(pairs, [(4, 5)]);
+        // #7 merges onto main, but not onto release.
+        assert_eq!(gathered.conflicts.with_rev, [7]);
+        assert_eq!(gathered.fetch_error, None);
+        // Facts are cached by the commit compared with; merges onto
+        // release aren't, and leave those onto main cached.
+        assert!(store.facts("o/n", 4, &four, &release).unwrap().is_some());
+        let onto_main: Vec<u64> = store.merges("o/n", &s.main).unwrap().into_keys().collect();
+        assert_eq!(
+            onto_main.into_iter().collect::<BTreeSet<u64>>(),
+            BTreeSet::from([1, 6])
+        );
+
+        // The work clone's release holds the base the snapshot recorded:
+        // no network needed.
+        let absent = s.github.with_file_name("absent");
+        let offline = |items: &[Item], store: &mut Store| {
+            let changes: Vec<&Item> = items.iter().collect();
+            let url = absent.to_str().unwrap();
+            gather(
+                &s.work,
+                store,
+                "o/n",
+                url,
+                &s.main,
+                "main",
+                &changes,
+                |_| {},
+            )
+            .unwrap()
+        };
+        let again = offline(&items(&release), &mut store);
+        assert_eq!(again.fetch_error, None);
+        assert_eq!(again.facts, gathered.facts);
+        assert_eq!(again.conflicts, gathered.conflicts);
+        assert_eq!(again.stray_default, None);
+        // With none on main, main may not be the repository's branch.
+        let only = offline(&items(&release)[1..3], &mut store);
+        assert_eq!(only.stray_default.as_deref(), Some("main"));
+
+        // Release moves on, and the snapshot records it: it is fetched
+        // again, and without the network those on it have no facts.
+        git(&s.github, &["checkout", "-q", "release"]);
+        write(&s.github, "s.rs", "fn s() {}\n");
+        let moved = commit(&s.github, "release again");
+        git(&s.github, &["checkout", "-q", "main"]);
+        let stale = offline(&items(&moved), &mut store);
+        assert!(stale.fetch_error.is_some());
+        assert_eq!(stale.branches["release"], None);
+        let with: Vec<u64> = stale.facts.iter().map(|f| f.number).collect();
+        assert_eq!(with, [1, 6]);
+        let warnings = crate::report::warnings(&stale, "main");
+        assert!(
+            warnings.contains(
+                &"could not fetch release, which #4, #5, #7 land on; they have no stacks or \
+                  machines"
+                    .to_string()
+            ),
+            "{warnings:?}"
+        );
+        let fetched = run(&s, &mut store, &items(&moved), &fetches);
+        assert_eq!(fetched.branches["release"].as_deref(), Some(moved.as_str()));
+        assert_eq!(fetched.facts.len(), 5);
+    }
+
+    #[test]
+    fn a_branch_named_inside_an_old_copy_s_name_is_fetched() {
+        let s = setup();
+        git(&s.github, &["checkout", "-q", "-b", "release", &s.main]);
+        write(&s.github, "r.rs", "fn r() {}\n");
+        let release = commit(&s.github, "release");
+        git(&s.github, &["checkout", "-q", "--detach", &release]);
+        write(&s.github, "r.rs", "fn four() {}\n");
+        let four = commit(&s.github, "#4");
+        git(&s.github, &["update-ref", "refs/pull/4/head", &four]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let on = |branch: &str| {
+            let mut item = pr(4, &four);
+            let change = item.change.as_mut().unwrap();
+            change.base_ref = branch.into();
+            change.base_sha = release.clone();
+            vec![item]
+        };
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        let first = run(&s, &mut store, &on("release"), &fetches);
+        assert_eq!(first.branches["release"].as_deref(), Some(release.as_str()));
+        // Release becomes release/v1: the work clone keeps its copy of
+        // release, and fetches release/v1 beside it.
+        git(&s.github, &["branch", "-q", "-m", "release", "release/v1"]);
+        let renamed = run(&s, &mut store, &on("release/v1"), &fetches);
+        assert_eq!(renamed.fetch_error, None);
+        assert_eq!(
+            renamed.branches["release/v1"].as_deref(),
+            Some(release.as_str())
+        );
+        assert_eq!(renamed.facts(4).unwrap().commits.len(), 1);
     }
 
     #[test]
@@ -501,6 +997,7 @@ mod tests {
             "o/n",
             absent.to_str().unwrap(),
             &s.main,
+            "main",
             &changes,
             |_| {},
         )
