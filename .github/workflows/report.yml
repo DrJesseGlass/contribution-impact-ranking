@@ -127,7 +127,8 @@ jobs:
         data/${{ matrix.target.slug }}.git
         data/${{ matrix.target.slug }}.full
       FULL_AT: data/${{ matrix.target.slug }}.full
-      OUT: data/${{ matrix.target.slug }}-report
+      # The report, in the folder it has in the site.
+      OUT: data/site/${{ matrix.target.slug }}
       HISTORY: history/${{ matrix.target.slug }}.csv
       # The commit of main the day's row was set on, for the history job.
       HISTORY_BASE: history/${{ matrix.target.slug }}.base
@@ -227,12 +228,14 @@ jobs:
           path: ${{ env.STATE }}
           key: ${{ steps.restore.outputs.cache-primary-key }}
 
-      # The site job puts these together.
+      # In its folder, <slug>/, so that the site job can download every
+      # report into one place: download-artifact puts a lone artifact's
+      # files where it puts the merged files of several.
       - name: Keep the report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: report-${{ matrix.target.slug }}
-          path: ${{ env.OUT }}
+          path: data/site
           retention-days: 14
 
       # The history with the day's row, and the commit it was set on, for
@@ -316,11 +319,12 @@ jobs:
       - name: Make the tool runnable
         run: chmod +x "$TOOL"
 
-      # Each into reports/report-<slug>/.
+      # Each into reports/<slug>/.
       - name: Get the reports
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: report-*
+          merge-multiple: true
           path: reports
 
       - name: Put the site together

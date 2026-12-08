@@ -329,7 +329,7 @@ enum Command {
         targets: Vec<PathBuf>,
     },
     /// Puts the site together: each target's report, from
-    /// `<reports>/report-<slug>/`, in `<out>/<slug>/`, and a page listing
+    /// `<reports>/<slug>/`, in `<out>/<slug>/`, and a page listing
     /// them in `<out>/index.html`. A target without a report stops it.
     Site {
         /// Where the reports are, one folder each, as the workflow

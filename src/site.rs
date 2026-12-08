@@ -76,8 +76,7 @@ fn plain(slug: &str) -> bool {
 }
 
 /// Puts the site together in `out`: each target's report, the files of
-/// `reports/report-<slug>/` as the workflow downloads them, in
-/// `out/<slug>/`, and the page listing them in `out/index.html`. A target
+/// `reports/<slug>/` as the workflow downloads them, in `out/<slug>/`, and the page listing them in `out/index.html`. A target
 /// without a report stops it, so that no page goes missing from the site.
 /// With `forward`, a target's slug, a link to the root with a fragment goes
 /// on to that target's page: from when its report was the whole site.
@@ -87,7 +86,7 @@ pub fn build(targets: &[Target], reports: &Path, out: &Path, forward: Option<&st
     {
         bail!("{slug}, to forward the root's links to, is not one of the targets");
     }
-    let from = |target: &Target| reports.join(format!("report-{}", target.slug));
+    let from = |target: &Target| reports.join(&target.slug);
     let missing: Vec<&str> = targets
         .iter()
         .filter(|target| !from(target).join("index.html").is_file())
@@ -342,7 +341,7 @@ mod tests {
     }
 
     fn report(reports: &Path, slug: &str, json: &str) {
-        let dir = reports.join(format!("report-{slug}"));
+        let dir = reports.join(slug);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), format!("<p>{slug}</p>")).unwrap();
         std::fs::write(dir.join("report.json"), json).unwrap();
