@@ -1,22 +1,29 @@
-# The daily report (M3 step 1): bring the Candle snapshot up to date and
-# write the report, as a local run does (see README.md).
+# The daily report (M3 step 1, one per target since M4 step 2): bring each
+# target's snapshot up to date and write its report, as a local run does
+# (see README.md).
 #
-# The snapshot and the work clone of pull request heads are kept between
-# runs in the Actions cache, so a run fetches only what changed; with an
-# empty cache it starts over, which costs about 50 GraphQL points (the first
-# run's GITHUB_TOKEN had 4,964 left after it). The report is kept as an
-# artifact of each run, and is deployed from main to GitHub Pages when the
-# repository variable PAGES is "true": the repository is private until it is
-# public, and a free plan serves Pages only from a public one.
+# A target is a TOML file in targets/. The tool is built once, and lists
+# them (`targets`); then a job per target clones its repository and runs
+# the tool on it. Adding a target is adding its TOML.
+#
+# Each target's snapshot and work clone of pull request heads are kept
+# between runs in the Actions cache, so a run fetches only what changed;
+# with an empty cache it starts over, which costs Candle about 50 GraphQL
+# points (the first run's GITHUB_TOKEN had 4,964 left after it). Each
+# report is kept as an artifact of the run, and the site, a folder per
+# target with a page listing them at the root (`site`), is deployed from
+# main to GitHub Pages when the repository variable PAGES is "true". Candle's
+# report was once the whole site, so a link to the root with a fragment
+# (a row, #pr-N) goes on to Candle's folder.
 #
 # Each day's counts (open pull requests and issues, each lane, each check)
-# are committed to main as a row of history/huggingface-candle.csv: the
+# are committed to main as a row of the target's history/<slug>.csv: the
 # backlog's history, and the activity that keeps GitHub from turning off
 # this schedule, which it does after 60 days without any in a public
 # repository.
 #
-# A change to this file runs it on its pull request, without deploying or
-# committing.
+# A change to this file or to a target runs it on its pull request, without
+# deploying or committing.
 
 name: Report
 
@@ -33,10 +40,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/report.yml
+      - targets/**
 
 permissions:
   contents: read
-  # The board's sync asks Pages for the page's URL.
+  # The board's sync asks Pages for the site's URL.
   pages: read
 
 # One run at a time, so two never save over each other's snapshot. GitHub
@@ -53,39 +61,21 @@ defaults:
     shell: bash
 
 env:
-  TARGET: targets/huggingface-candle.toml
-  # The snapshot and work clone, as `snapshot` and `report` name them, and
-  # when the last snapshot --full ran. The cache keeps an entry for this
-  # list of paths only, so changing it starts over, once.
-  STATE: |
-    data/huggingface-candle.sqlite
-    data/huggingface-candle.git
-    data/huggingface-candle.full
-  FULL_AT: data/huggingface-candle.full
-  OUT: data/huggingface-candle-report
-  HISTORY: history/huggingface-candle.csv
+  # The tool, as the jobs after the build download it.
+  TOOL: tool/contribution-impact-ranking
+  # The target whose report was the whole site before each had a folder.
+  FORWARD: huggingface-candle
   CARGO_TERM_COLOR: never
 
 jobs:
-  report:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     outputs:
-      page: ${{ steps.page.outcome }}
-      history: ${{ steps.history.outcome }}
-      base: ${{ steps.count.outputs.base }}
+      targets: ${{ steps.targets.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-
-      # Full history: merge bases and patch ids need it.
-      - name: Clone Candle
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: huggingface/candle
-          path: candle
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust
@@ -98,18 +88,86 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # Each target's TOML, slug (owner-name), repository, branch and board,
+      # as JSON: the jobs run once per target take them from it. Fails on a
+      # TOML that doesn't parse, or two targets of one repository.
+      - name: List the targets
+        id: targets
+        run: |
+          targets=$(./target/release/contribution-impact-ranking targets targets/*.toml)
+          echo "$targets"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the tool
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tool
+          path: target/release/contribution-impact-ranking
+          retention-days: 1
+
+  report:
+    name: report ${{ matrix.target.slug }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      # One target's failure doesn't stop the others.
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target.target }}
+      SLUG: ${{ matrix.target.slug }}
+      REV: origin/${{ matrix.target.branch }}
+      # The snapshot and work clone, as `snapshot` and `report` name them, and
+      # when the last snapshot --full ran. The cache keeps an entry for this
+      # list of paths only, so changing it starts over, once.
+      STATE: |
+        data/${{ matrix.target.slug }}.sqlite
+        data/${{ matrix.target.slug }}.git
+        data/${{ matrix.target.slug }}.full
+      FULL_AT: data/${{ matrix.target.slug }}.full
+      # The report, in the folder it has in the site.
+      OUT: data/site/${{ matrix.target.slug }}
+      HISTORY: history/${{ matrix.target.slug }}.csv
+      # The commit of main the day's row was set on, for the history job.
+      HISTORY_BASE: history/${{ matrix.target.slug }}.base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Full history: merge bases and patch ids need it.
+      - name: Clone ${{ matrix.target.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.target.repository }}
+          path: clone
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get the tool
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tool
+          path: tool
+
+      # An artifact keeps no file modes.
+      - name: Make the tool runnable
+        run: chmod +x "$TOOL"
+
       - name: Restore the snapshot
         id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.STATE }}
-          key: snapshot-huggingface-candle-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: snapshot-huggingface-candle-
+          key: snapshot-${{ matrix.target.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: snapshot-${{ matrix.target.slug }}-
 
-      # Fails when a configured path is gone from Candle's main, which needs
-      # the config changed.
+      # Fails when a configured path is gone from the target's branch, which
+      # needs the config changed, or its board's URL isn't a project's.
       - name: Check the config
-        run: ./target/release/contribution-impact-ranking check-config "$TARGET" --repo candle --rev origin/main
+        run: ./"$TOOL" check-config "$TARGET" --repo clone --rev "$REV"
 
       # Re-fetches every open item (--full) when asked, and when the last
       # time was a week ago or more, or isn't known.
@@ -126,7 +184,7 @@ jobs:
           fi
           {
             echo '```'
-            ./target/release/contribution-impact-ranking snapshot --target "$TARGET" "${full[@]}"
+            ./"$TOOL" snapshot --target "$TARGET" "${full[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           if [ ${#full[@]} -gt 0 ]; then
@@ -139,7 +197,7 @@ jobs:
         run: |
           {
             echo '```'
-            ./target/release/contribution-impact-ranking report --target "$TARGET" --repo candle --rev origin/main --out "$OUT"
+            ./"$TOOL" report --target "$TARGET" --repo clone --rev "$REV" --out "$OUT"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -154,12 +212,12 @@ jobs:
         run: |
           if [ "$GITHUB_REF" = "refs/heads/main" ]; then
             git fetch -q --depth=1 origin main
-            echo "base=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+            git rev-parse FETCH_HEAD > "$HISTORY_BASE"
             if git cat-file -e "FETCH_HEAD:$HISTORY" 2>/dev/null; then
               git show "FETCH_HEAD:$HISTORY" > "$HISTORY"
             fi
           fi
-          ./target/release/contribution-impact-ranking count --target "$TARGET" --repo candle --rev origin/main --history "$HISTORY" | tee -a "$GITHUB_STEP_SUMMARY"
+          ./"$TOOL" count --target "$TARGET" --repo clone --rev "$REV" --history "$HISTORY" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # After the report, so the heads and facts it added are kept; and even
       # if it failed, so the next run doesn't fetch the snapshot again.
@@ -170,81 +228,127 @@ jobs:
           path: ${{ env.STATE }}
           key: ${{ steps.restore.outputs.cache-primary-key }}
 
+      # In its folder, <slug>/, so that the site job can download every
+      # report into one place: download-artifact puts a lone artifact's
+      # files where it puts the merged files of several.
       - name: Keep the report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: report
-          path: ${{ env.OUT }}
+          name: report-${{ matrix.target.slug }}
+          path: data/site
           retention-days: 14
 
-      # The history with the day's row, for the history job to commit; kept
-      # a week, so that job can be re-run.
+      # The history with the day's row, and the commit it was set on, for
+      # the history job to commit; kept a week, so that job can be re-run.
       - name: Keep the history
-        id: history
         if: ${{ steps.count.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: history
-          path: ${{ env.HISTORY }}
+          name: history-${{ matrix.target.slug }}
+          path: |
+            ${{ env.HISTORY }}
+            ${{ env.HISTORY_BASE }}
           retention-days: 7
 
-      # Only main's report is published, not one run by hand on a branch.
-      - name: Upload the page
-        id: page
-        if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ env.OUT }}
-          retention-days: 1
-
-      # Puts every open pull request on the board the repository variable
-      # PROJECT names (its URL), with the secret PROJECT_TOKEN, which has the
-      # project scope that GITHUB_TOKEN lacks. Off main, it only says what it
-      # would change. Last, so that a failure here doesn't keep the page
-      # from being deployed.
+      # Puts every open pull request on the board the target's [board]
+      # names, with the secret PROJECT_TOKEN, which has the project scope
+      # that GITHUB_TOKEN lacks. Off main, it only says what it would change.
+      # Last, so that a failure here doesn't keep the page from being
+      # deployed.
       # A first sync of Candle's backlog takes 45 minutes, more than is left
-      # of the job's hour after a cold build: it stops sending changes after
-      # 30, and the next day's run carries on. The step's timeout is in case
-      # one request hangs past that.
+      # of the job's hour after a cold snapshot: it stops sending changes
+      # after 30, and the next day's run carries on. The step's timeout is in
+      # case one request hangs past that.
       - name: Sync the board
-        if: ${{ vars.PROJECT != '' }}
+        if: ${{ matrix.target.board != '' }}
         timeout-minutes: 40
         env:
           GITHUB_TOKEN: ${{ secrets.PROJECT_TOKEN }}
-          PROJECT: ${{ vars.PROJECT }}
           PAGES: ${{ vars.PAGES }}
           PAGES_TOKEN: ${{ github.token }}
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
         run: |
           # Unset, or not given to a fork's pull request.
           if [ -z "$GITHUB_TOKEN" ]; then
-            echo "::warning::PROJECT names a board, but the secret PROJECT_TOKEN is not set here; not syncing it"
+            echo "::warning::$TARGET names a board, but the secret PROJECT_TOKEN is not set here; not syncing it"
             exit 0
           fi
           dry=()
           if [ "$ON_MAIN" != "true" ]; then
             dry=(--dry-run)
           fi
-          # Each item links to its row of the page, at the URL Pages serves
-          # it from: a custom domain's, or a user site's at the root.
+          # Each item links to its row of the target's page, in its folder of
+          # the site Pages serves: a custom domain's, or a user site's at the
+          # root.
           page=()
           if [ "$PAGES" = "true" ]; then
             if url=$(GH_TOKEN="$PAGES_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url) && [ -n "$url" ]; then
-              page=(--page "$url")
+              page=(--page "${url%/}/$SLUG/")
             else
-              echo "::warning::Pages gave no URL for the page; the board's items keep the links they have"
+              echo "::warning::Pages gave no URL for the site; the board's items keep the links they have"
             fi
           fi
           {
             echo '```'
-            ./target/release/contribution-impact-ranking sync-project --target "$TARGET" --repo candle --rev origin/main --project "$PROJECT" --minutes 30 "${page[@]}" "${dry[@]}"
+            ./"$TOOL" sync-project --target "$TARGET" --repo clone --rev "$REV" --minutes 30 "${page[@]}" "${dry[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Puts the reports together as the site: a folder per target and a page
+  # listing them. A target without a report this run stops it, so that no
+  # page goes missing from the site, which stays as it was. Off main, the
+  # site is only kept, for a look.
+  site:
+    needs: [build, report]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      page: ${{ steps.page.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the tool
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tool
+          path: tool
+
+      - name: Make the tool runnable
+        run: chmod +x "$TOOL"
+
+      # Each into reports/<slug>/.
+      - name: Get the reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: report-*
+          merge-multiple: true
+          path: reports
+
+      - name: Put the site together
+        run: ./"$TOOL" site --reports reports --out site --forward "$FORWARD" targets/*.toml
+
+      - name: Keep the site
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: site
+          retention-days: 7
+
+      # Only main's site is published, not one run by hand on a branch.
+      - name: Upload the page
+        id: page
+        if: ${{ github.ref == 'refs/heads/main' && vars.PAGES == 'true' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+          retention-days: 1
+
   deploy:
-    needs: report
-    # Once the page is uploaded, even if the board's sync after it failed.
-    if: ${{ !cancelled() && needs.report.outputs.page == 'success' }}
+    needs: site
+    if: ${{ !cancelled() && needs.site.outputs.page == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -260,33 +364,54 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-  # Commits the day's counts to main. Its own job, so that the only token
-  # that can push is never in the job that reads pull requests; it runs
+  # Commits each target's counts to main. Its own job, so that the only
+  # token that can push is never in a job that reads pull requests; it runs
   # nothing but git.
   history:
-    needs: report
-    # Once the counts are kept, even if the board's sync after them failed.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.report.outputs.history == 'success' }}
+    name: history ${{ matrix.target.slug }}
+    needs: [build, report]
+    # Once a target's counts are kept, even if its board's sync failed.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      # One at a time, so that their pushes to main don't race.
+      max-parallel: 1
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    env:
+      SLUG: ${{ matrix.target.slug }}
+      REPOSITORY: ${{ matrix.target.repository }}
+      HISTORY: history/${{ matrix.target.slug }}.csv
     steps:
-      # The commit the day's row was set on.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A target whose count failed has none.
+      - name: Get the day's counts
+        id: day
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ needs.report.outputs.base }}
-          fetch-depth: 0
+          name: history-${{ matrix.target.slug }}
+          path: ${{ runner.temp }}/day
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Read the commit they were set on
+        id: base
+        if: ${{ steps.day.outcome == 'success' }}
+        run: echo "sha=$(cat "$RUNNER_TEMP/day/$SLUG.base")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.base.outcome == 'success' }}
         with:
-          name: history
-          path: history
+          ref: ${{ steps.base.outputs.sha }}
+          fetch-depth: 0
 
       # The commit goes on top of main as it is now: git keeps what changed
       # since, or stops at a conflict rather than lose a row. A push made
       # with this token starts no workflow.
       - name: Commit the counts
+        if: ${{ steps.base.outcome == 'success' }}
         # For the commit, and for a rebase onto a main that moved.
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
@@ -294,6 +419,8 @@ jobs:
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
+          mkdir -p history
+          cp "$RUNNER_TEMP/day/$SLUG.csv" "$HISTORY"
           git add "$HISTORY"
           if git diff --cached --quiet; then
             echo "The counts are those already committed."
@@ -301,7 +428,7 @@ jobs:
           fi
           # The days of the rows added or changed.
           days=$(git diff --cached -U0 -- "$HISTORY" | sed -n 's/^+\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\),.*/\1/p' | paste -sd ' ' -)
-          git commit -q -m "Count the Candle backlog of $days"
+          git commit -q -m "Count the $REPOSITORY backlog of $days"
           for attempt in 1 2 3; do
             git fetch -q origin main
             git rebase -q FETCH_HEAD

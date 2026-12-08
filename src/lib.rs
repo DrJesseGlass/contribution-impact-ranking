@@ -23,6 +23,7 @@ pub mod repeats;
 pub mod repo;
 pub mod report;
 pub mod scores;
+pub mod site;
 pub mod snapshot;
 pub mod store;
 pub mod together;

@@ -13,7 +13,7 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
-use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemState};
+use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemKind, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::proposed::{self, Proposal};
 use contribution_impact_ranking::relations::{self, Related, Relation, Relations};
@@ -102,8 +102,8 @@ fn built_landing(
     let gathered = Gathered {
         facts: git.facts,
         moved: moved.to_vec(),
-        landing: (landing.iter())
-            .map(|(n, branch)| (*n, branch.to_string()))
+        landing: (git.landing.into_iter())
+            .chain(landing.iter().map(|(n, branch)| (*n, branch.to_string())))
             .collect(),
         conflicts: git.conflicts,
         ..Default::default()
@@ -2429,7 +2429,7 @@ fn a_days_counts_are_the_reports() {
     let report = report();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
-    let row = history::counts(&report, &fixture.items).unwrap();
+    let row = history::counts(&report).unwrap();
     let columns: Vec<&str> = row.iter().map(|(column, _)| column.as_str()).collect();
     assert_eq!(
         columns,
@@ -2461,6 +2461,13 @@ fn a_days_counts_are_the_reports() {
     // 46 open pull requests, and 9 open issues: closed #3582 isn't one.
     assert_eq!(value("pull_requests"), "46");
     assert_eq!(value("issues"), "9");
+    // Every open issue, as the report counts them for the site's root, not
+    // only those an open pull request fixes.
+    let open = (fixture.items.iter())
+        .filter(|item| item.kind == ItemKind::Issue && item.state == ItemState::Open)
+        .count();
+    assert_eq!(report.open_issues, open);
+    assert!(report.issues.len() < open, "{}", report.issues.len());
     for lane in Lane::ALL {
         assert_eq!(value(lane.name()), report.lanes[&lane].len().to_string());
     }
@@ -2480,7 +2487,7 @@ fn a_days_counts_are_the_reports() {
         synced_at: None,
         ..report
     };
-    assert!(history::counts(&unsynced, &fixture.items).is_err());
+    assert!(history::counts(&unsynced).is_err());
 }
 
 /// The kind of each relation, as JSON names it, which is its `kind()`.
@@ -3177,6 +3184,31 @@ fn together_says_a_plan_in_text_and_json() {
 
 /// The report of every open pull request, with each of `landing` landing
 /// on its branch.
+#[test]
+fn the_page_names_the_target_s_own_kinds_of_end_point() {
+    let (report, views) = built(&[]);
+    let html = report::html(&report, &views).unwrap();
+    for wording in [
+        "edit many <a href=\"#term-reach\">end points</a> (backends, examples or models); the",
+        "The code's end points (backends, examples and models) by directory",
+        "End points are the units the code is counted in (backends, examples and models).",
+    ] {
+        assert!(html.contains(wording), "{wording}");
+    }
+    // Candle's names appear in its own data, but not in what the page says.
+    for candle in ["change to Tensor::matmul", "such as a model", "by crate"] {
+        assert!(!html.contains(candle), "{candle}");
+    }
+    // Named as a target's config names them.
+    let mut lean = report;
+    lean.endpoints = [("areas".to_string(), 40)].into();
+    let html = report::html(&lean, &views).unwrap();
+    assert!(html.contains("The code's end points (areas) by directory"));
+    lean.endpoints.clear();
+    let html = report::html(&lean, &views).unwrap();
+    assert!(html.contains("The code's end points by directory"));
+}
+
 fn landing_on(landing: &[(u64, &str)]) -> (Report, Views) {
     built_landing(&[], &candle_config(), |_, _| {}, &[], landing)
 }

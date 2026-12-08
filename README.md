@@ -69,12 +69,13 @@ Milestone 3 puts the report in front of Candle's maintainers. A scheduled
 workflow (`.github/workflows/report.yml`, M3 step 1) runs `snapshot` and
 `report` daily, keeping the snapshot between runs in the Actions cache,
 and deploys the page to GitHub Pages:
-<https://drjesseglass.github.io/contribution-impact-ranking/>.
+<https://drjesseglass.github.io/contribution-impact-ranking/huggingface-candle/>.
 `sync-project` (step 2) puts every open PR on a GitHub project board, with
 its lane, place, risk tier, votes, review hours, types, topics, checks,
 cluster, stack and machines as fields to group, sort and filter by, writing
 only what changed since the last run: Candle's is
-<https://github.com/users/DrJesseGlass/projects/2>. The page opens on what
+<https://github.com/users/DrJesseGlass/projects/2>, as `[board]` in its
+TOML says. The page opens on what
 to do (step 3): the next reviews in each lane, the PRs to ask their authors
 to split, and those that may close, with every term explained; each row
 says why it is at its place, and each board item links to its row. Each
@@ -113,7 +114,12 @@ needs. The first (M4 step 1): a pull request that targets another branch,
 such as a release line, or another pull request's branch that lands there,
 is compared with that branch, and only with the pull requests that land
 there too. `[repository] branch` in the target's TOML names the branch
-`--rev` is.
+`--rev` is. The second (step 2): the workflow runs once per TOML in
+`targets/`, and publishes each target's page in a folder of its own, with
+a page listing them at the
+[site's root](https://drjesseglass.github.io/contribution-impact-ranking/),
+a history per target, and the board its TOML names; adding a target is
+adding its TOML.
 
 ## Documents
 

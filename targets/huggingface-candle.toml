@@ -18,6 +18,12 @@ name = "candle"
 # request's branch lands where that one does.
 branch = "main"
 
+# The GitHub project board the daily run keeps in step with the open pull
+# requests (`sync-project`), with the secret PROJECT_TOKEN. A target without
+# one has no board.
+[board]
+url = "https://github.com/users/DrJesseGlass/projects/2"
+
 # End points: the units blast radius is counted in. Each path a pattern
 # matches (a file or a directory) is one end point, and anything inside a
 # matched directory belongs to it.

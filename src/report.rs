@@ -60,6 +60,8 @@ pub struct Report {
     pub no_topic: Tally,
     /// Open issues a reported change fixes, by number.
     pub issues: Vec<IssueReport>,
+    /// Every open issue in the snapshot, fixed by a change or not.
+    pub open_issues: usize,
     /// Those issues as problems: issues that share a fix and name the same
     /// thing are one.
     pub problems: Vec<Problem>,
@@ -783,6 +785,9 @@ impl Report {
             no_topic: Tally::default(),
             changes: reports,
             issues: fixed_issues,
+            open_issues: (inputs.items.iter())
+                .filter(|item| item.kind == ItemKind::Issue && item.state == ItemState::Open)
+                .count(),
             problems,
             bumped,
             compared: gathered.facts.len(),
@@ -994,6 +999,12 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
             ));
         }
     }
+    for (branch, error) in &gathered.branch_conflicts_errors {
+        warnings.push(format!(
+            "conflicts among the pull requests that land on {branch} weren't found, so none of \
+             theirs are counted: {error}"
+        ));
+    }
     if let Some(error) = &gathered.conflicts_error {
         warnings.push(format!(
             "conflicts weren't found, so none are counted: {error}"
@@ -1049,6 +1060,22 @@ mod tests {
         assert_eq!(
             warnings(&gathered, "main"),
             ["conflicts weren't found, so none are counted: git merge-tree failed"]
+        );
+    }
+
+    #[test]
+    fn a_branch_s_conflicts_not_found_are_a_warning() {
+        let gathered = Gathered {
+            branch_conflicts_errors: [("release".to_string(), "git merge-tree failed".to_string())]
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            warnings(&gathered, "main"),
+            [
+                "conflicts among the pull requests that land on release weren't found, so none \
+                 of theirs are counted: git merge-tree failed"
+            ]
         );
     }
 

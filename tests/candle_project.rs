@@ -40,6 +40,7 @@ fn report() -> Report {
     let git = GitFixture::load(&root.join("tests/fixtures/huggingface-candle-git.json")).unwrap();
     let gathered = Gathered {
         facts: git.facts,
+        landing: git.landing,
         conflicts: git.conflicts,
         ..Default::default()
     };
