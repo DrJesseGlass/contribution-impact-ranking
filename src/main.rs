@@ -790,8 +790,8 @@ fn count(
     db: Option<PathBuf>,
     path: &Path,
 ) -> Result<ExitCode> {
-    let Built { report, items, .. } = build_report(target, repo_path, rev, db, &[], None)?;
-    let row = history::counts(&report, &items)?;
+    let Built { report, .. } = build_report(target, repo_path, rev, db, &[], None)?;
+    let row = history::counts(&report)?;
     let old = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -873,6 +873,7 @@ fn record_facts(
         repository: repo,
         rev: commit,
         facts: gathered.facts,
+        landing: gathered.landing,
         conflicts: gathered.conflicts,
         repeats,
         graph,

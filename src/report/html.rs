@@ -186,7 +186,6 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
     Ok(out)
 }
 
-/// A tab the script draws.
 /// The target's end point kinds, as its config names them, in brackets,
 /// `last` before the last: " (backends, examples and models)". None
 /// without any.
@@ -199,6 +198,7 @@ fn kinds(report: &Report, last: &str) -> String {
     }
 }
 
+/// A tab the script draws.
 fn view(out: &mut String, id: &str, name: &str, intro: &str) {
     let _ = writeln!(
         out,

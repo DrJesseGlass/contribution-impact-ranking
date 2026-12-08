@@ -130,14 +130,15 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What the root page says of a report: its open pull requests and issues,
-/// the day its snapshot was brought up to date, and the commit compared
-/// with. None when its JSON can't be read.
+/// What the root page says of a report: its open pull requests and issues
+/// (all of them, as the history counts them), the day its snapshot was
+/// brought up to date, and the commit compared with. None when its JSON
+/// can't be read.
 fn summary(json: &Path) -> Option<String> {
     let text = std::fs::read_to_string(json).ok()?;
     let report: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let count = |key: &str| report.get(key)?.as_array().map(Vec::len);
-    let (changes, issues) = (count("changes")?, count("issues")?);
+    let changes = report.get("changes")?.as_array()?.len();
+    let issues = usize::try_from(report.get("open_issues")?.as_u64()?).ok()?;
     let plural = |n: usize, one: &str| match n {
         1 => format!("1 {one}"),
         n => format!("{n} {one}s"),
@@ -355,7 +356,8 @@ mod tests {
             &reports,
             "o-candle",
             r#"{"rev": "origin/main", "commit": "27c71477232e245c413d7f8d8ce8d466d97fe5a5",
-                "synced_at": "2026-12-08T05:30:00Z", "changes": [1, 2], "issues": [3]}"#,
+                "synced_at": "2026-12-08T05:30:00Z", "changes": [1, 2], "issues": [],
+                "open_issues": 1}"#,
         );
         report(&reports, "o-lean", "not json");
         let both = [target("o-candle", "o/candle"), target("o-lean", "o/<lean>")];

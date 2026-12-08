@@ -2,6 +2,7 @@
 //! tests never call GitHub and don't drift as the live backlog moves, and
 //! facts read from the local clone for those items.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -109,14 +110,19 @@ impl Recorded {
 /// What the local clone says about a fixture's pull requests, recorded at
 /// the heads that fixture holds, so tests of stacks and machines run
 /// offline.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct GitFixture {
     /// `owner/name`, as in the [`Fixture`].
     pub repository: String,
     /// The commit the facts were read against.
     pub rev: String,
     pub facts: Vec<Facts>,
-    /// Conflicts among them, onto `rev`.
+    /// The changes that land on a branch other than `rev`'s, each with
+    /// the branch: their facts are compared with it, and they with the
+    /// changes that land there too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub landing: BTreeMap<u64, String>,
+    /// Conflicts among them, onto `rev`, or the branch each lands on.
     #[serde(default)]
     pub conflicts: Conflicts,
     /// Code repeated at `rev`.
@@ -171,6 +177,23 @@ pub fn to_ascii_json<T: Serialize>(value: &T) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_fixture_keeps_where_its_changes_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git.json");
+        let fixture = GitFixture {
+            landing: [(4, "release".to_string())].into(),
+            ..Default::default()
+        };
+        fixture.save(&path).unwrap();
+        assert_eq!(GitFixture::load(&path).unwrap().landing, fixture.landing);
+        // None, as Candle's, writes nothing.
+        GitFixture::default().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("landing"), "{text}");
+        assert!(GitFixture::load(&path).unwrap().landing.is_empty());
+    }
 
     /// A fixture file in an older shape: extra and missing fields beyond
     /// `repository` and the item numbers must not matter.

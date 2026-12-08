@@ -13,7 +13,7 @@ use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
-use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemState};
+use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemKind, ItemState};
 use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::proposed::{self, Proposal};
 use contribution_impact_ranking::relations::{self, Related, Relation, Relations};
@@ -102,8 +102,8 @@ fn built_landing(
     let gathered = Gathered {
         facts: git.facts,
         moved: moved.to_vec(),
-        landing: (landing.iter())
-            .map(|(n, branch)| (*n, branch.to_string()))
+        landing: (git.landing.into_iter())
+            .chain(landing.iter().map(|(n, branch)| (*n, branch.to_string())))
             .collect(),
         conflicts: git.conflicts,
         ..Default::default()
@@ -2429,7 +2429,7 @@ fn a_days_counts_are_the_reports() {
     let report = report();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
-    let row = history::counts(&report, &fixture.items).unwrap();
+    let row = history::counts(&report).unwrap();
     let columns: Vec<&str> = row.iter().map(|(column, _)| column.as_str()).collect();
     assert_eq!(
         columns,
@@ -2461,6 +2461,13 @@ fn a_days_counts_are_the_reports() {
     // 46 open pull requests, and 9 open issues: closed #3582 isn't one.
     assert_eq!(value("pull_requests"), "46");
     assert_eq!(value("issues"), "9");
+    // Every open issue, as the report counts them for the site's root, not
+    // only those an open pull request fixes.
+    let open = (fixture.items.iter())
+        .filter(|item| item.kind == ItemKind::Issue && item.state == ItemState::Open)
+        .count();
+    assert_eq!(report.open_issues, open);
+    assert!(report.issues.len() < open, "{}", report.issues.len());
     for lane in Lane::ALL {
         assert_eq!(value(lane.name()), report.lanes[&lane].len().to_string());
     }
@@ -2480,7 +2487,7 @@ fn a_days_counts_are_the_reports() {
         synced_at: None,
         ..report
     };
-    assert!(history::counts(&unsynced, &fixture.items).is_err());
+    assert!(history::counts(&unsynced).is_err());
 }
 
 /// The kind of each relation, as JSON names it, which is its `kind()`.

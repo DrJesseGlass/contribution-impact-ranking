@@ -5,7 +5,6 @@
 use anyhow::{Result, bail};
 
 use crate::checks;
-use crate::model::{Item, ItemKind, ItemState};
 use crate::order::Lane;
 use crate::report::Report;
 
@@ -13,14 +12,10 @@ use crate::report::Report;
 /// up to date (UTC), the commit changes were compared with, the open pull
 /// requests and issues, each lane's pull requests, and the pull requests
 /// breaking each check. A snapshot not known to be up to date has no day.
-pub fn counts(report: &Report, items: &[Item]) -> Result<Vec<(String, String)>> {
+pub fn counts(report: &Report) -> Result<Vec<(String, String)>> {
     let Some(day) = report.synced_at else {
         bail!("the snapshot has not been brought up to date: run `snapshot` first");
     };
-    let issues = items
-        .iter()
-        .filter(|item| item.kind == ItemKind::Issue && item.state == ItemState::Open)
-        .count();
     let mut row = vec![
         ("date".to_string(), day.strftime("%Y-%m-%d").to_string()),
         ("commit".to_string(), report.commit.clone()),
@@ -28,7 +23,7 @@ pub fn counts(report: &Report, items: &[Item]) -> Result<Vec<(String, String)>> 
             "pull_requests".to_string(),
             report.changes.len().to_string(),
         ),
-        ("issues".to_string(), issues.to_string()),
+        ("issues".to_string(), report.open_issues.to_string()),
     ];
     for lane in Lane::ALL {
         let count = report.lanes.get(&lane).map_or(0, Vec::len);

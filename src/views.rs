@@ -1448,6 +1448,7 @@ mod tests {
             no_topic: Tally::default(),
             changes,
             issues: Vec::new(),
+            open_issues: 0,
             problems: Vec::new(),
             bumped: Vec::new(),
             compared: 0,
