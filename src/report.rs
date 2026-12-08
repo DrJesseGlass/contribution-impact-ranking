@@ -492,11 +492,11 @@ impl Report {
                 })
             })
             .collect();
-        let together = |(a, b): (u64, u64)| branch(a) == branch(b);
+        // An overlap is of two changes alone, so those across branches
+        // are left out; duplicates are found on each branch by itself.
         let mut overlaps = workgraph::overlaps(&gathered.facts);
-        overlaps.retain(|overlap| together(overlap.pair));
-        let mut duplicates = workgraph::duplicates(&works);
-        duplicates.retain(|duplicate| together(duplicate.pair));
+        overlaps.retain(|overlap| branch(overlap.pair.0) == branch(overlap.pair.1));
+        let duplicates = workgraph::duplicates_by(&works, branch);
         let clusters = workgraph::clusters(&duplicates);
 
         let finder = Finder::new(repo);

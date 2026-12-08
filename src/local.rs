@@ -113,7 +113,9 @@ fn either(first: Option<String>, then: Option<String>) -> Option<String> {
 /// another branch. One that targets a branch an open change merges
 /// elsewhere, such as a release line merged back into `default`, lands
 /// where that change does, as a stack does: nothing in the snapshot tells
-/// a branch that stays from one made for a pull request.
+/// a branch that stays from one made for a pull request. A branch checked
+/// as a pull request is compared with the revision, and so is one stacked
+/// on it.
 pub fn landing(changes: &[&Item], repo: &str, default: &str) -> BTreeMap<u64, String> {
     let of: HashMap<u64, &Change> = changes
         .iter()
@@ -140,6 +142,8 @@ pub fn landing(changes: &[&Item], repo: &str, default: &str) -> BTreeMap<u64, St
         let mut seen = HashSet::from([item.number]);
         while change.base_ref != default {
             match heads.get(change.base_ref.as_str()) {
+                // Its `base_ref` is the revision as given.
+                Some(&proposed::NUMBER) => break,
                 Some(&base) if seen.insert(base) => change = of[&base],
                 _ => {
                     landing.insert(item.number, change.base_ref.clone());
@@ -525,6 +529,9 @@ mod tests {
             based(17, "o/n", "line", "main"),
             based(18, "o/n", "on-line", "line"),
             based(proposed::NUMBER, "o/n", "branch", "upstream/main"),
+            // Stacked on the branch checked: compared with the revision,
+            // as it is.
+            based(19, "o/n", "on-branch", "branch"),
         ];
         items[11].state = ItemState::Closed;
         let changes: Vec<&Item> = items.iter().collect();

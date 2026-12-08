@@ -24,6 +24,7 @@ use contribution_impact_ranking::scores::{Scorer, Tier};
 use contribution_impact_ranking::together::{self, Plan, Scope, Why};
 use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
+use contribution_impact_ranking::workgraph::Evidence;
 
 fn report() -> Report {
     report_of(&[])
@@ -3178,6 +3179,36 @@ fn together_says_a_plan_in_text_and_json() {
 /// on its branch.
 fn landing_on(landing: &[(u64, &str)]) -> (Report, Views) {
     built_landing(&[], &candle_config(), |_, _| {}, &[], landing)
+}
+
+#[test]
+fn duplicates_on_another_branch_are_found_among_its_changes_alone() {
+    // #3666 and #3667 each carry #3664's commits, as two backports of it
+    // would: on main both are stacked on it, and share only its work.
+    let carry = |_: &mut Vec<Item>, git: &mut GitFixture| {
+        let base = (git.facts.iter())
+            .find(|f| f.number == 3664)
+            .unwrap()
+            .commits
+            .clone();
+        for facts in (git.facts.iter_mut()).filter(|f| [3666, 3667].contains(&f.number)) {
+            facts.commits.splice(0..0, base.iter().cloned());
+        }
+    };
+    let built =
+        |landing: &[(u64, &str)]| built_landing(&[], &candle_config(), carry, &[], landing).0;
+    let pair = |report: &Report| {
+        (report.duplicates.iter())
+            .find(|d| d.pair == (3666, 3667))
+            .map(|d| d.evidence.clone())
+    };
+    let on_main = built(&[]);
+    assert_eq!(on_main.stack(3666).unwrap().bases, [3664]);
+    assert_eq!(on_main.stack(3667).unwrap().bases, [3664]);
+    assert_eq!(pair(&on_main), None);
+    // On a release line without #3664, they carry the same commits.
+    let on_release = built(&[(3666, "release"), (3667, "release")]);
+    assert_eq!(pair(&on_release), Some(vec![Evidence::SharedCommits(4)]));
 }
 
 #[test]
