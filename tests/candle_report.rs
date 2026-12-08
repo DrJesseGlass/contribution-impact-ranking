@@ -3177,6 +3177,31 @@ fn together_says_a_plan_in_text_and_json() {
 
 /// The report of every open pull request, with each of `landing` landing
 /// on its branch.
+#[test]
+fn the_page_names_the_target_s_own_kinds_of_end_point() {
+    let (report, views) = built(&[]);
+    let html = report::html(&report, &views).unwrap();
+    for wording in [
+        "edit many <a href=\"#term-reach\">end points</a> (backends, examples or models); the",
+        "The code's end points (backends, examples and models) by directory",
+        "End points are the units the code is counted in (backends, examples and models).",
+    ] {
+        assert!(html.contains(wording), "{wording}");
+    }
+    // Candle's names appear in its own data, but not in what the page says.
+    for candle in ["change to Tensor::matmul", "such as a model", "by crate"] {
+        assert!(!html.contains(candle), "{candle}");
+    }
+    // Named as a target's config names them.
+    let mut lean = report;
+    lean.endpoints = [("areas".to_string(), 40)].into();
+    let html = report::html(&lean, &views).unwrap();
+    assert!(html.contains("The code's end points (areas) by directory"));
+    lean.endpoints.clear();
+    let html = report::html(&lean, &views).unwrap();
+    assert!(html.contains("The code's end points by directory"));
+}
+
 fn landing_on(landing: &[(u64, &str)]) -> (Report, Views) {
     built_landing(&[], &candle_config(), |_, _| {}, &[], landing)
 }

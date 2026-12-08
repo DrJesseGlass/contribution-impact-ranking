@@ -167,10 +167,12 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         &mut out,
         "reach",
         "Reach map",
-        "The code's end points (models, examples, backends) by crate and directory, with the \
-         ones the selected pull request adds marked +, edits marked ~, and reaches through code \
-         marked >, with the way it reaches each. The more it reaches, the more a review has to \
-         check.",
+        &format!(
+            "The code's end points{} by directory, with the ones the selected pull request adds \
+             marked +, edits marked ~, and reaches through code marked >, with the way it \
+             reaches each. The more it reaches, the more a review has to check.",
+            kinds(report, "and")
+        ),
     );
     issues(&mut out, report);
     dependencies(&mut out, report);
@@ -185,6 +187,18 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
 }
 
 /// A tab the script draws.
+/// The target's end point kinds, as its config names them, in brackets,
+/// `last` before the last: " (backends, examples and models)". None
+/// without any.
+fn kinds(report: &Report, last: &str) -> String {
+    let names: Vec<String> = report.endpoints.keys().map(|kind| esc(kind)).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => format!(" ({one})"),
+        [rest @ .., end] => format!(" ({} {last} {end})", rest.join(", ")),
+    }
+}
+
 fn view(out: &mut String, id: &str, name: &str, intro: &str) {
     let _ = writeln!(
         out,
@@ -322,7 +336,7 @@ fn todo(out: &mut String, report: &Report) {
          it, and each lane is a queue to review from the top. The <b>fast</b> lane holds low-risk \
          changes, to review in batches, several at a sitting; the <b>careful</b> lane holds \
          high-risk ones, which change <a href=\"#term-tier\">careful files</a> or edit many \
-         <a href=\"#term-reach\">end points</a> (models, backends, examples); the \
+         <a href=\"#term-reach\">end points</a>{}; the \
          <b>standard</b> lane holds the rest. Within a lane, pull requests go by a \
          <a href=\"#term-lane\">score</a>: their <a href=\"#term-votes\">votes</a> \
          (thumbs-up, their own and those of the issues they fix) and the open pull requests they \
@@ -333,6 +347,7 @@ fn todo(out: &mut String, report: &Report) {
          <a href=\"#glossary\">How to read this report</a>, after these lists.</p>\n\
          <div class=\"todo-lists\">\n<div>\n<h4>Review next</h4>",
         report.changes.len(),
+        kinds(report, "or"),
         report.lines_per_hour
     );
     for lane in Lane::ALL {
@@ -369,8 +384,8 @@ fn todo(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
         "</div>\n<div>\n<h4>Ask the authors to split</h4>\n<p>Pull requests too large for one \
-         review (more than {:.0} effective lines), or that add an end point, such as a model, and \
-         also edit others, which is better reviewed apart: {}. The first, in review order:</p>",
+         review (more than {:.0} effective lines), or that add an end point and also edit \
+         others, which is better reviewed apart: {}. The first, in review order:</p>",
         report.one_review,
         tally(report, &split)
     );
@@ -1304,8 +1319,7 @@ fn principle(report: &Report, name: &str) -> String {
              nothing to duplicate. Usually one is kept, or one is built on the other."
         }
         "edits-others" => {
-            "It adds an end point, such as a model or a backend, and also edits end points it \
-             doesn't add. An addition is reviewed as a whole of its own, and the other edits \
+            "It adds an end point and also edits end points it doesn't add. An addition is reviewed as a whole of its own, and the other edits \
              are a pull request of their own."
         }
         "copies-code" => {
@@ -2229,12 +2243,13 @@ fn glossary(out: &mut String, report: &Report) {
             "reach",
             "Reach and end points",
             format!(
-                "End points are the units the code is counted in: each model, example and \
-                 backend. A pull request's reach is the end points its files fall in: +N it adds, \
-                 ~N it edits. Shared files, which other code depends on, are in no end point. Its \
-                 blast radius is, of each kind's end points, those it edits and those whose code \
-                 uses code it edits, directly or through other code: a change to \
-                 Tensor::matmul reaches every model that multiplies. {}",
+                "End points are the units the code is counted in{}. A pull request's reach is \
+                 the end points its files fall in: +N it adds, ~N it edits. Shared files, which \
+                 other code depends on, are in no end point. Its blast radius is, of each kind's \
+                 end points, those it edits and those whose code uses code it edits, directly or \
+                 through other code: a change to a function many call reaches every end point \
+                 whose code calls it. {}",
+                kinds(report, "and"),
                 match &report.graph.error {
                     Some(_) => "The code graph wasn't built for this report, so it reaches \
                                 none through code."

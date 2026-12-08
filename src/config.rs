@@ -18,12 +18,17 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::model::ItemKind;
+use crate::project::BoardRef;
 use crate::repo::Tree;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub repository: Repository,
+    /// The GitHub project board the daily run keeps in step with the open
+    /// pull requests, if there is one.
+    #[serde(default)]
+    pub board: Option<Board>,
     /// End point kinds (e.g. `models`, `examples`, `backends`): the units
     /// blast radius is counted in.
     pub endpoints: BTreeMap<String, EndpointKind>,
@@ -293,6 +298,22 @@ fn main_branch() -> String {
     "main".to_string()
 }
 
+impl Repository {
+    /// `owner-name`: what its snapshot, work clone, report, history and
+    /// page are named by.
+    pub fn slug(&self) -> String {
+        format!("{}-{}", self.owner, self.name)
+    }
+}
+
+/// A GitHub project board.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    /// Its URL, e.g. https://github.com/users/<login>/projects/<number>.
+    pub url: String,
+}
+
 /// Each path the `paths` patterns match (a file or a directory), minus
 /// `exclude`, is one end point. Anything inside a matched directory belongs
 /// to that end point rather than being one itself.
@@ -406,6 +427,14 @@ pub type Endpoints = BTreeMap<String, Vec<String>>;
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
+    }
+
+    /// The board `[board]` names, if any.
+    pub fn board(&self) -> Result<Option<BoardRef>> {
+        self.board
+            .as_ref()
+            .map(|board| board.url.parse())
+            .transpose()
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -613,6 +642,9 @@ impl Config {
         }
         if self.repeats.min_tokens < 8 {
             problems.push(problem("repeats.min_tokens", "must be at least 8"));
+        }
+        if let Err(err) = self.board() {
+            problems.push(problem("board.url", format!("{err:#}")));
         }
 
         if problems.is_empty() {
@@ -946,6 +978,24 @@ mod tests {
     }
 
     const HEADER: &str = "[repository]\nowner = \"o\"\nname = \"n\"\n";
+
+    #[test]
+    fn a_board_is_a_project_s_url() {
+        let with = |url: &str| {
+            format!("{HEADER}[board]\nurl = \"{url}\"\n[endpoints.models]\npaths = [\"models/*\"]")
+        };
+        let good = Config::parse(&with("https://github.com/orgs/o/projects/7")).unwrap();
+        let board = good.board().unwrap().unwrap();
+        assert!(board.organization && board.login == "o" && board.number == 7);
+        assert!(good.check(&tree()).is_ok());
+        let problems = check(&with("https://github.com/o/n")).unwrap_err();
+        assert_eq!(locations(&problems), ["board.url"]);
+        let none = Config::parse(&format!(
+            "{HEADER}[endpoints.models]\npaths = [\"models/*\"]"
+        ));
+        assert!(none.unwrap().board().unwrap().is_none());
+        assert_eq!(good.repository.slug(), "o-n");
+    }
 
     #[test]
     fn resolves_files_and_directories_as_end_points() {

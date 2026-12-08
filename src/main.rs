@@ -21,6 +21,7 @@ use contribution_impact_ranking::repeats;
 use contribution_impact_ranking::repo::{self, WorkClone};
 use contribution_impact_ranking::report::{self, Inputs, Report};
 use contribution_impact_ranking::scores::Scorer;
+use contribution_impact_ranking::site;
 use contribution_impact_ranking::snapshot;
 use contribution_impact_ranking::store::Store;
 use contribution_impact_ranking::together::{self, Scope};
@@ -299,8 +300,9 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
         /// The board's URL, e.g. https://github.com/users/<login>/projects/<number>.
+        /// Defaults to the target's `[board]`.
         #[arg(long)]
-        project: BoardRef,
+        project: Option<BoardRef>,
         /// Read the board and say what would change, without changing it.
         #[arg(long)]
         dry_run: bool,
@@ -318,6 +320,32 @@ enum Command {
         /// more than 10, is refused: the report is more likely broken.
         #[arg(long)]
         allow_archive: bool,
+    },
+    /// Lists targets as JSON, for the daily workflow's matrix: each one's
+    /// TOML, slug (`owner-name`), repository, branch and board.
+    Targets {
+        /// The targets' TOML files.
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
+    },
+    /// Puts the site together: each target's report, from
+    /// `<reports>/report-<slug>/`, in `<out>/<slug>/`, and a page listing
+    /// them in `<out>/index.html`. A target without a report stops it.
+    Site {
+        /// Where the reports are, one folder each, as the workflow
+        /// downloads them.
+        #[arg(long)]
+        reports: PathBuf,
+        /// The site's folder.
+        #[arg(long)]
+        out: PathBuf,
+        /// A target's slug: a link to the root with a fragment goes on to
+        /// its page, for links from when its report was the whole site.
+        #[arg(long)]
+        forward: Option<String>,
+        /// The targets' TOML files.
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
     },
 }
 
@@ -422,7 +450,12 @@ fn main() -> Result<ExitCode> {
             &repo,
             &rev,
             db,
-            project,
+            match project {
+                Some(project) => project,
+                None => Config::load(&target)?.board()?.with_context(|| {
+                    format!("no --project, and {} has no [board]", target.display())
+                })?,
+            },
             SyncRun {
                 dry_run,
                 minutes,
@@ -430,14 +463,32 @@ fn main() -> Result<ExitCode> {
                 allow_archive,
             },
         ),
+        Command::Targets { targets } => {
+            println!("{}", serde_json::to_string(&site::targets(&targets)?)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Site {
+            reports,
+            out,
+            forward,
+            targets,
+        } => {
+            let targets = site::targets(&targets)?;
+            site::build(&targets, &reports, &out, forward.as_deref())?;
+            println!(
+                "{}: {}",
+                out.join("index.html").display(),
+                (targets.iter().map(|t| t.slug.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
 fn default_db(repository: &Repository) -> PathBuf {
-    PathBuf::from(format!(
-        "data/{}-{}.sqlite",
-        repository.owner, repository.name
-    ))
+    PathBuf::from(format!("data/{}.sqlite", repository.slug()))
 }
 
 /// Builds the report `analyze` prints and `report` writes, with the branch
