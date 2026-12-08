@@ -4,7 +4,7 @@
 //! every tab.
 //! See `tests/candle_stacks.rs` for re-recording the git fixture.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use contribution_impact_ranking::classify::Classifier;
@@ -18,9 +18,10 @@ use contribution_impact_ranking::order::{self, Lane};
 use contribution_impact_ranking::proposed::{self, Proposal};
 use contribution_impact_ranking::relations::{self, Related, Relation, Relations};
 use contribution_impact_ranking::repeats::{ChangeCopies, Cut, FamilyRef, Repeats, Replaced};
-use contribution_impact_ranking::repo::{Branch, BranchCommit, Tree};
+use contribution_impact_ranking::repo::{Branch, BranchCommit, Tree, WorkClone};
 use contribution_impact_ranking::report::{self, BumpReport, Bumped, Inputs, Report, TopicCount};
 use contribution_impact_ranking::scores::{Scorer, Tier};
+use contribution_impact_ranking::together::{self, Plan, Scope, Why};
 use contribution_impact_ranking::topics::{self, Topics};
 use contribution_impact_ranking::views::{self, Edge, EdgeKind, TreeNode, Views};
 
@@ -113,6 +114,18 @@ fn built_moving(
     });
     let views = Views::build(&report, &items.items, &classifier);
     (report, views)
+}
+
+/// The views of `report`, a report of the fixtures with Candle's config.
+fn views_of(report: &Report) -> Views {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = Config::parse(&candle_config()).unwrap();
+    let listing =
+        std::fs::read_to_string(root.join("tests/fixtures/huggingface-candle-tree.txt")).unwrap();
+    let tree = Tree::from_files(listing.lines().filter(|line| !line.starts_with('#')));
+    let classifier = Classifier::new(&config, tree).unwrap();
+    let items = Fixture::load(&root.join("tests/fixtures/huggingface-candle.json")).unwrap();
+    Views::build(report, &items.items, &classifier)
 }
 
 /// The problem that holds issue `number` in the HTML: its `<tbody>`.
@@ -1572,6 +1585,7 @@ fn the_page_opens_on_what_to_do_then_the_topics() {
         [
             "overview",
             "review",
+            "together",
             "checks",
             "graph",
             "duplicates",
@@ -2701,4 +2715,450 @@ fn a_branch_relates_to_open_work_as_the_pull_request_it_would_open() {
     let first = &value["changes"][0]["related"][0];
     assert_eq!(first["number"], 4079);
     assert_eq!(first["relations"][0]["kind"], "duplicates");
+}
+
+/// Whether two of a plan's changes can't both be merged: they conflict, or
+/// look like the same work.
+fn exclusive(relations: &Relations, a: u64, b: u64) -> bool {
+    relations
+        .between(a, b)
+        .iter()
+        .any(|r| matches!(r, Relation::Conflicts { .. } | Relation::Duplicates { .. }))
+}
+
+fn why(plan: &Plan, number: u64) -> Option<Why> {
+    plan.left_out
+        .iter()
+        .find(|l| l.number == number)
+        .map(|l| l.why.clone())
+}
+
+#[test]
+fn a_lanes_plan_merges_the_set_worth_most_and_says_why_of_the_rest() {
+    let report = report();
+    let relations = Relations::new(&report);
+    let plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 12));
+    assert_eq!(plan.scope, "standard lane");
+    assert_eq!(plan.considered, report.lanes[&Lane::Standard][..12]);
+    assert_eq!(plan.merge, [3082, 3724, 3526, 4113, 4082]);
+    // #3724, #3823 and #4059 look like the same work: the one worth most
+    // is merged.
+    assert_eq!(why(&plan, 3823), Some(Why::SameWork { with: 3724 }));
+    assert_eq!(why(&plan, 4059), Some(Why::SameWork { with: 3724 }));
+    assert_eq!(why(&plan, 4079), Some(Why::SameWork { with: 4082 }));
+    let score = |n: u64| report.change(n).unwrap().score;
+    assert!(score(3724) > score(3823) && score(3724) > score(4059));
+    assert_eq!(
+        why(&plan, 3612),
+        Some(Why::Conflicts {
+            with: 3724,
+            files: vec!["candle-nn/tests/ops.rs".into()]
+        })
+    );
+    assert_eq!(why(&plan, 3613), Some(Why::ConflictsWithRev));
+    // Each change considered is merged or left out, once, and the left out
+    // are in the order considered.
+    let mut all: Vec<u64> = plan.merge.clone();
+    all.extend(plan.left_out.iter().map(|l| l.number));
+    all.sort_unstable();
+    let mut considered = plan.considered.clone();
+    considered.sort_unstable();
+    assert_eq!(all, considered);
+    let out: Vec<u64> = plan.left_out.iter().map(|l| l.number).collect();
+    let mut in_order = out.clone();
+    in_order.sort_by_key(|n| plan.considered.iter().position(|c| c == n));
+    assert_eq!(out, in_order);
+    for (i, &a) in plan.merge.iter().enumerate() {
+        for &b in &plan.merge[i + 1..] {
+            assert!(!exclusive(&relations, a, b), "#{a} and #{b}");
+        }
+    }
+    assert!(!plan.merged);
+    // Its edges join changes considered.
+    assert!(plan.edges.contains(&together::Edge {
+        from: 3612,
+        to: 3724,
+        kind: "conflicts"
+    }));
+    for edge in &plan.edges {
+        assert!(plan.considered.contains(&edge.from) && plan.considered.contains(&edge.to));
+    }
+    for kind in ["duplicates", "change-same-items"] {
+        assert!(plan.edges.contains(&together::Edge {
+            from: 3724,
+            to: 3823,
+            kind
+        }));
+    }
+    // The first few only.
+    let plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 3));
+    assert_eq!(plan.considered, [3082, 3724, 3526]);
+    // Each lane that holds changes is planned.
+    let mut emptied = report_of(&[]);
+    assert_eq!(together::lanes(&emptied, 5).len(), 3);
+    emptied.lanes.insert(Lane::Careful, Vec::new());
+    assert_eq!(
+        together::lanes(&emptied, 5),
+        [Scope::Lane(Lane::Fast, 5), Scope::Lane(Lane::Standard, 5)]
+    );
+    // The same work isn't merged twice, even where it merges cleanly.
+    let (report, _) = built_editing(&[], &candle_config(), |_, git| {
+        git.conflicts
+            .pairs
+            .retain(|c| ![3823, 4059].contains(&c.pair.0) && ![3823, 4059].contains(&c.pair.1));
+    });
+    let relations = Relations::new(&report);
+    assert!(
+        !relations
+            .between(3724, 3823)
+            .iter()
+            .any(|r| matches!(r, Relation::Conflicts { .. }))
+    );
+    let plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 12));
+    assert_eq!(why(&plan, 3823), Some(Why::SameWork { with: 3724 }));
+    assert_eq!(why(&plan, 4059), Some(Why::SameWork { with: 3724 }));
+}
+
+#[test]
+fn a_topics_plan_takes_its_first_in_review_order_with_drafts_last() {
+    let report = report();
+    let relations = Relations::new(&report);
+    let topic = "model-abstraction/kv-cache";
+    let plan = together::plan(&report, &relations, &Scope::Topic(topic.into(), 12));
+    assert_eq!(plan.scope, format!("topic {topic}"));
+    assert_eq!(plan.considered, [3236, 4113, 3684, 3665, 3768]);
+    assert!(report.change(3768).unwrap().draft);
+    assert_eq!(why(&plan, 3768), Some(Why::Draft));
+    assert_eq!(plan.merge, [3236, 4113, 3665]);
+    // Changes with a subtopic have the topic too, and a draft comes after
+    // the ready ones of later lanes.
+    let plan = together::plan(
+        &report,
+        &relations,
+        &Scope::Topic("model-abstraction".into(), 40),
+    );
+    assert_eq!(report.change(3768).unwrap().lane, Lane::Standard);
+    assert_eq!(report.change(4110).unwrap().lane, Lane::Careful);
+    assert!(plan.considered.contains(&4110));
+    assert_eq!(plan.considered.last(), Some(&3768));
+    // Chosen ones are considered once each.
+    let plan = together::plan(&report, &relations, &Scope::Chosen(vec![3082, 3724, 3082]));
+    assert_eq!(plan.considered, [3082, 3724]);
+    assert_eq!(plan.merge, [3082, 3724]);
+}
+
+#[test]
+fn a_plan_says_which_open_changes_then_need_a_rebase() {
+    let report = report();
+    let relations = Relations::new(&report);
+    let plan = together::plan(&report, &relations, &Scope::Topic("performance".into(), 12));
+    assert!(plan.merge.contains(&3823) && plan.merge.contains(&3612));
+    // #3724 isn't of the topic, and conflicts with two to merge.
+    assert!(!plan.considered.contains(&3724));
+    let numbers: Vec<(u64, Vec<u64>)> = plan
+        .rebase
+        .iter()
+        .map(|r| (r.number, r.with.iter().map(|w| w.number).collect()))
+        .collect();
+    assert_eq!(numbers, [(3724, vec![3823, 3612])]);
+    for rebase in &plan.rebase {
+        for with in &rebase.with {
+            let pair = (
+                rebase.number.min(with.number),
+                rebase.number.max(with.number),
+            );
+            let conflict = report
+                .conflicts
+                .pairs
+                .iter()
+                .find(|c| c.pair == pair)
+                .unwrap();
+            assert_eq!(with.files, conflict.files);
+        }
+    }
+    // Of the lane, none.
+    let plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 12));
+    assert!(plan.rebase.is_empty());
+}
+
+#[test]
+fn a_change_stacked_on_others_is_merged_after_them_or_left_out() {
+    // The #3668 stack, as if it merged onto the revision.
+    let (report, _) = built_editing(&[], &candle_config(), |_, git| {
+        git.conflicts
+            .with_rev
+            .retain(|n| !(3664..=3668).contains(n));
+    });
+    let relations = Relations::new(&report);
+    let chosen = vec![3668, 3667, 3666, 3665, 3664];
+    let plan = together::plan(&report, &relations, &Scope::Chosen(chosen.clone()));
+    assert_eq!(plan.considered, chosen);
+    assert_eq!(plan.merge.len(), 5);
+    assert_eq!(plan.merge.last(), Some(&3668));
+    for base in [3664, 3665, 3666, 3667] {
+        assert!(plan.edges.contains(&together::Edge {
+            from: 3668,
+            to: base,
+            kind: "stacked-on"
+        }));
+    }
+    // Without all its bases it can't be merged.
+    let plan = together::plan(&report, &relations, &Scope::Chosen(vec![3668, 3666]));
+    assert_eq!(plan.merge, [3666]);
+    assert_eq!(why(&plan, 3668), Some(Why::StackedOn { base: 3664 }));
+    // Nor with a base that doesn't merge onto the revision.
+    let report = report_of(&[]);
+    let relations = Relations::new(&report);
+    let plan = together::plan(&report, &relations, &Scope::Chosen(chosen));
+    assert_eq!(why(&plan, 3667), Some(Why::ConflictsWithRev));
+    assert_eq!(why(&plan, 3668), Some(Why::ConflictsWithRev));
+    let plan = together::plan(&report, &relations, &Scope::Chosen(vec![3666, 3667]));
+    assert_eq!(plan.merge, [3666]);
+}
+
+/// Runs git in `dir` with the user's config hidden.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_plan_is_merged_with_git_one_change_at_a_time() {
+    let report = report();
+    let relations = Relations::new(&report);
+    let mut plan = together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 12));
+    assert_eq!(plan.merge, [3082, 3724, 3526, 4113, 4082]);
+    // A repository where #3724 and #3526 edit the same line, and #4113's
+    // head isn't known.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    let file = |edit: Option<(usize, &str)>| -> String {
+        (1..=12)
+            .map(|n| match edit {
+                Some((at, text)) if at == n => format!("line {n} {text}\n"),
+                _ => format!("line {n}\n"),
+            })
+            .collect()
+    };
+    let commit = |name: &str, edit: Option<(usize, &str)>| {
+        if name != "main" {
+            git(&source, &["checkout", "-q", "-B", name, "main"]);
+        }
+        std::fs::write(source.join("a.txt"), file(edit)).unwrap();
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "--no-verify", "-m", name]);
+        git(&source, &["rev-parse", "HEAD"])
+    };
+    let main = commit("main", None);
+    let heads: HashMap<u64, String> = [
+        (3082, commit("a", Some((1, "a")))),
+        (3724, commit("b", Some((4, "b")))),
+        (3526, commit("c", Some((4, "c")))),
+        (4082, commit("d", Some((10, "d")))),
+    ]
+    .into();
+    let work = WorkClone::open(&dir.path().join("work.git"), &source).unwrap();
+    let merges = work.merges().unwrap();
+    plan.merge_with(&report, &relations, &merges, &main, &heads)
+        .unwrap();
+    assert!(plan.merged);
+    assert_eq!(plan.merge, [3082, 3724, 4082]);
+    assert_eq!(
+        why(&plan, 3526),
+        Some(Why::Together {
+            files: vec!["a.txt".into()]
+        })
+    );
+    assert_eq!(why(&plan, 4113), Some(Why::Unread));
+    // What was left out before is still, in the order considered.
+    assert_eq!(why(&plan, 3823), Some(Why::SameWork { with: 3724 }));
+    let out: Vec<u64> = plan.left_out.iter().map(|l| l.number).collect();
+    let mut in_order = out.clone();
+    in_order.sort_by_key(|n| plan.considered.iter().position(|c| c == n));
+    assert_eq!(out, in_order);
+    assert_eq!(out.len() + plan.merge.len(), plan.considered.len());
+    // Left out by git, #3823 no longer keeps out #4059, the same work, and
+    // what then needs a rebase is said again.
+    let mut plan = together::plan(&report, &relations, &Scope::Topic("performance".into(), 12));
+    assert_eq!(plan.merge, [3666, 3823, 3612, 3722, 3665]);
+    assert_eq!(why(&plan, 4059), Some(Why::SameWork { with: 3823 }));
+    assert_eq!(plan.rebase.len(), 1);
+    let heads: HashMap<u64, String> = [
+        (3666, commit("e", Some((1, "e")))),
+        (3612, commit("f", Some((4, "f")))),
+        (3722, commit("g", Some((7, "g")))),
+        (3665, commit("h", Some((10, "h")))),
+        (4059, commit("i", Some((12, "i")))),
+    ]
+    .into();
+    let work = WorkClone::open(&dir.path().join("work.git"), &source).unwrap();
+    let merges = work.merges().unwrap();
+    plan.merge_with(&report, &relations, &merges, &main, &heads)
+        .unwrap();
+    assert_eq!(why(&plan, 3823), Some(Why::Unread));
+    assert_eq!(plan.merge, [3666, 4059, 3612, 3722, 3665]);
+    assert_eq!(why(&plan, 4059), None);
+    // Every reason names a change merged.
+    for left in &plan.left_out {
+        match &left.why {
+            Why::SameWork { with } | Why::Conflicts { with, .. } => {
+                assert!(plan.merge.contains(with), "{left:?}")
+            }
+            Why::StackedOn { base } => assert!(!plan.merge.contains(base), "{left:?}"),
+            _ => {}
+        }
+    }
+    let rebase: Vec<(u64, Vec<u64>)> = plan
+        .rebase
+        .iter()
+        .map(|r| (r.number, r.with.iter().map(|w| w.number).collect()))
+        .collect();
+    // #3526 conflicts with #4059 too.
+    assert_eq!(rebase, [(3724, vec![4059, 3612]), (3526, vec![4059])]);
+    // The page's plans: each lane's, and each topic's with two or more
+    // changes, all merged.
+    let plans = together::plans(&report, &merges, &main, &HashMap::new()).unwrap();
+    let mut scopes = vec![
+        "fast lane".to_string(),
+        "standard lane".into(),
+        "careful lane".into(),
+    ];
+    scopes.extend(
+        report
+            .topics
+            .iter()
+            .filter(|t| t.changes >= 2)
+            .map(|t| format!("topic {}", t.name)),
+    );
+    assert!(scopes.len() > 3 && report.topics.iter().any(|t| t.changes == 1));
+    assert_eq!(
+        plans.iter().map(|p| p.scope.clone()).collect::<Vec<_>>(),
+        scopes
+    );
+    // Put in the report; and if git fails, as on a head it can't read, a
+    // warning instead.
+    let mut with_plans = report_of(&[]);
+    let warnings = with_plans.warnings.len();
+    together::put_in(&mut with_plans, &work, &HashMap::new());
+    assert_eq!(with_plans.together.len(), plans.len());
+    assert_eq!(with_plans.warnings.len(), warnings);
+    let unreadable: HashMap<u64, String> = [(3082, "0".repeat(40))].into();
+    together::put_in(&mut with_plans, &work, &unreadable);
+    assert_eq!(with_plans.together.len(), plans.len());
+    assert_eq!(with_plans.warnings.len(), warnings + 1);
+    assert!(
+        with_plans.warnings[warnings]
+            .starts_with("which pull requests to merge together wasn't found: ")
+    );
+    for plan in &plans {
+        assert!(plan.merged && plan.merge.is_empty(), "{}", plan.scope);
+        assert_eq!(plan.considered.len().min(12), plan.considered.len());
+    }
+}
+
+#[test]
+fn the_merge_together_tab_lists_each_plan() {
+    let (mut report, _) = views();
+    let html = report::html(&report, &views().1).unwrap();
+    assert!(html.contains("<section id=\"together\" class=\"tab\">"));
+    assert!(html.contains("No plans"));
+    let relations = Relations::new(&report);
+    report.together = vec![
+        together::plan(&report, &relations, &Scope::Lane(Lane::Standard, 12)),
+        together::plan(
+            &report,
+            &relations,
+            &Scope::Topic("model-abstraction/kv-cache".into(), 12),
+        ),
+    ];
+    let views = views_of(&report);
+    assert_eq!(views.together, report.together);
+    assert_eq!(
+        views.prs[&3724].score,
+        (report.change(3724).unwrap().score * 100.0).round() / 100.0
+    );
+    let html = report::html(&report, &views).unwrap();
+    let start = html
+        .find("<div class=\"plan entry\" data-plan=\"standard lane\">")
+        .unwrap();
+    let plan = &html[start..start + html[start..].find("</div>").unwrap()];
+    assert!(plan.contains("<h3>Standard lane: merge 5 of its first 12</h3>"));
+    assert!(plan.contains("; not merged with git"));
+    // Merged in order, each linked.
+    let merge = &plan[plan.find("<ol class=\"merge\">").unwrap()..plan.find("</ol>").unwrap()];
+    let at: Vec<usize> = [3082, 3724, 3526, 4113, 4082]
+        .iter()
+        .map(|n| {
+            merge
+                .find(&format!("<a href=\"#pr-{n}\">#{n}</a>"))
+                .unwrap()
+        })
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]));
+    assert!(plan.contains("; the same work as <a href=\"#pr-3724\">#3724</a></small>"));
+    assert!(plan.contains(
+        "; conflicts with <a href=\"#pr-3724\">#3724</a> in <code>candle-nn/tests/ops.rs</code>"
+    ));
+    assert!(html.contains("data-plan=\"topic model-abstraction/kv-cache\""));
+    assert!(html.contains("<h3>Topic model-abstraction/kv-cache: merge 3 of its first 5</h3>"));
+    assert!(html.contains("; a draft</small>"));
+    assert!(!html.contains("No plans"));
+}
+
+#[test]
+fn together_says_a_plan_in_text_and_json() {
+    let report = report();
+    let relations = Relations::new(&report);
+    let plan = together::plan(&report, &relations, &Scope::Topic("performance".into(), 12));
+    let text = report::together_text(std::slice::from_ref(&plan), &report);
+    assert!(text.is_ascii());
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("Topic performance, its first 12: merge 5, in this order (score ")
+    );
+    let first = report.change(plan.merge[0]).unwrap();
+    assert_eq!(
+        lines[1],
+        format!(
+            "   1. #{} {} #{}, score {:.2}: {}",
+            first.number,
+            first.lane.name(),
+            first.rank,
+            first.score,
+            first.title
+        )
+    );
+    assert!(text.contains(&format!(
+        "\n    #4059 standard #{}: the same work as #3823\n",
+        report.change(4059).unwrap().rank
+    )));
+    assert!(
+        text.contains(
+            "  Then needing a rebase, 1:\n    #3724 standard #2: conflicts with #3823 in "
+        )
+    );
+    assert!(text.ends_with("  Not merged with git: chosen from the conflicts of each pair.\n"));
+    let json: serde_json::Value = serde_json::from_str(&to_ascii_json(&plan).unwrap()).unwrap();
+    let left = json["left_out"].as_array().unwrap();
+    let same = left.iter().find(|l| l["number"] == 4059).unwrap();
+    assert_eq!(
+        same["why"],
+        serde_json::json!({"kind": "same-work", "with": 3823})
+    );
+    assert_eq!(json["rebase"][0]["with"][0]["number"], 3823);
 }

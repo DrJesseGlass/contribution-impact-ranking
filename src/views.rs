@@ -55,6 +55,9 @@ pub struct Views {
     pub endpoints: Vec<String>,
     /// The work graph and tree of each topic's PRs, for the topic filter.
     pub topics: Vec<TopicView>,
+    /// Which PRs to merge together, of each lane's first few and each
+    /// topic's, as the report has them.
+    pub together: Vec<crate::together::Plan>,
 }
 
 /// What the page shows filtered to one topic.
@@ -121,6 +124,7 @@ impl Views {
                 .map(|step| (step.file.clone(), step.item.clone()))
                 .collect(),
             endpoints,
+            together: report.together.clone(),
             topics: report
                 .topics
                 .iter()
@@ -178,6 +182,8 @@ pub struct Pr {
     pub tier: Tier,
     pub lane: Lane,
     pub rank: usize,
+    /// Its score, to two places.
+    pub score: f64,
     pub votes: u64,
     /// Effective lines, and the review they suggest in minutes, of its own
     /// commits for a stacked PR.
@@ -269,6 +275,7 @@ impl Pr {
             tier: change.risk.tier,
             lane: change.lane,
             rank: change.rank,
+            score: (change.score * 100.0).round() / 100.0,
             votes: change.votes.total(),
             lines: change.size.effective.round() as u64,
             minutes: (change.size.hours * 60.0).round() as u64,
@@ -1452,6 +1459,7 @@ mod tests {
             duplicates: Vec::new(),
             clusters,
             rank_weights: Default::default(),
+            together: Vec::new(),
             lanes,
             warnings: Vec::new(),
             one_review: 400.0,
@@ -1936,6 +1944,7 @@ mod tests {
             items: Vec::new(),
             endpoints: Vec::new(),
             topics: Vec::new(),
+            together: Vec::new(),
         };
         let json = views.script_json().unwrap();
         assert!(json.is_ascii());

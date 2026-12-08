@@ -8,13 +8,15 @@
 //! merge cleanly and change a file in common there is merged together, with
 //! the revision as their base. The files are those each changes merged
 //! onto the revision, not on its own base: a file the revision renamed
-//! since one change branched is at its new path. Pairs that share commits
-//! (stacks, copies) aren't merged: with the revision as their base, a
-//! change would conflict with its base wherever it edits the lines the base
-//! adds, which merging the base first settles. Two changes stacked on one
-//! base aren't merged either, so a conflict between their own work isn't
-//! found; Candle has no such pair. The results are cached in the snapshot
-//! by revision and heads, so only a new revision or head is merged again.
+//! since one change branched is at its new path. A change isn't merged
+//! with one it is stacked on: with the revision as their base, it would
+//! conflict with its base wherever it edits the lines the base adds, which
+//! merging the base first settles. Two that share commits otherwise, as two
+//! stacked on one base do, are merged each with its history, as a merge of
+//! the revision and its head: the commits they share are then in their
+//! merge base, so only their own work can conflict. The results are cached
+//! in the snapshot by revision and heads, so only a new revision or head is
+//! merged again.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -23,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::local::parallel;
 use crate::proposed;
-use crate::repo::{Facts, WorkClone};
+use crate::repo::{Facts, Merges, WorkClone};
 use crate::store::{Merge, Pair, Store};
 use crate::workgraph;
 
@@ -109,11 +111,14 @@ pub fn find(
         .iter()
         .filter_map(|f| Some((*f, changed[&f.number].as_deref()?)))
         .collect();
+    // Each with whether it shares commits.
     let candidates = workgraph::sharing_files(&cleanly);
+    let candidates = (candidates.apart.into_iter().map(|pair| (pair, false)))
+        .chain(candidates.sharing.into_iter().map(|pair| (pair, true)));
     let cached = store.pairs(repo, rev)?;
     let mut pairs = Vec::new();
     let mut misses = Vec::new();
-    for (a, b) in candidates {
+    for ((a, b), shared) in candidates {
         match cached.get(&(a, b)) {
             Some(((_, a_head), (_, b_head), files))
                 if a_head == heads[&a] && b_head == heads[&b] =>
@@ -123,39 +128,58 @@ pub fn find(
                     files,
                 }));
             }
-            _ => misses.push((a, b)),
+            _ => misses.push(((a, b), shared)),
         }
     }
     // Changes whose merge was cached are merged again for their pairs: the
     // merges' objects aren't kept. One the cache wrongly says merges
-    // cleanly (written by another git, say) is corrected.
-    let again: Vec<u64> = misses
+    // cleanly (written by another git, say) is corrected. A change in a
+    // pair that shares commits is merged with its history too.
+    let again: Vec<(u64, bool)> = misses
         .iter()
-        .flat_map(|&(a, b)| [a, b])
-        .filter(|n| !onto.contains_key(n))
-        .collect::<BTreeSet<u64>>()
+        .flat_map(|&((a, b), shared)| [(a, shared), (b, shared)])
+        .filter(|(n, shared)| *shared || !onto.contains_key(n))
+        .collect::<BTreeSet<(u64, bool)>>()
         .into_iter()
         .collect();
-    let made = parallel(&again, |n| merges.onto(rev, heads[n]))?;
-    let mut wrong: Vec<Merge> = Vec::new();
-    for (n, merged) in again.into_iter().zip(made) {
+    // By path: on the value, `into` would be `Into::into`.
+    let made = parallel(&again, |&(n, shared)| match shared {
+        true => Merges::into(&merges, rev, heads[&n]),
+        false => merges.onto(rev, heads[&n]),
+    })?;
+    // Each change merged with its history, as a merge commit of the
+    // revision and its head.
+    let mut into: HashMap<u64, String> = HashMap::new();
+    let mut wrong: BTreeSet<u64> = BTreeSet::new();
+    for ((n, shared), merged) in again.into_iter().zip(made) {
         match merged {
+            Some(merged) if shared => {
+                into.insert(n, merged);
+            }
             Some(merged) => {
                 onto.insert(n, merged);
             }
             None => {
                 changed.insert(n, None);
-                wrong.push((n, heads[&n].to_string(), None));
+                wrong.insert(n);
             }
         }
     }
+    let wrong: Vec<Merge> = wrong
+        .into_iter()
+        .map(|n| (n, heads[&n].to_string(), None))
+        .collect();
     store.save_merges(repo, rev, &kept(&wrong))?;
-    misses.retain(|(a, b)| onto.contains_key(a) && onto.contains_key(b));
-    let merged = parallel(&misses, |(a, b)| merges.conflicts(&onto[a], &onto[b]))?;
+    let made = |shared: bool| if shared { &into } else { &onto };
+    misses
+        .retain(|&((a, b), shared)| made(shared).contains_key(&a) && made(shared).contains_key(&b));
+    let merged = parallel(&misses, |&((a, b), shared)| {
+        merges.conflicts(&made(shared)[&a], &made(shared)[&b])
+    })?;
     let rows: Vec<Pair> = misses
         .iter()
         .zip(&merged)
-        .map(|(&(a, b), files)| {
+        .map(|(&((a, b), _), files)| {
             (
                 (a, heads[&a].to_string()),
                 (b, heads[&b].to_string()),
@@ -169,7 +193,7 @@ pub fn find(
         .cloned()
         .collect();
     store.save_pairs(repo, rev, &pairs_kept)?;
-    for (pair, files) in misses.into_iter().zip(merged) {
+    for ((pair, _), files) in misses.into_iter().zip(merged) {
         pairs.extend(files.map(|files| Conflict { pair, files }));
     }
     // A pair with a change that turned out not to merge cleanly is no
@@ -335,6 +359,77 @@ mod tests {
         let found = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         assert_eq!(found.with_rev, [2]);
         assert!(found.pairs.is_empty(), "{:?}", found.pairs);
+    }
+
+    #[test]
+    fn changes_that_share_commits_conflict_only_in_their_own_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", &lines(&[]));
+        write(&root, "b.txt", &lines(&[]));
+        let base = commit(&root, "base");
+        let branch = |name: &str, from: &str, path: &str, edit: &[(usize, &str)]| {
+            git(&root, &["checkout", "-q", "-B", name, from]);
+            write(&root, path, &lines(edit));
+            commit(&root, name)
+        };
+        // #2, #3 and #4 are stacked on #1: #2 and #3 change line 6 each
+        // their way, and #4 changes #1's line again.
+        let one = branch("one", &base, "a.txt", &[(2, " one")]);
+        let two = branch("two", &one, "a.txt", &[(2, " one"), (6, " two")]);
+        let three = branch("three", &one, "a.txt", &[(2, " one"), (6, " three")]);
+        let four = branch("four", &one, "a.txt", &[(2, " one four")]);
+        // #5 and #6 are built on a commit that is no change of its own.
+        let shared = branch("shared", &base, "b.txt", &[(2, " shared")]);
+        let five = branch("five", &shared, "b.txt", &[(2, " shared"), (6, " five")]);
+        let six = branch("six", &shared, "b.txt", &[(2, " shared"), (6, " six")]);
+        // Main moves on after.
+        git(&root, &["checkout", "-q", "main"]);
+        write(&root, "c.txt", "main\n");
+        let main = commit(&root, "main");
+
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let heads = [
+            (1, &one),
+            (2, &two),
+            (3, &three),
+            (4, &four),
+            (5, &five),
+            (6, &six),
+        ];
+        let facts: Vec<Facts> = heads
+            .iter()
+            .map(|(n, head)| work.facts(*n, head, &main).unwrap().unwrap())
+            .collect();
+        let mut store = Store::in_memory().unwrap();
+        let found = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
+        // Onto the revision alone, #4 would conflict with #2 and #3, which
+        // hold #1's line as it was.
+        assert_eq!(
+            found,
+            Conflicts {
+                with_rev: vec![],
+                pairs: vec![
+                    Conflict {
+                        pair: (2, 3),
+                        files: vec!["a.txt".to_string()]
+                    },
+                    Conflict {
+                        pair: (5, 6),
+                        files: vec!["b.txt".to_string()]
+                    },
+                ],
+            }
+        );
+        // A change isn't merged with the one it is stacked on.
+        let pairs = store.pairs("o/n", &main).unwrap();
+        let mut merged: Vec<(u64, u64)> = pairs.keys().copied().collect();
+        merged.sort_unstable();
+        assert_eq!(merged, [(2, 3), (2, 4), (3, 4), (5, 6)]);
+        let again = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
+        assert_eq!(again, found);
     }
 
     #[test]

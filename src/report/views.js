@@ -24,6 +24,7 @@
     duplicates: ['app-duplicates', overlapView],
     stacks: ['app-stacks', treeView],
     reach: ['app-reach', reachView],
+    together: ['app-together', togetherView],
   };
   const tagged = [...document.querySelectorAll('[data-topics]')];
   // A problem's issues, each shown only under its own topics.
@@ -235,7 +236,7 @@
   function writeHash() {
     const parts = [];
     if (state.topic) parts.push('topic=' + encodeURIComponent(state.topic));
-    if (state.tab === 'review' && state.lane) parts.push('lane=' + state.lane);
+    if ((state.tab === 'review' || state.tab === 'together') && state.lane) parts.push('lane=' + state.lane);
     if (state.pr) parts.push('pr=' + state.pr);
     if (state.tab !== 'overview' || parts.length) parts.unshift('tab=' + state.tab);
     const hash = parts.length ? '#' + parts.join('&') : location.pathname + location.search;
@@ -1029,6 +1030,131 @@
     if (state.code.size) {
       parts.push(h('p', {}, h('button', { type: 'button', class: 'link', onclick: () => { state.code.clear(); render(); } }, 'Fold all')));
     }
+    return parts;
+  }
+
+  // 5. Merge together: of a lane's first few PRs, or a topic's, the set
+  // to merge, in order, on the left, and the rest on the right, each sized
+  // by its score, with how they relate between them. The plan's lists are
+  // in the page; this shows the one drawn.
+
+  const ROW = 40, DOT = 16, COLUMN = 320, MIDDLE = 240;
+
+  function why(w) {
+    switch (w.kind) {
+      case 'draft': return 'a draft';
+      case 'conflicts-with-rev': return 'conflicts with the revision';
+      case 'same-work': return 'the same work as #' + w.with;
+      case 'conflicts': return 'conflicts with #' + w.with;
+      case 'stacked-on': return 'stacked on #' + w.base + ', not merged';
+      case 'together': return 'conflicts once merged together';
+      default: return 'head not fetched';
+    }
+  }
+
+  function togetherView() {
+    const lanes = LANES.filter((l) => V.together.some((p) => p.scope === l + ' lane'));
+    const parts = [];
+    let plan = null;
+    if (state.topic) {
+      plan = V.together.find((p) => p.scope === 'topic ' + state.topic);
+      parts.push(h('p', { class: 'note' },
+        plan ? 'The first ' + plural(plan.considered.length, 'PR') + ' of topic ' + state.topic + ', in review order. '
+          : 'Topic ' + state.topic + ' has fewer than two PRs to plan. ',
+        h('button', { type: 'button', class: 'link', onclick: () => setTopic(null) }, 'Plan each lane instead')));
+    } else {
+      let lane = state.lane;
+      if (!lanes.includes(lane)) lane = lanes[0];
+      plan = V.together.find((p) => p.scope === lane + ' lane');
+      parts.push(h('div', { class: 'lane-picker', role: 'tablist', 'aria-label': 'Lanes' },
+        lanes.map((l) => h('button', {
+          type: 'button', role: 'tab', 'aria-selected': String(l === lane),
+          onclick: () => { state.lane = l; writeHash(); render(); },
+        }, capital(l)))));
+    }
+    for (const div of document.querySelectorAll('#plans > .plan')) div.hidden = !plan || div.dataset.plan !== plan.scope;
+    if (!plan) return parts;
+    if (!plan.considered.length) {
+      parts.push(h('p', { class: 'note' }, 'No PRs to plan.'));
+      return parts;
+    }
+    const out = plan.left_out.map((l) => l.number);
+    const rows = Math.max(plan.merge.length, out.length, 1);
+    const left = COLUMN, right = COLUMN + MIDDLE;
+    const width = right + COLUMN, height = 34 + rows * ROW;
+    const top = Math.max(0, ...plan.considered.map((n) => pr(n) ? pr(n).score : 0)) || 1;
+    const radius = (n) => 4 + (DOT - 4) * Math.sqrt(Math.max(pr(n) ? pr(n).score : 0, 0) / top);
+    const at = {};
+    plan.merge.forEach((n, i) => { at[n] = { x: left, y: 40 + i * ROW, side: 'merge' }; });
+    out.forEach((n, i) => { at[n] = { x: right, y: 40 + i * ROW, side: 'out' }; });
+    const chosen = state.pr && at[state.pr] ? state.pr : null;
+    const svg = s('svg', {
+      class: 'together', width: width, height: height, viewBox: '0 0 ' + width + ' ' + height,
+      role: 'group', 'aria-label': 'Which PRs to merge together',
+    }, s('defs', {}, s('marker', {
+      id: 'stack-arrow', viewBox: '0 0 10 10', refX: 10, refY: 5, markerWidth: 7, markerHeight: 7,
+      orient: 'auto-start-reverse',
+    }, s('path', { d: 'M0,0 L10,5 L0,10 z', class: 'stack-head' }))),
+      s('text', { class: 'strong', x: left - DOT - 8, y: 16, 'text-anchor': 'end' }, 'Merge, in this order: ' + plan.merge.length),
+      s('text', { class: 'strong', x: right + DOT + 8, y: 16 }, 'Left out: ' + out.length));
+    // Edges first, under the nodes. A stack's arrow runs from the base to
+    // the PR stacked on it; edges in a column bow into the middle, and a
+    // pair's edges are spread apart. PRs that change the same items merge
+    // cleanly, and there can be many: they are drawn for the chosen PR.
+    let unshown = 0;
+    const pairs = {};
+    for (const e of plan.edges) (pairs[e.from + '-' + e.to] = pairs[e.from + '-' + e.to] || []).push(e);
+    for (const e of plan.edges) {
+      if (e.kind === 'change-same-items' && e.from !== chosen && e.to !== chosen) {
+        unshown++;
+        continue;
+      }
+      const all = pairs[e.from + '-' + e.to];
+      const spread = (all.indexOf(e) - (all.length - 1) / 2) * 12;
+      const [from, to] = e.kind === 'stacked-on' ? [at[e.to], at[e.from]] : [at[e.from], at[e.to]];
+      if (!from || !to) continue;
+      const rf = radius(e.kind === 'stacked-on' ? e.to : e.from), rt = radius(e.kind === 'stacked-on' ? e.from : e.to);
+      let d;
+      if (from.side !== to.side) {
+        const x1 = from.x + (from.side === 'merge' ? rf : -rf), x2 = to.x + (to.side === 'merge' ? rt : -rt);
+        const mid = (x1 + x2) / 2;
+        d = 'M' + x1 + ',' + from.y + ' C' + mid + ',' + (from.y + spread) + ' ' + mid + ',' + (to.y + spread) + ' ' + x2 + ',' + to.y;
+      } else {
+        const sign = from.side === 'merge' ? 1 : -1;
+        const bow = sign * (Math.min(MIDDLE / 2 - 20, 24 + Math.abs(to.y - from.y) / 3) + spread);
+        const x1 = from.x + sign * rf, x2 = to.x + sign * rt;
+        d = 'M' + x1 + ',' + from.y + ' C' + (x1 + bow) + ',' + from.y + ' ' + (x2 + bow) + ',' + to.y + ' ' + x2 + ',' + to.y;
+      }
+      const faint = chosen && e.from !== chosen && e.to !== chosen;
+      svg.append(s('path', {
+        class: 'tedge ' + e.kind + (faint ? ' faint' : ''), d: d,
+        'marker-end': e.kind === 'stacked-on' ? 'url(#stack-arrow)' : null,
+      }, s('title', {}, '#' + e.from + ' ' + e.kind.replace(/-/g, ' ') + ' #' + e.to)));
+    }
+    const reasons = Object.fromEntries(plan.left_out.map((l) => [l.number, why(l.why)]));
+    for (const n of plan.considered) {
+      const p = at[n], d = pr(n);
+      if (!p || !d) continue;
+      const merge = p.side === 'merge';
+      const x = merge ? -DOT - 8 : DOT + 8, anchor = merge ? 'end' : 'start';
+      const place = merge ? (plan.merge.indexOf(n) + 1) + '. ' : '';
+      const g = s('g', { class: 'tnode ' + p.side + (n === state.pr ? ' selected' : ''), transform: 'translate(' + p.x + ',' + p.y + ')' },
+        s('circle', { class: 'dot', r: radius(n) }),
+        s('text', { class: 'strong', x: x, y: -2, 'text-anchor': anchor }, place + '#' + n + ' ' + short(d.title, 38)),
+        s('text', { class: 'muted', x: x, y: 13, 'text-anchor': anchor },
+          merge ? d.lane + ' #' + d.rank + ', score ' + d.score.toFixed(1) : reasons[n]));
+      const label = place + '#' + n + ': ' + d.title + '. Score ' + d.score + (merge ? '' : '; left out: ' + reasons[n]);
+      svg.append(clickable(g, label, () => select(n)));
+    }
+    parts.push(h('div', { class: 'scrollbox', 'data-scroll': 'together' }, svg));
+    const sample = (kind) => s('svg', { class: 'sample', width: 28, height: 10, 'aria-hidden': 'true' },
+      s('path', { class: 'tedge ' + kind, d: 'M1,5 L27,5' }));
+    parts.push(h('p', { class: 'note legend' }, 'A node is as large as its score. ',
+      sample('conflicts'), ' conflict, ', sample('duplicates'), ' the same work, ',
+      sample('change-same-items'), ' change the same items',
+      unshown ? ' (' + plural(unshown, 'pair') + ', drawn for the PR chosen)' : '', ', ',
+      sample('stacked-on'), ' stacked on. ',
+      plan.rebase.length ? plural(plan.rebase.length, 'other open PR') + ' then need a rebase, listed below.' : 'No other open PR then needs a rebase.'));
     return parts;
   }
 
