@@ -975,6 +975,13 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
             numbered(&gathered.unrelated)
         ));
     }
+    if let Some(branch) = &gathered.stray_default {
+        warnings.push(format!(
+            "no open pull request lands on {branch}, the revision's branch: if the \
+             repository's default branch is another, name it in the target's [repository] \
+             branch"
+        ));
+    }
     for (branch, tip) in &gathered.branches {
         let on: Vec<u64> = (gathered.landing.iter())
             .filter(|(_, b)| *b == branch)
@@ -1042,6 +1049,21 @@ mod tests {
         assert_eq!(
             warnings(&gathered, "main"),
             ["conflicts weren't found, so none are counted: git merge-tree failed"]
+        );
+    }
+
+    #[test]
+    fn a_revision_branch_nothing_lands_on_is_a_warning() {
+        let gathered = Gathered {
+            stray_default: Some("main".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            warnings(&gathered, "origin/master"),
+            [
+                "no open pull request lands on main, the revision's branch: if the repository's \
+                 default branch is another, name it in the target's [repository] branch"
+            ]
         );
     }
 

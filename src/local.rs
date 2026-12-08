@@ -39,6 +39,9 @@ pub struct Gathered {
     /// tip, or none when it couldn't be fetched, and then they have no
     /// facts.
     pub branches: BTreeMap<String, Option<String>>,
+    /// The revision's branch, when open changes target others but none
+    /// lands on it: most likely not the repository's default branch.
+    pub stray_default: Option<String>,
     /// Conflicts among the open changes with facts, at the heads they
     /// describe: a closed change, reported or not, conflicts with none. A
     /// change that lands on another branch is merged onto it, and with
@@ -85,9 +88,21 @@ pub fn head_ref(number: u64) -> String {
     format!("refs/pull/{number}")
 }
 
-/// The local ref a branch other than the revision's is fetched to.
+/// The local ref a branch other than the revision's is fetched to: one
+/// name under `refs/branches/`, each `/` written `%2F` (and `%` `%25`), as
+/// git can't keep `release` beside `release/v1`, and a branch's copy
+/// outlives the branch.
 pub fn branch_ref(branch: &str) -> String {
-    format!("refs/branches/{branch}")
+    let name = branch.replace('%', "%25").replace('/', "%2F");
+    format!("refs/branches/{name}")
+}
+
+/// Both errors, or the one there is.
+fn either(first: Option<String>, then: Option<String>) -> Option<String> {
+    match (first, then) {
+        (Some(first), Some(then)) if first != then => Some(format!("{first}; then {then}")),
+        (first, then) => first.or(then),
+    }
 }
 
 /// The branch each of `changes` lands on, when it isn't `default`, the
@@ -95,7 +110,10 @@ pub fn branch_ref(branch: &str) -> String {
 /// another open change in `repo`, a stack, the branch that one lands on;
 /// of two open changes from one branch, the first. A change that targets
 /// `default` lands on it, even when an open change merges `default` into
-/// another branch.
+/// another branch. One that targets a branch an open change merges
+/// elsewhere, such as a release line merged back into `default`, lands
+/// where that change does, as a stack does: nothing in the snapshot tells
+/// a branch that stays from one made for a pull request.
 pub fn landing(changes: &[&Item], repo: &str, default: &str) -> BTreeMap<u64, String> {
     let of: HashMap<u64, &Change> = changes
         .iter()
@@ -131,6 +149,16 @@ pub fn landing(changes: &[&Item], repo: &str, default: &str) -> BTreeMap<u64, St
         }
     }
     landing
+}
+
+/// Whether every open change lands on another branch than the revision's.
+fn stray(changes: &[&Item], landing: &BTreeMap<u64, String>) -> bool {
+    let mut open = changes
+        .iter()
+        .filter(|item| item.state == ItemState::Open && item.number != proposed::NUMBER)
+        .filter(|item| item.change.is_some())
+        .peekable();
+    open.peek().is_some() && open.all(|item| landing.contains_key(&item.number))
 }
 
 /// Whether git may be given `branch` as part of a refspec: a name GitHub
@@ -257,7 +285,8 @@ pub fn gather(
     };
 
     let mut gathered = Gathered {
-        fetch_error: fetch_error.or(branch_error),
+        fetch_error: either(fetch_error, branch_error),
+        stray_default: stray(changes, &landing).then(|| default.to_string()),
         landing: landing.clone(),
         branches: branches.clone(),
         ..Default::default()
@@ -491,6 +520,10 @@ mod tests {
             based(14, "o/n", "shared", "main"),
             based(15, "o/n", "shared", "release"),
             based(16, "o/n", "on-shared", "shared"),
+            // A release line merged back into main: a change based on it
+            // lands on main, as one stacked on it does.
+            based(17, "o/n", "line", "main"),
+            based(18, "o/n", "on-line", "line"),
             based(proposed::NUMBER, "o/n", "branch", "upstream/main"),
         ];
         items[11].state = ItemState::Closed;
@@ -511,6 +544,44 @@ mod tests {
         .map(|(n, branch)| (n, branch.to_string()))
         .collect();
         assert_eq!(landing, expected);
+    }
+
+    #[test]
+    fn a_branch_is_kept_under_one_name() {
+        assert_eq!(branch_ref("release"), "refs/branches/release");
+        assert_eq!(branch_ref("release/v1"), "refs/branches/release%2Fv1");
+        assert_ne!(branch_ref("a%2Fb"), branch_ref("a/b"));
+    }
+
+    #[test]
+    fn both_fetch_errors_are_kept() {
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(either(some("a"), some("b")), some("a; then b"));
+        assert_eq!(either(some("a"), some("a")), some("a"));
+        assert_eq!(either(None, some("b")), some("b"));
+        assert_eq!(either(some("a"), None), some("a"));
+        assert_eq!(either(None, None), None);
+    }
+
+    #[test]
+    fn a_revision_branch_no_change_lands_on_is_strange() {
+        let mut items = vec![
+            based(1, "o/n", "fix", "master"),
+            based(2, "o/n", "more", "master"),
+        ];
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(stray(&changes, &landing(&changes, "o/n", "main")));
+        assert!(!stray(&changes, &landing(&changes, "o/n", "master")));
+        // One open change on main is enough, and a closed one isn't.
+        items.push(based(3, "o/n", "old", "main"));
+        items[2].state = ItemState::Closed;
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(stray(&changes, &landing(&changes, "o/n", "main")));
+        items[2].state = ItemState::Open;
+        let changes: Vec<&Item> = items.iter().collect();
+        assert!(!stray(&changes, &landing(&changes, "o/n", "main")));
+        // Nothing open is nothing strange.
+        assert!(!stray(&[], &BTreeMap::new()));
     }
 
     #[test]
@@ -707,6 +778,10 @@ mod tests {
         assert_eq!(again.fetch_error, None);
         assert_eq!(again.facts, gathered.facts);
         assert_eq!(again.conflicts, gathered.conflicts);
+        assert_eq!(again.stray_default, None);
+        // With none on main, main may not be the repository's branch.
+        let only = offline(&items(&release)[1..3], &mut store);
+        assert_eq!(only.stray_default.as_deref(), Some("main"));
 
         // Release moves on, and the snapshot records it: it is fetched
         // again, and without the network those on it have no facts.
@@ -731,6 +806,40 @@ mod tests {
         let fetched = run(&s, &mut store, &items(&moved), &fetches);
         assert_eq!(fetched.branches["release"].as_deref(), Some(moved.as_str()));
         assert_eq!(fetched.facts.len(), 5);
+    }
+
+    #[test]
+    fn a_branch_named_inside_an_old_copy_s_name_is_fetched() {
+        let s = setup();
+        git(&s.github, &["checkout", "-q", "-b", "release", &s.main]);
+        write(&s.github, "r.rs", "fn r() {}\n");
+        let release = commit(&s.github, "release");
+        git(&s.github, &["checkout", "-q", "--detach", &release]);
+        write(&s.github, "r.rs", "fn four() {}\n");
+        let four = commit(&s.github, "#4");
+        git(&s.github, &["update-ref", "refs/pull/4/head", &four]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let on = |branch: &str| {
+            let mut item = pr(4, &four);
+            let change = item.change.as_mut().unwrap();
+            change.base_ref = branch.into();
+            change.base_sha = release.clone();
+            vec![item]
+        };
+        let mut store = Store::in_memory().unwrap();
+        let fetches = Cell::new(0);
+        let first = run(&s, &mut store, &on("release"), &fetches);
+        assert_eq!(first.branches["release"].as_deref(), Some(release.as_str()));
+        // Release becomes release/v1: the work clone keeps its copy of
+        // release, and fetches release/v1 beside it.
+        git(&s.github, &["branch", "-q", "-m", "release", "release/v1"]);
+        let renamed = run(&s, &mut store, &on("release/v1"), &fetches);
+        assert_eq!(renamed.fetch_error, None);
+        assert_eq!(
+            renamed.branches["release/v1"].as_deref(),
+            Some(release.as_str())
+        );
+        assert_eq!(renamed.facts(4).unwrap().commits.len(), 1);
     }
 
     #[test]

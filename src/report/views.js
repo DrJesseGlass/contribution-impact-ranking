@@ -1103,14 +1103,17 @@
     // pair's edges are spread apart. PRs that change the same items merge
     // cleanly, and there can be many: they are drawn for the chosen PR.
     let unshown = 0;
+    // A pair's key, either way round: a stack's edge runs from the PR
+    // stacked to its base, the rest from the lower number.
+    const pair = (e) => Math.min(e.from, e.to) + '-' + Math.max(e.from, e.to);
     const pairs = {};
-    for (const e of plan.edges) (pairs[e.from + '-' + e.to] = pairs[e.from + '-' + e.to] || []).push(e);
+    for (const e of plan.edges) (pairs[pair(e)] = pairs[pair(e)] || []).push(e);
     for (const e of plan.edges) {
       if (e.kind === 'change-same-items' && e.from !== chosen && e.to !== chosen) {
         unshown++;
         continue;
       }
-      const all = pairs[e.from + '-' + e.to];
+      const all = pairs[pair(e)];
       const spread = (all.indexOf(e) - (all.length - 1) / 2) * 12;
       const [from, to] = e.kind === 'stacked-on' ? [at[e.to], at[e.from]] : [at[e.from], at[e.to]];
       if (!from || !to) continue;

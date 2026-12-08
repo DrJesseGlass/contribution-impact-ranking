@@ -3194,7 +3194,7 @@ fn changes_on_another_branch_are_compared_only_with_changes_there() {
 
     // #4082 lands on a release line, as #4079, its duplicate, doesn't;
     // #3668 does too, without the four it is stacked on.
-    let (report, views) = landing_on(&[(4082, "release"), (3668, "release")]);
+    let (mut report, views) = landing_on(&[(4082, "release"), (3668, "release")]);
     assert_eq!(touching(&report, 4082), (0, 0));
     assert!(report.stack(3668).is_none());
     assert!(!report.change(3664).unwrap().base_of.contains(&3668));
@@ -3217,6 +3217,17 @@ fn changes_on_another_branch_are_compared_only_with_changes_there() {
         })
     );
     assert!(!plan.left_out.iter().any(|l| l.number == 4079));
+    // A branch's name is text on the page: git allows < and &.
+    let mut odd = plan.clone();
+    for left in &mut odd.left_out {
+        if let Why::OtherBranch { branch } = &mut left.why {
+            *branch = "x<b>&y".into();
+        }
+    }
+    report.together = vec![odd];
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains("lands on <code>x&lt;b&gt;&amp;y</code>, not the revision"));
+    assert!(!html.contains("x<b>"));
 
     // On one branch, they are compared again.
     let all: Vec<(u64, &str)> = [4079, 4082, 3664, 3665, 3666, 3667, 3668]
