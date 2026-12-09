@@ -1101,10 +1101,6 @@ mod tests {
         let merge = |n: u64, files: Option<&[&str]>| -> Merge {
             let onto = files.map(|files| Onto {
                 files: files.iter().map(|f| f.to_string()).collect(),
-                removed: (files.iter())
-                    .filter(|f| f.starts_with("gone"))
-                    .map(|f| f.to_string())
-                    .collect(),
             });
             (n, format!("k{n}"), onto)
         };
@@ -1129,7 +1125,6 @@ mod tests {
             .unwrap();
         let merges = store.merges(repo).unwrap();
         assert_eq!(merges[&7], merge(7, Some(&["a.rs", "gone.rs"])));
-        assert_eq!(merges[&7].2.as_ref().unwrap().removed, ["gone.rs"]);
         assert_eq!(merges[&8], merge(8, None));
         assert!(store.merges("o/other").unwrap().is_empty());
         let pairs = store.pairs(repo).unwrap();

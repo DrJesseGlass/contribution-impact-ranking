@@ -18,12 +18,13 @@
 //!
 //! The results are cached in the snapshot, each change's and each pair's,
 //! by what a merge depends on rather than by revision (see [`key`]): a
-//! revision that moves on merges again only the changes whose files it
-//! touched, and their pairs.
+//! revision that moves on merges again only the changes whose files or
+//! directories it touched, or whose base has a path it lacks, and their
+//! pairs.
 
 use std::collections::{BTreeSet, HashMap};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::local::parallel;
@@ -63,7 +64,9 @@ impl Conflicts {
 }
 
 /// How many merges a run made, rather than took from the cache: of
-/// changes onto the revision, and of pairs.
+/// changes onto the revision, those cached among them merged again for a
+/// pair, and with their history for a pair that shares commits, as
+/// `changes`; and of pairs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Merged {
     pub changes: usize,
@@ -92,7 +95,8 @@ pub fn find_counting(
     facts: &[&Facts],
 ) -> Result<(Conflicts, Merged)> {
     let merges = work.merges()?;
-    let listing = work.listing(rev)?;
+    let at = At::read(work, rev, facts)?;
+    let key = |f: &Facts, onto: Option<&Onto>| key(f, onto, &at);
     let heads: HashMap<u64, &str> = facts.iter().map(|f| (f.number, f.head.as_str())).collect();
     let mut done = Merged::default();
 
@@ -104,9 +108,9 @@ pub fn find_counting(
     let mut misses: Vec<&Facts> = Vec::new();
     for f in facts {
         match cached.get(&f.number) {
-            Some((_, at, files)) if *at == key(f, files.as_ref(), &listing) => {
+            Some((_, cached, files)) if *cached == key(f, files.as_ref()) => {
                 changed.insert(f.number, files.clone());
-                keys.insert(f.number, at.clone());
+                keys.insert(f.number, cached.clone());
             }
             _ => misses.push(f),
         }
@@ -124,7 +128,7 @@ pub fn find_counting(
         .zip(&made)
         .map(|(f, made)| {
             let files = made.as_ref().map(|m| m.1.clone());
-            (f.number, key(f, files.as_ref(), &listing), files)
+            (f.number, key(f, files.as_ref()), files)
         })
         .collect();
     store.save_merges(repo, &kept(&rows))?;
@@ -176,6 +180,7 @@ pub fn find_counting(
         true => Merges::into(&merges, rev, heads[&n]),
         false => merges.onto(rev, heads[&n]),
     })?;
+    done.changes += again.len();
     // Each change merged with its history, as a merge commit of the
     // revision and its head.
     let mut into: HashMap<u64, String> = HashMap::new();
@@ -197,7 +202,7 @@ pub fn find_counting(
     let by_number: HashMap<u64, &Facts> = facts.iter().map(|f| (f.number, *f)).collect();
     let wrong: Vec<Merge> = wrong
         .into_iter()
-        .map(|n| (n, key(by_number[&n], None, &listing), None))
+        .map(|n| (n, key(by_number[&n], None), None))
         .collect();
     store.save_merges(repo, &kept(&wrong))?;
     let made = |shared: bool| if shared { &into } else { &onto };
@@ -234,54 +239,131 @@ pub fn find_counting(
     Ok((Conflicts { with_rev, pairs }, done))
 }
 
+/// What a key is made of: the revision, what it holds at each path, and
+/// what each change's head and base hold at its paths.
+pub(crate) struct At {
+    rev: String,
+    listing: Listing,
+    /// By `<commit>:<path>`.
+    kinds: HashMap<String, Option<String>>,
+}
+
+impl At {
+    /// For merging `facts` onto `rev`: its commit and listing, and at each
+    /// change's head and base, what is at each path it changes and each
+    /// directory above them.
+    pub(crate) fn read(work: &WorkClone, rev: &str, facts: &[&Facts]) -> Result<Self> {
+        let commit = work
+            .commit_of(rev)?
+            .with_context(|| format!("{rev} is not a commit in {}", work.path().display()))?;
+        let listing = work.listing(&commit)?;
+        let mut queries: BTreeSet<String> = BTreeSet::new();
+        for f in facts {
+            for path in own(f).iter().flat_map(|path| with_dirs(path)) {
+                if !path.contains('\n') {
+                    queries.insert(format!("{}:{path}", f.head));
+                    queries.insert(format!("{}:{path}", f.base));
+                }
+            }
+        }
+        let queries: Vec<String> = queries.into_iter().collect();
+        let kinds = work.kinds(&queries)?;
+        Ok(Self {
+            rev: commit,
+            listing,
+            kinds: queries.into_iter().zip(kinds).collect(),
+        })
+    }
+
+    /// The revision's entry at `path`, `<mode> <type> <object>`.
+    fn entry(&self, path: &str) -> Option<&str> {
+        self.listing.get(path).map(String::as_str)
+    }
+
+    /// What the revision has at `path`: `blob`, `tree` or `commit`.
+    fn kind(&self, path: &str) -> Option<&str> {
+        self.entry(path)?.split(' ').nth(1)
+    }
+
+    /// What `commit`, a change's head or base, has at `path`.
+    fn kind_at(&self, commit: &str, path: &str) -> Option<&str> {
+        self.kinds.get(&format!("{commit}:{path}"))?.as_deref()
+    }
+}
+
+/// The paths of a change's own files, and where it renames them from.
+fn own(facts: &Facts) -> BTreeSet<&str> {
+    let mut paths = BTreeSet::new();
+    for file in &facts.files {
+        paths.insert(file.path.as_str());
+        paths.extend(file.old_path.as_deref());
+    }
+    paths
+}
+
+/// `path` and each directory above it.
+fn with_dirs(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |at| Some(at.rsplit_once('/')?.0))
+}
+
 /// What merging a change onto a revision depends on, as a key: the
-/// change's head and merge base, and what the revision, as `listing` has
-/// it, holds where the change works:
+/// change's head and merge base, and what the revision holds where the
+/// change works:
 ///
 /// - each file it changes, from its base or merged onto the revision
 ///   (`onto`, which has the paths the revision renamed its files to): the
 ///   revision's content there, or none;
-/// - each directory above those files: whether the revision has it, so
-///   that a directory the revision removes is seen;
-/// - each directory a file the merge removes was in: its content, so that
-///   a file the revision adds to a directory the change renames is seen.
+/// - each directory above those files: whether the revision has one
+///   there, a file, or nothing, so that a directory the revision removes
+///   is seen;
+/// - each directory the change removes, every file under it gone: its
+///   content, since git takes such a directory as renamed where its files
+///   went, and with it a file the revision adds there.
+///
+/// git also takes a file or directory the revision removes as renamed to
+/// what the revision adds that is most like it, wherever that is, so where
+/// the revision lacks, or has as something else, a path the change's base
+/// has, the revision itself is in the key: such a change is merged again
+/// each time the revision moves.
 ///
 /// The same key makes the same merge onto the revision. Two changes merge
 /// together from the revision as their base, with what each merge changes,
 /// so the same keys make the same merge of a pair too, and a revision that
 /// moves on is merged again only where it meets a change.
-pub(crate) fn key(facts: &Facts, onto: Option<&Onto>, listing: &Listing) -> String {
-    let mut paths: BTreeSet<&str> = BTreeSet::new();
-    for file in &facts.files {
-        paths.insert(&file.path);
-        paths.extend(file.old_path.as_deref());
-    }
+pub(crate) fn key(facts: &Facts, onto: Option<&Onto>, at: &At) -> String {
+    let own = own(facts);
+    let mut paths = own.clone();
     if let Some(onto) = onto {
         paths.extend(onto.files.iter().map(String::as_str));
     }
-    let mut dirs: BTreeSet<&str> = BTreeSet::new();
-    for path in &paths {
-        let mut at = *path;
-        while let Some((dir, _)) = at.rsplit_once('/') {
-            dirs.insert(dir);
-            at = dir;
-        }
-    }
-    let at = |path: &str| listing.get(path).map_or("-", String::as_str);
+    let dirs: BTreeSet<&str> = (paths.iter())
+        .flat_map(|path| with_dirs(path).skip(1))
+        .collect();
     let mut text = format!("{}\0{}\0", facts.head, facts.base);
     for path in &paths {
-        text.push_str(&format!("file\0{path}\0{}\0", at(path)));
+        let entry = at.entry(path).unwrap_or("-");
+        text.push_str(&format!("file\0{path}\0{entry}\0"));
     }
     for dir in &dirs {
-        let has = listing.contains_key(*dir);
-        text.push_str(&format!("dir\0{dir}\0{has}\0"));
+        let kind = at.kind(dir).unwrap_or("-");
+        text.push_str(&format!("dir\0{dir}\0{kind}\0"));
     }
-    let removed = onto.map_or(&[][..], |onto| onto.removed.as_slice());
-    let holding: BTreeSet<&str> = (removed.iter())
-        .filter_map(|path| Some(path.rsplit_once('/')?.0))
+    let head = |path: &str| at.kind_at(&facts.head, path);
+    let emptied: BTreeSet<&str> = (own.iter())
+        .filter(|path| head(path).is_none())
+        .flat_map(|path| with_dirs(path).skip(1))
+        .filter(|dir| head(dir) != Some("tree"))
         .collect();
-    for dir in holding {
-        text.push_str(&format!("holding\0{dir}\0{}\0", at(dir)));
+    for dir in emptied {
+        let entry = at.entry(dir).unwrap_or("-");
+        text.push_str(&format!("emptied\0{dir}\0{entry}\0"));
+    }
+    let moved = (own.iter().flat_map(|path| with_dirs(path))).any(|path| {
+        path.contains('\n')
+            || (at.kind_at(&facts.base, path)).is_some_and(|kind| at.kind(path) != Some(kind))
+    });
+    if moved {
+        text.push_str(&format!("rev\0{}\0", at.rev));
     }
     crate::repo::digest(text.as_bytes())
 }
@@ -364,22 +446,30 @@ mod tests {
         let root = dir.path().join("source");
         std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
-        for path in ["a.txt", "b.txt", "c.txt", "e.txt", "f.txt"] {
+        for path in ["a.txt", "b.txt", "c.txt", "e.txt", "f.txt", "t.txt"] {
             write(&root, path, &lines(&[]));
         }
+        // Unlike the others, so that git finds where it went.
+        let p = |edit: &[(usize, &str)]| lines(edit).replace("line", "p");
+        write(&root, "p.txt", &p(&[]));
         write(&root, "old/x.txt", "x\n");
         write(&root, "kept/y.txt", "y\n");
+        write(&root, "deep/sub/w.txt", "w\n");
+        write(&root, "d/old.txt", "old\n");
         let base = commit(&root, "base");
         let change = |name: &str, act: &dyn Fn()| {
             git(&root, &["checkout", "-q", "-B", name, &base]);
             act();
             commit(&root, name)
         };
-        // #1 and #2 change a.txt, each its own line; #3 adds a file to
-        // old/; #4 renames kept/; #5 changes b.txt.
+        // #1 and #2 change a.txt, each its own line, and #2 t.txt too; #3
+        // adds a file to old/; #4 renames kept/; #5 changes b.txt.
         let mut heads = vec![
             change("one", &|| write(&root, "a.txt", &lines(&[(2, " one")]))),
-            change("two", &|| write(&root, "a.txt", &lines(&[(9, " two")]))),
+            change("two", &|| {
+                write(&root, "a.txt", &lines(&[(9, " two")]));
+                write(&root, "t.txt", &lines(&[(4, " two")]));
+            }),
             change("three", &|| write(&root, "old/new.txt", "new\n")),
             change("four", &|| {
                 git(&root, &["mv", "kept", "moved"]);
@@ -392,11 +482,21 @@ mod tests {
         let six_first = commit(&root, "six");
         write(&root, "e.txt", &lines(&[(5, " six again")]));
         heads.push(commit(&root, "six again"));
-        // #7 renames f.txt and changes a line of it.
-        heads.push(change("seven", &|| {
-            git(&root, &["mv", "f.txt", "g.txt"]);
-            write(&root, "g.txt", &lines(&[(3, " seven")]));
-        }));
+        // #7 renames f.txt and changes a line of it; #8 renames deep/sub/,
+        // all deep/ holds, so deep/ too; #9 adds a file to d/; #10 changes
+        // p.txt; #11 adds a file in a directory of its own.
+        heads.extend([
+            change("seven", &|| {
+                git(&root, &["mv", "f.txt", "g.txt"]);
+                write(&root, "g.txt", &lines(&[(3, " seven")]));
+            }),
+            change("eight", &|| {
+                git(&root, &["mv", "deep", "away"]);
+            }),
+            change("nine", &|| write(&root, "d/new.txt", "new\n")),
+            change("ten", &|| write(&root, "p.txt", &p(&[(6, " ten")]))),
+            change("eleven", &|| write(&root, "n/f.txt", "f\n")),
+        ]);
         git(&root, &["checkout", "-q", "main"]);
         let mut store = Store::in_memory().unwrap();
         // Main moves on by `act`; then the cache must say what a fresh one
@@ -405,7 +505,7 @@ mod tests {
             act();
             let main = commit(&root, "main moves");
             let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
-            let facts: Vec<Facts> = (1..=7)
+            let facts: Vec<Facts> = (1..=heads.len() as u64)
                 .map(|n| {
                     work.facts(n, &heads[n as usize - 1], &main)
                         .unwrap()
@@ -419,17 +519,25 @@ mod tests {
                 find(&work, &mut fresh, "o/n", &main, &all(&facts)).unwrap()
             );
             assert_eq!(merged, Merged { changes, pairs });
-            found
+            found.with_rev
         };
-        // At first, all seven and the pair that shares a.txt.
-        let first = step(&mut store, &|| write(&root, "c.txt", "first\n"), 7, 1);
-        assert_eq!(first.with_rev, Vec::<u64>::new());
+        // At first, all eleven and the pair that shares a.txt.
+        let first = step(&mut store, &|| write(&root, "c.txt", "first\n"), 11, 1);
+        assert_eq!(first, Vec::<u64>::new());
         // A file none of them changes: nothing.
         step(&mut store, &|| write(&root, "c.txt", "second\n"), 0, 0);
         // A line of a.txt neither changes: #1 and #2 again, and their pair.
         step(
             &mut store,
             &|| write(&root, "a.txt", &lines(&[(12, " main")])),
+            2,
+            1,
+        );
+        // A line of t.txt #2 doesn't change: #2, and their pair, for which
+        // #1 is merged again.
+        step(
+            &mut store,
+            &|| write(&root, "t.txt", &lines(&[(12, " main")])),
             2,
             1,
         );
@@ -440,9 +548,10 @@ mod tests {
             2,
             0,
         );
-        assert_eq!(met.with_rev, [1]);
+        assert_eq!(met, [1]);
         // old/ renamed away: #3, whose new file would follow it, which git
-        // calls a conflict.
+        // calls a conflict. old/ is #3's base's and not main's now, so #3
+        // is merged again each time main moves (below, "and #3").
         let followed = step(
             &mut store,
             &|| {
@@ -451,29 +560,31 @@ mod tests {
             1,
             0,
         );
-        assert_eq!(followed.with_rev, [1, 3]);
-        // A file added to kept/, which #4 renames: #4, which conflicts so.
-        let added = step(&mut store, &|| write(&root, "kept/z.txt", "z\n"), 1, 0);
-        assert_eq!(added.with_rev, [1, 3, 4]);
-        // b.txt renamed: #5, whose change follows it to the new path.
+        assert_eq!(followed, [1, 3]);
+        // A file added to kept/, which #4 renames: #4, which conflicts so,
+        // and #3.
+        let added = step(&mut store, &|| write(&root, "kept/z.txt", "z\n"), 2, 0);
+        assert_eq!(added, [1, 3, 4]);
+        // b.txt renamed: #5, whose change follows it to the new path, and
+        // #3; from now on #5 too each time.
         step(
             &mut store,
             &|| {
-                git(&root, &["mv", "b.txt", "d.txt"]);
+                git(&root, &["mv", "b.txt", "h.txt"]);
             },
-            1,
+            2,
             0,
         );
-        // And there, a line #5 doesn't change: #5 again.
+        // And there, a line #5 doesn't change: #5, and #3.
         step(
             &mut store,
-            &|| write(&root, "d.txt", &lines(&[(12, " main")])),
-            1,
+            &|| write(&root, "h.txt", &lines(&[(12, " main")])),
+            2,
             0,
         );
         // #6's first commit merged, and its line put back: e.txt is as it
         // was, but #6's merge base isn't, and from there main undid the
-        // line #6 changes again: #6, which conflicts now.
+        // line #6 changes again: #6, which conflicts now, #3 and #5.
         let undone = step(
             &mut store,
             &|| {
@@ -483,21 +594,67 @@ mod tests {
                 );
                 write(&root, "e.txt", &lines(&[]));
             },
-            1,
+            3,
             0,
         );
-        assert_eq!(undone.with_rev, [1, 3, 4, 6]);
-        // #7's line, at the path #7 renames: #7, which conflicts now.
+        assert_eq!(undone, [1, 3, 4, 6]);
+        // #7's line, at the path #7 renames: #7, which conflicts now, #3
+        // and #5.
         let renamed = step(
             &mut store,
             &|| write(&root, "f.txt", &lines(&[(3, " main")])),
-            1,
+            3,
             0,
         );
-        assert_eq!(renamed.with_rev, [1, 3, 4, 6, 7]);
-        // And put back: #7 again, which merges now.
-        let back = step(&mut store, &|| write(&root, "f.txt", &lines(&[])), 1, 0);
-        assert_eq!(back.with_rev, [1, 3, 4, 6]);
+        assert_eq!(renamed, [1, 3, 4, 6, 7]);
+        // And put back: #7 again, which merges now, #3 and #5.
+        let back = step(&mut store, &|| write(&root, "f.txt", &lines(&[])), 3, 0);
+        assert_eq!(back, [1, 3, 4, 6]);
+        // A file added to deep/, above the directory #8 renames, which
+        // goes with it: #8, which conflicts so, #3 and #5.
+        let above = step(&mut store, &|| write(&root, "deep/v.txt", "v\n"), 3, 0);
+        assert_eq!(above, [1, 3, 4, 6, 8]);
+        // n, where #11 adds n/, a file: #11, which conflicts, #3 and #5.
+        let file = step(&mut store, &|| write(&root, "n", "n\n"), 3, 0);
+        assert_eq!(file, [1, 3, 4, 6, 8, 11]);
+        // n a directory instead: #11, which merges now, #3 and #5.
+        let directory = step(
+            &mut store,
+            &|| {
+                git(&root, &["rm", "-q", "n"]);
+                write(&root, "n/g.txt", "g\n");
+            },
+            3,
+            0,
+        );
+        assert_eq!(directory, [1, 3, 4, 6, 8]);
+        // d/ a file instead: #9, which conflicts, #3 and #5; from now on
+        // #9 too.
+        let replaced = step(
+            &mut store,
+            &|| {
+                git(&root, &["rm", "-q", "-r", "d"]);
+                write(&root, "d", "d\n");
+            },
+            3,
+            0,
+        );
+        assert_eq!(replaced, [1, 3, 4, 6, 8, 9]);
+        // p.txt removed: #10, which conflicts, #3, #5 and #9; from now on
+        // #10 too.
+        let removed = step(
+            &mut store,
+            &|| {
+                git(&root, &["rm", "-q", "p.txt"]);
+            },
+            4,
+            0,
+        );
+        assert_eq!(removed, [1, 3, 4, 6, 8, 9, 10]);
+        // A file like p.txt was, elsewhere: git takes p.txt as renamed to
+        // it, so #10 merges now. #3, #5, #9 and #10.
+        let elsewhere = step(&mut store, &|| write(&root, "q/r.txt", &p(&[])), 4, 0);
+        assert_eq!(elsewhere, [1, 3, 4, 6, 8, 9]);
     }
 
     #[test]
@@ -559,12 +716,11 @@ mod tests {
         // #2 conflicts with main, but the cache says it merges cleanly,
         // and that it conflicts with #1; its pair with #3 isn't cached.
         let mut store = Store::in_memory().unwrap();
-        let listing = work.listing(&main).unwrap();
+        let at = At::read(&work, &main, &all(&facts)).unwrap();
         let b = Onto {
             files: vec!["b.txt".into()],
-            removed: Vec::new(),
         };
-        let keys: Vec<String> = (0..2).map(|i| key(&facts[i], Some(&b), &listing)).collect();
+        let keys: Vec<String> = (0..2).map(|i| key(&facts[i], Some(&b), &at)).collect();
         store
             .save_merges("o/n", &[(2, keys[1].clone(), Some(b.clone()))])
             .unwrap();
@@ -766,10 +922,10 @@ mod tests {
         store.forget_merges("o/n", &HashSet::new()).unwrap();
         let b = Onto {
             files: vec!["b.txt".into()],
-            removed: Vec::new(),
         };
-        let at = key(&facts[3], Some(&b), &work.listing(&main).unwrap());
-        store.save_merges("o/n", &[(4, at, Some(b))]).unwrap();
+        let at = At::read(&work, &main, &all(&facts)).unwrap();
+        let wrong = key(&facts[3], Some(&b), &at);
+        store.save_merges("o/n", &[(4, wrong, Some(b))]).unwrap();
         let corrected = find(&work, &mut store, "o/n", &main, &all(&facts)).unwrap();
         assert_eq!(corrected.with_rev, [4]);
         assert!(corrected.of(4).next().is_none());

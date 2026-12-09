@@ -535,6 +535,11 @@ fn build_report(
         );
     }
     let url = format!("https://github.com/{repo}");
+    // Changes closed since need neither their merges nor their heads. One
+    // a proposal is checked in place of is still open.
+    let keep: HashSet<u64> = (report::related(&items, numbers).iter())
+        .map(|item| item.number)
+        .collect();
     let (asked, branch) = match proposing {
         Some(proposing) => {
             let base = Base {
@@ -571,14 +576,12 @@ fn build_report(
             )
         },
     )?;
-    // Changes closed since need neither their merges nor their heads.
-    let keep: HashSet<u64> = related.iter().map(|item| item.number).collect();
     store.forget_merges(&repo, &keep)?;
-    let dropped = work.forget(&keep)?;
+    let dropped = work.forget(&keep, &commit)?;
     let done = gathered.work;
     eprintln!(
-        "facts read for {} pull requests and carried over for {}; {} merged onto their \
-         branch, and {} pairs; the rest from the cache. {dropped} closed heads dropped",
+        "facts read for {} pull requests and carried over for {}; {} merges onto their \
+         branch, and {} of pairs; the rest from the cache. {dropped} closed heads dropped",
         done.read, done.carried, done.merged.changes, done.merged.pairs
     );
     // The order doesn't need the map, so a map that can't be read is a

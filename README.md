@@ -122,9 +122,10 @@ a history per target, and the board its TOML names; adding a target is
 adding its TOML. The third (step 3): a main branch that moves on no longer
 redoes the work: facts and merges are cached by what they depend on, so
 only the pull requests a new commit meets, by changing their files or
-taking in their commits, are read and merged again, and the work clone
-borrows the clone's objects rather than copying them. Each run says how
-many it read and merged.
+taking in their commits, are read and merged again; and the work clone
+borrows the clone's objects rather than copying them, keeping only what
+its pull requests' heads reach beyond the revision, which a later clone
+may lack. Each run says how many it read and merged.
 
 ## Documents
 
