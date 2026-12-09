@@ -537,11 +537,12 @@ HTTP endpoint; in Rust that is an `axum` service, deployable as a container or
 via `cargo-lambda`.
 
 **Gotcha:** GitHub disables scheduled workflows in public repositories after
-60 days without repository activity. The snapshot and the work clone (77 MB
-on Candle) are kept in the Actions cache rather than committed: binary and
-daily, they would grow the repository without bound. Committing the day's
-counts instead keeps the workflow alive and gives a history of the backlog
-(M3 step 4).
+60 days without repository activity. The snapshot and the work clone (42 MB
+on Candle, compressed, since the work clone keeps only what its heads reach
+beyond main; 62 MB while it copied the clone's objects) are kept in the
+Actions cache rather than committed: binary and daily, they would grow the
+repository without bound. Committing the day's counts instead keeps the
+workflow alive and gives a history of the backlog (M3 step 4).
 
 ## Related work
 
