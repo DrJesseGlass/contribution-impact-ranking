@@ -9,6 +9,7 @@
 //! there too. A closed change merges into nothing, and is compared with the
 //! revision.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
@@ -16,7 +17,7 @@ use anyhow::Result;
 use crate::conflicts::{self, Conflicts};
 use crate::model::{Change, Item, ItemState};
 use crate::proposed;
-use crate::repo::{Facts, WorkClone};
+use crate::repo::{Facts, Moved, WorkClone};
 use crate::store::Store;
 
 #[derive(Default)]
@@ -55,6 +56,21 @@ pub struct Gathered {
     /// Each other branch whose changes' conflicts couldn't be found, with
     /// why: they have none.
     pub branch_conflicts_errors: BTreeMap<String, String>,
+    /// What this run read from git or merged, rather than took from the
+    /// cache.
+    pub work: Work,
+}
+
+/// What a run read from git or merged, rather than took from the cache.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Work {
+    /// Changes whose facts were read.
+    pub read: usize,
+    /// Changes whose facts, read when the branch they land on was at an
+    /// earlier commit, still held (see [`carry`]).
+    pub carried: usize,
+    /// Merges made, of changes and of pairs.
+    pub merged: conflicts::Merged,
 }
 
 impl Gathered {
@@ -234,10 +250,11 @@ fn tips(
 /// fetched from `url`, so a second run with an unchanged snapshot needs no
 /// network for them, unless a head was pushed over or can't be fetched;
 /// the tips of other branches open changes land on are fetched each run
-/// (see [`tips`]). Facts come
-/// from `store`'s cache when it has them for the same head and commit
-/// compared with; the rest are read from git, in parallel, and cached.
-/// `progress` hears about a fetch before it starts.
+/// (see [`tips`]). Facts come from `store`'s cache when it has them for
+/// the same head, compared with the same commit, or with an earlier one
+/// of the same branch where they still hold (see [`carry`]); the rest are
+/// read from git, in parallel, and cached. `progress` hears about a fetch
+/// before it starts.
 #[allow(clippy::too_many_arguments)]
 pub fn gather(
     work: &WorkClone,
@@ -292,6 +309,8 @@ pub fn gather(
     // (number, head, commit compared with) of each change whose facts are
     // not cached.
     let mut misses = Vec::new();
+    // Facts compared with another commit, with it and this run's.
+    let mut earlier = Vec::new();
     for item in changes {
         // Its branch couldn't be fetched: the warnings say so.
         let Some(base) = base(item.number) else {
@@ -310,11 +329,26 @@ pub fn gather(
             gathered.unfetched.push(item.number);
             continue;
         };
-        match store.facts(repo, item.number, &head, base)? {
-            Some(facts) => gathered.facts.push(facts),
+        match store.facts(repo, item.number, &head)? {
+            Some((at, facts)) if at == base => gathered.facts.push(facts),
+            Some((at, facts)) => earlier.push((at, base.to_string(), facts)),
             None => misses.push((item.number, head, base.to_string())),
         }
     }
+    let (carried, again) = carry(work, earlier)?;
+    gathered.work.carried = carried.len();
+    let mut now: BTreeMap<&str, Vec<Facts>> = BTreeMap::new();
+    for (base, facts) in &carried {
+        now.entry(base).or_default().push(facts.clone());
+    }
+    for (base, facts) in now {
+        store.save_facts(repo, base, &facts)?;
+    }
+    gathered
+        .facts
+        .extend(carried.into_iter().map(|(_, facts)| facts));
+    misses.extend(again);
+    gathered.work.read = misses.len();
     let read = read_all(work, &misses)?;
     // A branch checked as the pull request it would be isn't one: its
     // facts aren't kept.
@@ -357,24 +391,21 @@ pub fn gather(
         compared.entry(branch).or_default().push(f);
     }
     // Changes that land on different branches never merge into one, so
-    // each is merged only with those that land on its own. The changes on
-    // other branches are few, so their merges aren't cached: the cache
-    // keeps one commit's.
+    // each is merged only with those that land on its own.
     // A branch's conflicts that can't be found cost only that branch's:
     // without them the report still says the rest.
     for (branch, facts) in &compared {
-        let found = match branch {
-            None => conflicts::find(work, store, repo, rev, facts),
-            Some(branch) => {
-                let tip = branches[*branch].as_deref().unwrap_or(rev);
-                Store::in_memory()
-                    .and_then(|mut apart| conflicts::find(work, &mut apart, repo, tip, facts))
-            }
+        let onto = match branch {
+            None => rev,
+            Some(branch) => branches[*branch].as_deref().unwrap_or(rev),
         };
+        let found = conflicts::find_counting(work, store, repo, onto, facts);
         match (found, branch) {
-            (Ok(part), _) => {
+            (Ok((part, merged)), _) => {
                 gathered.conflicts.with_rev.extend(part.with_rev);
                 gathered.conflicts.pairs.extend(part.pairs);
+                gathered.work.merged.changes += merged.changes;
+                gathered.work.merged.pairs += merged.pairs;
             }
             (Err(err), None) => gathered.conflicts_error = Some(format!("{err:#}")),
             (Err(err), Some(branch)) => {
@@ -388,6 +419,45 @@ pub fn gather(
     gathered.conflicts.with_rev.sort_unstable();
     gathered.conflicts.pairs.sort_by_key(|c| c.pair);
     Ok(gathered)
+}
+
+/// Of facts compared with an earlier commit, each `(earlier, now, facts)`,
+/// those that hold when compared with `now`, each with it; and the rest,
+/// to be read again, each as `(number, head, now)`. Facts hold when `now`
+/// is `earlier` with commits added, none of them the change's own, so
+/// that their merge base is the same, and none of them changing a file
+/// the facts read at the revision (see [`Facts::read_at_revision`]): the
+/// rest of the facts come from the base and head alone.
+#[allow(clippy::type_complexity)]
+fn carry(
+    work: &WorkClone,
+    earlier: Vec<(String, String, Facts)>,
+) -> Result<(Vec<(String, Facts)>, Vec<(u64, String, String)>)> {
+    let mut moves: HashMap<(String, String), Option<Moved>> = HashMap::new();
+    let mut carried = Vec::new();
+    let mut again = Vec::new();
+    for (at, now, facts) in earlier {
+        let moved = match moves.entry((at, now.clone())) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let (at, now) = entry.key();
+                let moved = work.moved(at, now)?;
+                entry.insert(moved)
+            }
+        };
+        let holds = moved.as_ref().is_some_and(|moved| {
+            !facts.commits.iter().any(|c| moved.commits.contains(&c.sha))
+                && !facts
+                    .read_at_revision()
+                    .any(|path| moved.paths.contains(path))
+        });
+        if holds {
+            carried.push((now, facts));
+        } else {
+            again.push((facts.number, facts.head.clone(), now));
+        }
+    }
+    Ok((carried, again))
 }
 
 /// Reads facts for each `(number, head, commit)` from git, compared with
@@ -655,10 +725,12 @@ mod tests {
         let one = commit(&github, "one");
         git(&github, &["update-ref", "refs/pull/1/head", &one]);
         git(&github, &["checkout", "-q", "main"]);
-        // The user's clone has main only.
+        // The user's clone has main only: cloned as from GitHub, not by
+        // copying every object, #1's head's too, which the work clone
+        // would then borrow.
         let local = dir.path().join("local");
         let out = std::process::Command::new("git")
-            .args(["clone", "-q"])
+            .args(["clone", "-q", "--no-local"])
             .arg(&github)
             .arg(&local)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -700,6 +772,86 @@ mod tests {
             count,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn facts_carry_over_to_a_later_revision_where_they_still_hold() {
+        let s = setup();
+        // #2 adds a manifest, whose dependencies are compared with the
+        // revision's.
+        git(&s.github, &["checkout", "-q", "--detach", &s.main]);
+        write(&s.github, "Cargo.toml", "[dependencies]\nx = \"1\"\n");
+        let two = commit(&s.github, "two");
+        git(&s.github, &["update-ref", "refs/pull/2/head", &two]);
+        git(&s.github, &["checkout", "-q", "main"]);
+        let local = s.github.with_file_name("local");
+        let url = s.github.to_str().unwrap().to_string();
+        let items = [pr(1, &s.one), pr(2, &two)];
+        let changes: Vec<&Item> = items.iter().collect();
+        let mut store = Store::in_memory().unwrap();
+        // Main moves to what `act` makes, and the user's clone with it;
+        // the facts gathered must be those git says, having read `read`
+        // and carried `carried`.
+        let step = |store: &mut Store, act: &dyn Fn() -> String, read: usize, carried: usize| {
+            git(&s.github, &["checkout", "-q", "main"]);
+            let main = act();
+            git(&local, &["fetch", "-q", "origin"]);
+            let work = WorkClone::open(s.work.path(), &local).unwrap();
+            let gathered =
+                gather(&work, store, "o/n", &url, &main, "main", &changes, |_| {}).unwrap();
+            for (n, head) in [(1, &s.one), (2, &two)] {
+                let fresh = work.facts(n, head, &main).unwrap().unwrap();
+                assert_eq!(gathered.facts(n), Some(&fresh), "#{n}");
+            }
+            assert_eq!((gathered.work.read, gathered.work.carried), (read, carried));
+            main
+        };
+        let main = |path: &str, text: &str| {
+            write(&s.github, path, text);
+            commit(&s.github, "main moves")
+        };
+        step(&mut store, &|| s.main.clone(), 2, 0);
+        // A commit of neither, in a file neither reads at the revision.
+        step(&mut store, &|| main("u.rs", "fn u() {}\n"), 0, 2);
+        // The manifest #2 changes: its bumps are compared with it.
+        step(
+            &mut store,
+            &|| main("Cargo.toml", "[dependencies]\nx = \"2\"\n"),
+            1,
+            1,
+        );
+        // #1 merged: its merge base is its head now.
+        step(
+            &mut store,
+            &|| {
+                git(
+                    &s.github,
+                    &["merge", "-q", "--no-ff", "-m", "merge #1", &s.one],
+                );
+                git(&s.github, &["rev-parse", "HEAD"])
+            },
+            1,
+            1,
+        );
+        assert!(
+            store
+                .facts("o/n", 1, &s.one)
+                .unwrap()
+                .unwrap()
+                .1
+                .commits
+                .is_empty()
+        );
+        // Main rewritten: what it was is no ancestor of it.
+        step(
+            &mut store,
+            &|| {
+                git(&s.github, &["reset", "-q", "--hard", &s.main]);
+                main("v.rs", "fn v() {}\n")
+            },
+            2,
+            0,
+        );
     }
 
     #[test]
@@ -760,14 +912,14 @@ mod tests {
         // #7 merges onto main, but not onto release.
         assert_eq!(gathered.conflicts.with_rev, [7]);
         assert_eq!(gathered.fetch_error, None);
-        // Facts are cached by the commit compared with; merges onto
-        // release aren't, and leave those onto main cached.
-        assert!(store.facts("o/n", 4, &four, &release).unwrap().is_some());
-        let onto_main: Vec<u64> = store.merges("o/n", &s.main).unwrap().into_keys().collect();
-        assert_eq!(
-            onto_main.into_iter().collect::<BTreeSet<u64>>(),
-            BTreeSet::from([1, 6])
-        );
+        // Facts are cached with the commit compared with, and merges onto
+        // release beside those onto main.
+        let at = |store: &Store| store.facts("o/n", 4, &four).unwrap().map(|(at, _)| at);
+        assert_eq!(at(&store), Some(release.clone()));
+        let merged: BTreeSet<u64> = store.merges("o/n").unwrap().into_keys().collect();
+        assert_eq!(merged, BTreeSet::from([1, 4, 5, 6, 7]));
+        assert_eq!(gathered.work.read, 5);
+        assert_eq!(gathered.work.merged.changes, 5);
 
         // Release moves on, and no change on it does, so the snapshot records
         // nothing of it: each run fetches it, and compares them with its tip.
@@ -779,7 +931,16 @@ mod tests {
         assert_eq!(fetched.fetch_error, None);
         assert_eq!(fetched.branches["release"].as_deref(), Some(moved.as_str()));
         assert_eq!(fetched.facts.len(), 5);
-        assert!(store.facts("o/n", 4, &four, &moved).unwrap().is_some());
+        // Release's new commit is none of theirs and touches none of their
+        // files: their facts are carried over to it, and nothing is merged
+        // again.
+        assert_eq!(at(&store), Some(moved.clone()));
+        let carried = Work {
+            read: 0,
+            carried: 3,
+            merged: conflicts::Merged::default(),
+        };
+        assert_eq!(fetched.work, carried);
         assert_eq!(fetched.stray_default, None);
 
         // Without the network, an older copy isn't used: those on release
@@ -922,11 +1083,9 @@ mod tests {
         assert_eq!(fetches.get(), 1);
         assert_eq!(gathered.facts.len(), 1);
         assert_eq!(gathered.facts[0].number, proposed::NUMBER);
-        let cached = store
-            .facts("o/n", proposed::NUMBER, &s.one, &s.main)
-            .unwrap();
+        let cached = store.facts("o/n", proposed::NUMBER, &s.one).unwrap();
         assert_eq!(cached, None);
-        assert!(store.facts("o/n", 1, &s.one, &s.main).unwrap().is_some());
+        assert!(store.facts("o/n", 1, &s.one).unwrap().is_some());
     }
 
     #[test]
