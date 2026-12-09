@@ -22,6 +22,7 @@ use super::text::{
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
+use crate::codegraph::Language;
 use crate::conflicts::Conflict;
 use crate::fixes::How;
 use crate::order::Lane;
@@ -169,9 +170,13 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
         "Reach map",
         &format!(
             "The code's end points{} by directory, with the ones the selected pull request adds \
-             marked +, edits marked ~, and reaches through code marked >, with the way it \
+             marked +, edits marked ~, and reaches through {} marked >, with the way it \
              reaches each. The more it reaches, the more a review has to check.",
-            kinds(report, "and")
+            kinds(report, "and"),
+            match report.graph.language {
+                Language::Rust => "code",
+                Language::Lean => "imports",
+            }
         ),
     );
     issues(&mut out, report);
@@ -2246,14 +2251,36 @@ fn glossary(out: &mut String, report: &Report) {
                 "End points are the units the code is counted in{}. A pull request's reach is \
                  the end points its files fall in: +N it adds, ~N it edits. Shared files, which \
                  other code depends on, are in no end point. Its blast radius is, of each kind's \
-                 end points, those it edits and those whose code uses code it edits, directly or \
-                 through other code: a change to a function many call reaches every end point \
-                 whose code calls it. {}",
+                 end points, those it edits and {} {}",
                 kinds(report, "and"),
+                match report.graph.language {
+                    Language::Rust => {
+                        "those whose code uses code it edits, directly or through other code: a \
+                         change to a function many call reaches every end point whose code calls \
+                         it."
+                    }
+                    Language::Lean => {
+                        "those whose modules import a module it edits, directly or through other \
+                         modules: a change to a module many import reaches every end point whose \
+                         modules import it."
+                    }
+                },
                 match &report.graph.error {
                     Some(_) => "The code graph wasn't built for this report, so it reaches \
                                 none through code."
                         .to_string(),
+                    None if report.graph.language == Language::Lean => format!(
+                        "The imports come from the graph of the {} modules of the code at the \
+                         revision, each with the modules its header imports, tests left out \
+                         (a test imports code, but no code imports a test). Each row also says \
+                         how many modules import those it edits, directly or not (downstream): \
+                         each is built after what it imports, so a build may build them again \
+                         after the change, though a change that leaves what a module exports as \
+                         it was may spare some. A change to what every module is built with, \
+                         such as the toolchain, the lakefile or the manifest of packages, builds \
+                         them all again, which isn't counted.",
+                        report.graph.items
+                    ),
                     None => format!(
                         "The uses come from a graph of the {} items of the code at the \
                          revision, each with the items its code names: a path names what its \

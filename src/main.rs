@@ -602,7 +602,7 @@ fn build_report(
     )
     .unwrap_or_else(|error| repeats::Repeats::failed(format!("{error:#}")));
     // Reach by file stands without the graph.
-    let graph = codegraph::read(&work, &commit, &classifier, &gathered.facts)
+    let graph = codegraph::read(&work, &commit, &classifier, &scorer, &gathered.facts)
         .unwrap_or_else(|error| codegraph::CodeGraph::failed(format!("{error:#}")));
     let report = Report::build(&Inputs {
         repo: &repo,
@@ -888,7 +888,7 @@ fn record_facts(
         &config.repeats,
         &gathered.facts,
     )?;
-    let graph = codegraph::read(&work, &commit, &classifier, &gathered.facts)?;
+    let graph = codegraph::read(&work, &commit, &classifier, &scorer, &gathered.facts)?;
     let recorded = GitFixture {
         repository: repo,
         rev: commit,

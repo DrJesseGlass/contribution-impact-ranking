@@ -16,6 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::classify::Classifier;
+use crate::codegraph::Language;
 use crate::model::{Item, ItemKind};
 use crate::order::Lane;
 #[cfg(test)]
@@ -50,8 +51,10 @@ pub struct Views {
     pub code: Vec<CodeNode>,
     /// The items on the ways PRs reach end points through code, `[file,
     /// item]`, as [`crate::codegraph::CodeGraph::steps`], and the end
-    /// points reached, for [`Pr::radius`].
+    /// points reached, for [`Pr::radius`]. Lean's are modules, each
+    /// imported by the next.
     pub items: Vec<(String, String)>,
+    pub language: Language,
     pub endpoints: Vec<String>,
     /// The work graph and tree of each topic's PRs, for the topic filter.
     pub topics: Vec<TopicView>,
@@ -123,6 +126,7 @@ impl Views {
                 .iter()
                 .map(|step| (step.file.clone(), step.item.clone()))
                 .collect(),
+            language: report.graph.language,
             endpoints,
             together: report.together.clone(),
             topics: report
@@ -203,6 +207,9 @@ pub struct Pr {
     /// each with the way it reaches it, in [`Views::items`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub radius: Vec<(usize, Vec<usize>)>,
+    /// Lean only: the modules that import those it edits, directly or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downstream: Option<usize>,
 }
 
 /// An end point placed in the code tree: its crate, its directory there
@@ -311,6 +318,7 @@ impl Pr {
                 })
                 .collect(),
             radius: Vec::new(),
+            downstream: change.downstream,
         }
     }
 }
@@ -1379,6 +1387,7 @@ mod tests {
             machines: Vec::new(),
             topics: Vec::new(),
             reach: BTreeMap::new(),
+            downstream: None,
             shared_files: Vec::new(),
             size: Size {
                 effective: 0.0,
@@ -1762,11 +1771,13 @@ mod tests {
                     // `m/c.rs` is one the PR edits, so its reach doesn't
                     // list it as reached.
                     reached: ways(&[("m/a.rs", &[0, 1]), ("m/b.rs", &[0, 2]), ("m/c.rs", &[0])]),
+                    downstream: None,
                 },
                 Radius {
                     number: 2,
                     edited: 1,
                     reached: ways(&[("m/b.rs", &[3, 0, 2])]),
+                    downstream: None,
                 },
             ],
             ..Default::default()
@@ -1944,6 +1955,7 @@ mod tests {
             tree: tree(&report),
             code: Vec::new(),
             items: Vec::new(),
+            language: Language::Rust,
             endpoints: Vec::new(),
             topics: Vec::new(),
             together: Vec::new(),

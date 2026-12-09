@@ -130,7 +130,14 @@ two pull requests are merged together only where the lines they change
 touch, as git's merge conflicts there and nowhere else; of the 220,120
 pairs of Mathlib's open pull requests that share a file but no commits,
 most through `Mathlib.lean`, 218,940 change lines apart, and a full
-report of Mathlib takes 10 minutes.
+report of Mathlib takes 10 minutes. The fifth (step 5): Lean's module
+graph, each file a module that imports what its header names, so a pull
+request reaches the modules that import those it edits, directly or not,
+and their areas; each row says how many modules that is, those a build
+may build again. Mathlib is a target: its TOML,
+[targets/leanprover-community-mathlib4.toml](targets/leanprover-community-mathlib4.toml),
+makes its areas the directories its `t-*` labels name, and its topics
+those labels.
 
 ## Documents
 

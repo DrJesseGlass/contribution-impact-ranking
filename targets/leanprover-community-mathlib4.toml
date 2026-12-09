@@ -1,0 +1,206 @@
+# Target config for leanprover-community/mathlib4. Validate it with:
+#
+#   cargo run -- check-config targets/leanprover-community-mathlib4.toml \
+#       --repo ../mathlib4 --rev origin/master
+#
+# Patterns are globs relative to the repository root, matched against files
+# and directories, as in Candle's config (targets/huggingface-candle.toml),
+# which says more of each section. Every pattern must match something at
+# the checked revision.
+#
+# Mathlib is Lean code: with a lakefile at its root, a pull request's reach
+# comes from Lean's module graph, each `.lean` file a module that imports
+# those its header names. A pull request reaches the modules that import
+# the ones it edits, directly or not, and the areas they are in; each row
+# says how many modules that is, those a build may build again.
+
+[repository]
+owner = "leanprover-community"
+name = "mathlib4"
+branch = "master"
+
+# No board: the daily run writes the page and the history.
+
+# End points: Mathlib's areas, the directories its `t-*` labels name
+# (scripts/autolabel.lean), each one an end point; a label with several
+# directories, such as t-algebra's Algebra, FieldTheory,
+# RepresentationTheory and LinearAlgebra, has an end point for each.
+# Mathlib/Tactic holds Mathlib/Tactic/Linter, t-linter's, as an end point
+# can't hold another; the directories no label names (Deprecated, Testing)
+# are left out. Mathlib/Init.lean, which nearly every module imports, and
+# the lists of imports below are in none, and count as shared files.
+[endpoints.areas]
+paths = [
+  # t-algebra
+  "Mathlib/Algebra",
+  "Mathlib/FieldTheory",
+  "Mathlib/RepresentationTheory",
+  "Mathlib/LinearAlgebra",
+  # t-algebraic-geometry
+  "Mathlib/AlgebraicGeometry",
+  "Mathlib/Geometry/RingedSpace",
+  "Mathlib/AlgebraicTopology",
+  "Mathlib/Analysis",
+  "Mathlib/CategoryTheory",
+  "Mathlib/Combinatorics",
+  "Mathlib/Computability",
+  "Mathlib/Condensed",
+  # t-convex-geometry
+  "Mathlib/Geometry/Convex",
+  # t-data
+  "Mathlib/Basic",
+  "Mathlib/Control",
+  "Mathlib/Data",
+  # t-differential-geometry
+  "Mathlib/Geometry/Diffeology",
+  "Mathlib/Geometry/Manifold",
+  "Mathlib/Dynamics",
+  # t-euclidean-geometry
+  "Mathlib/Geometry/Euclidean",
+  "Mathlib/Geometry/Polygon",
+  # t-geometric-group-theory
+  "Mathlib/Geometry/Group",
+  "Mathlib/GroupTheory",
+  # t-logic
+  "Mathlib/Logic",
+  "Mathlib/ModelTheory",
+  # t-measure-probability
+  "Mathlib/MeasureTheory",
+  "Mathlib/Probability",
+  "Mathlib/InformationTheory",
+  # t-meta
+  "Mathlib/Lean",
+  "Mathlib/Tactic",
+  "Mathlib/Util",
+  "Mathlib/NumberTheory",
+  "Mathlib/Order",
+  "Mathlib/RingTheory",
+  "Mathlib/SetTheory",
+  "Mathlib/Topology",
+]
+
+# Topics: Mathlib's area labels, which a bot sets on a pull request from
+# the files it changes, and people on issues.
+[[topics.t-algebra]]
+labels = ["t-algebra"]
+
+[[topics.t-algebraic-geometry]]
+labels = ["t-algebraic-geometry"]
+
+[[topics.t-algebraic-topology]]
+labels = ["t-algebraic-topology"]
+
+[[topics.t-analysis]]
+labels = ["t-analysis"]
+
+[[topics.t-category-theory]]
+labels = ["t-category-theory"]
+
+[[topics.t-combinatorics]]
+labels = ["t-combinatorics"]
+
+[[topics.t-computability]]
+labels = ["t-computability"]
+
+[[topics.t-condensed]]
+labels = ["t-condensed"]
+
+[[topics.t-convex-geometry]]
+labels = ["t-convex-geometry"]
+
+[[topics.t-data]]
+labels = ["t-data"]
+
+[[topics.t-differential-geometry]]
+labels = ["t-differential-geometry"]
+
+[[topics.t-dynamics]]
+labels = ["t-dynamics"]
+
+[[topics.t-euclidean-geometry]]
+labels = ["t-euclidean-geometry"]
+
+[[topics.t-geometric-group-theory]]
+labels = ["t-geometric-group-theory"]
+
+[[topics.t-group-theory]]
+labels = ["t-group-theory"]
+
+[[topics.t-linter]]
+labels = ["t-linter"]
+
+[[topics.t-logic]]
+labels = ["t-logic"]
+
+[[topics.t-measure-probability]]
+labels = ["t-measure-probability"]
+
+[[topics.t-meta]]
+labels = ["t-meta"]
+
+[[topics.t-number-theory]]
+labels = ["t-number-theory"]
+
+[[topics.t-order]]
+labels = ["t-order"]
+
+[[topics.t-ring-theory]]
+labels = ["t-ring-theory"]
+
+[[topics.t-set-theory]]
+labels = ["t-set-theory"]
+
+[[topics.t-topology]]
+labels = ["t-topology"]
+
+# Effective size: lines changed, each weighted by the class of its file. A
+# file in no class is source and weighs 1. The weights, and review's 400
+# effective lines an hour, are Candle's first guesses, for M7 to calibrate.
+[size]
+lines_per_hour = 400
+one_review = 400
+
+# Any change to a file here counts as having tests, for risk.
+[size.tests]
+weight = 0.25
+paths = ["MathlibTest", "DownstreamTest"]
+
+# Formal proofs that use the library: competition problems and
+# counterexamples, not part of it.
+[size.examples]
+weight = 0.5
+paths = ["Archive", "Counterexamples"]
+
+[size.docs]
+weight = 0.25
+paths = ["**/*.md", "docs"]
+
+# The lists of imports `lake exe mk_all` writes, one per library and one
+# of the tactics: a pull request that adds a module adds a line to one.
+[size.generated]
+weight = 0
+paths = [
+  "Mathlib.lean",
+  "Mathlib/Tactic.lean",
+  "Archive.lean",
+  "Counterexamples.lean",
+  "Wanted.lean",
+  "docs.lean",
+]
+
+# Risk tier: high when a pull request edits at least `wide` of the areas,
+# and at least three (four of the 36 here); no careful files yet.
+[risk]
+wide = 0.1
+small = 50
+
+# The order within a lane: (1 + votes)^votes x (1 + conflicts)^conflicts
+# x (1 + replaced)^replaced / hours^hours. Votes are rare on Mathlib's pull
+# requests (131 of 2,989 had any reaction when M4 began), so conflicts and
+# review time set most of the order. Replaced counts Rust's repeated code,
+# none here.
+[rank]
+votes = 1
+conflicts = 1
+replaced = 1
+hours = 1

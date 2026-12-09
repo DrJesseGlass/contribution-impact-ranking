@@ -9,7 +9,8 @@
 # Each target's snapshot and work clone of pull request heads are kept
 # between runs in the Actions cache, so a run fetches only what changed;
 # with an empty cache it starts over, which costs Candle about 50 GraphQL
-# points (the first run's GITHUB_TOKEN had 4,964 left after it). Each
+# points (the first run's GITHUB_TOKEN had 4,964 left after it) and
+# Mathlib about 800, measured locally, in 18 minutes. Each
 # report is kept as an artifact of the run, and the site, a folder per
 # target with a page listing them at the root (`site`), is deployed from
 # main to GitHub Pages when the repository variable PAGES is "true". Candle's
@@ -109,7 +110,11 @@ jobs:
     name: report ${{ matrix.target.slug }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Mathlib's first run, with nothing cached, snapshots its backlog in
+    # about 18 minutes and fetches some 3,000 heads for its first report,
+    # which took 10 minutes on an 8-core laptop; a day's run then takes a
+    # few. The report has a timeout of its own, within this one.
+    timeout-minutes: 150
     strategy:
       # One target's failure doesn't stop the others.
       fail-fast: false
@@ -192,8 +197,11 @@ jobs:
           fi
 
       # Fetches the heads the work clone lacks, and caches their facts in
-      # the snapshot.
+      # the snapshot. Its own timeout leaves the job time to save the
+      # snapshot, with the heads fetched and the facts and merges finished,
+      # so a first run too long for one job carries on the next day.
       - name: Report
+        timeout-minutes: 90
         run: |
           {
             echo '```'
@@ -295,9 +303,11 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Puts the reports together as the site: a folder per target and a page
-  # listing them. A target without a report this run stops it, so that no
-  # page goes missing from the site, which stays as it was. Off main, the
-  # site is only kept, for a look.
+  # listing them. A target without a report this run keeps the page the
+  # site has for it, so that no page goes missing and one target's failure
+  # doesn't hold back the others' pages; one with no page there yet, as a
+  # new target whose first run failed, is left out. Off main, the site is
+  # only kept, for a look.
   site:
     needs: [build, report]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
@@ -327,8 +337,54 @@ jobs:
           merge-multiple: true
           path: reports
 
+      # Each target without a report gets the folder the live site has for
+      # it, if Pages is on and has one; with-pages.txt lists the TOMLs of
+      # the targets with a page, for the next step.
+      - name: Keep the pages of targets without a report
+        env:
+          TARGETS: ${{ needs.build.outputs.targets }}
+          PAGES: ${{ vars.PAGES }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          site=""
+          if [ "$PAGES" = "true" ]; then
+            site=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url) || site=""
+          fi
+          : > with-pages.txt
+          jq -r '.[] | [.slug, .target] | @tsv' <<<"$TARGETS" | while IFS=$'\t' read -r slug toml; do
+            if [ ! -f "reports/$slug/index.html" ] && [ -n "$site" ]; then
+              rm -rf "kept/$slug"
+              mkdir -p "kept/$slug"
+              got=true
+              for file in index.html report.csv report.json; do
+                curl -fsSL --retry 3 "${site%/}/$slug/$file" -o "kept/$slug/$file" || got=false
+              done
+              if [ "$got" = "true" ]; then
+                mkdir -p "reports/$slug"
+                cp "kept/$slug"/* "reports/$slug/"
+                echo "::warning::$slug has no report this run; its page stays as the site has it"
+              fi
+            fi
+            if [ -f "reports/$slug/index.html" ]; then
+              echo "$toml" >> with-pages.txt
+            else
+              echo "::warning::$slug has no report this run, and no page on the site to keep; it is left out"
+            fi
+          done
+
+      # The root forwards links to $FORWARD's page only when it has one, as
+      # `site` takes no target it isn't given.
       - name: Put the site together
-        run: ./"$TOOL" site --reports reports --out site --forward "$FORWARD" targets/*.toml
+        run: |
+          tomls=()
+          while IFS= read -r toml; do tomls+=("$toml"); done < with-pages.txt
+          forward=()
+          if [ -f "reports/$FORWARD/index.html" ]; then
+            forward=(--forward "$FORWARD")
+          else
+            echo "::warning::$FORWARD has no page, so the root's links don't go on to it"
+          fi
+          ./"$TOOL" site --reports reports --out site "${forward[@]}" "${tomls[@]}"
 
       - name: Keep the site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

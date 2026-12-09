@@ -976,21 +976,26 @@
       for (const [e, way] of d.radius || []) reached.set(V.endpoints[e], way.map((i) => V.items[i]));
     }
     const mark = (path) => (added.has(path) ? '+' : edited.has(path) ? '~' : reached.has(path) ? '>' : '');
+    // Lean's items are modules, each imported by the next.
+    const lean = V.language === 'lean';
+    const through = lean ? 'through imports' : 'through code';
     const parts = [];
     if (!d) {
-      parts.push(h('p', { class: 'note' }, 'Choose a pull request in any tab, or find one above, to mark the end points it adds (+) and edits (~), and those it reaches through code (>).'));
+      parts.push(h('p', { class: 'note' }, 'Choose a pull request in any tab, or find one above, to mark the end points it adds (+) and edits (~), and those it reaches ' + through + ' (>).'));
     } else {
       let text = '#' + state.pr + ' adds ' + plural(added.size, 'end point') + ', edits ' + edited.size +
-        ', and reaches ' + reached.size + ' through code';
+        ', and reaches ' + reached.size + ' ' + through;
+      if (d.downstream) text += '; ' + plural(d.downstream, 'module') + (d.downstream === 1 ? ' imports' : ' import') + ' what it edits, directly or not';
       if (d.shared) text += '; it changes ' + plural(d.shared, 'shared file') + ' in no end point';
       parts.push(h('p', { class: 'note' }, text + '. Untouched parts of the code are folded.'));
     }
     // `Attention::forward uses Tensor::matmul, which uses Shape::elem_count`,
-    // with each item's file in its title.
+    // with each item's file in its title; Lean's import.
+    const verb = lean ? 'imports' : 'uses';
     const used = (items) => {
       const out = [];
       items.slice().reverse().forEach(([file, item], i) => {
-        if (i) out.push(i === 1 ? ' uses ' : ', which uses ');
+        if (i) out.push(i === 1 ? ' ' + verb + ' ' : ', which ' + verb + ' ');
         out.push(h('code', { title: file }, item));
       });
       return out;

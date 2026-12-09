@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use contribution_impact_ranking::classify::Classifier;
-use contribution_impact_ranking::codegraph::CodeGraph;
+use contribution_impact_ranking::codegraph::{CodeGraph, Language, Radius};
 use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
 use contribution_impact_ranking::history;
@@ -865,6 +865,82 @@ fn a_change_reaches_the_end_points_whose_code_uses_what_it_edits() {
         ["RotaryEmbedding::apply", "QuantizedAttention::forward"]
     );
     assert!(pr.reach["models"].reached.is_empty());
+}
+
+#[test]
+fn a_module_graph_counts_the_modules_downstream_of_a_change() {
+    // Candle's graph, said to be Lean's: its items are modules then, and
+    // each change's radius counts the modules that import what it edits.
+    let (report, views) = built_editing(&[], &candle_config(), |_, git| {
+        git.graph.language = Language::Lean;
+        if git.graph.of(3458).is_none() {
+            git.graph.changes.push(Radius {
+                number: 3458,
+                ..Default::default()
+            });
+        }
+        for radius in &mut git.graph.changes {
+            radius.downstream = Some(match radius.number {
+                3666 => 412,
+                3458 => 1,
+                _ => 0,
+            });
+        }
+    });
+    assert_eq!(report.change(3666).unwrap().downstream, Some(412));
+    let models = report.endpoints["models"];
+    let examples = report.endpoints["examples"];
+    let radius = format!("examples 2/{examples}, models 2/{models}; 412 modules downstream");
+    let text = report::text(&report);
+    assert!(
+        text.contains(&format!("       blast radius: {radius}\n")),
+        "{text}"
+    );
+    assert!(text.contains("module graph: 11180 modules, "));
+    assert!(text.contains("reached through imports, and the modules that import"));
+    let csv = report::csv(&report);
+    let mut lines = csv.lines();
+    let header = fields(lines.next().unwrap());
+    let at = |name: &str| header.iter().position(|h| h == name).unwrap();
+    let records: Vec<Vec<String>> = lines.map(fields).collect();
+    let record = |number: &str| records.iter().find(|r| r[at("number")] == number).unwrap();
+    assert_eq!(record("3666")[at("radius")], radius);
+    // Reaching no end point, it is still imported; none downstream says
+    // nothing.
+    assert_eq!(record("3458")[at("radius")], "1 module downstream");
+    let none = report
+        .changes
+        .iter()
+        .find(|c| c.downstream == Some(0) && c.reach.values().all(|t| t.reached.is_empty()))
+        .unwrap();
+    assert_eq!(record(&none.number.to_string())[at("radius")], "");
+    let html = report::html(&report, &views).unwrap();
+    assert!(row(&html, 3666).contains(&format!(
+        "<small class=\"note\"><a href=\"#tab=reach&amp;pr=3666\">blast radius</a>: {radius}</small>"
+    )));
+    assert!(html.contains("from the graph of the 11180 modules of the code at the revision"));
+    assert!(!html.contains("from a graph of the 11180 items"));
+    // The tab and the glossary speak of imports, not calls.
+    assert!(html.contains("reaches through imports marked >"));
+    assert!(html.contains("those whose modules import a module it edits"));
+    assert!(html.contains("the toolchain, the lakefile or the manifest of packages"));
+    assert!(!html.contains("whose code uses code it edits"));
+    // The reach map says imports, and the count.
+    assert_eq!(views.language, Language::Lean);
+    assert_eq!(views.prs[&3666].downstream, Some(412));
+    let json = views.script_json().unwrap();
+    assert!(json.contains("\"language\":\"lean\""));
+    assert!(json.contains("\"downstream\":412"));
+    // Rust's graph says neither.
+    let (rust, rust_views) = built(&[]);
+    assert!(rust.changes.iter().all(|c| c.downstream.is_none()));
+    assert!(!report::csv(&rust).contains("downstream"));
+    let html = report::html(&rust, &rust_views).unwrap();
+    assert!(html.contains("reaches through code marked >"));
+    assert!(html.contains("those whose code uses code it edits"));
+    assert!(!html.contains("import a module it edits"));
+    let json = rust_views.script_json().unwrap();
+    assert!(json.contains("\"language\":\"rust\"") && !json.contains("\"downstream\""));
 }
 
 #[test]
