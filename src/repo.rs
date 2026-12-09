@@ -429,10 +429,7 @@ impl WorkClone {
                 .map(|(_, object)| format!("{object}\n"))
                 .collect();
             input.push_str(&format!("--not\n{stable}\n"));
-            let prefix = pack.join("pack");
-            let prefix = prefix
-                .to_str()
-                .context("the work clone's path is not UTF-8")?;
+            // Where git runs, in the work clone, not where the tool does.
             let out = git_input(
                 &self.path,
                 &[
@@ -440,7 +437,7 @@ impl WorkClone {
                     "--revs",
                     "--quiet",
                     "--delta-base-offset",
-                    prefix,
+                    "objects/pack/pack",
                 ],
                 input.as_bytes(),
             )?;
@@ -2069,7 +2066,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (main, one, two, up) = hub(dir.path());
         let source = make_source(dir.path());
-        let path = dir.path().join("work.git");
+        // Relative to where the tool runs, as CI's `data/<slug>.git` is.
+        let here = tempfile::tempdir_in("target").unwrap();
+        let path = Path::new("target")
+            .join(here.path().file_name().unwrap())
+            .join("work.git");
+        assert!(path.is_relative());
         let work = WorkClone::open(&path, &source).unwrap();
         // Its refs, but none of the objects: those are the clone's.
         assert_eq!(own_objects(&path), 0);
