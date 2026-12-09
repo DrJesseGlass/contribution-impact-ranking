@@ -920,6 +920,11 @@ fn a_module_graph_counts_the_modules_downstream_of_a_change() {
     )));
     assert!(html.contains("from the graph of the 11180 modules of the code at the revision"));
     assert!(!html.contains("from a graph of the 11180 items"));
+    // The tab and the glossary speak of imports, not calls.
+    assert!(html.contains("reaches through imports marked >"));
+    assert!(html.contains("those whose modules import a module it edits"));
+    assert!(html.contains("the toolchain, the lakefile or the manifest of packages"));
+    assert!(!html.contains("whose code uses code it edits"));
     // The reach map says imports, and the count.
     assert_eq!(views.language, Language::Lean);
     assert_eq!(views.prs[&3666].downstream, Some(412));
@@ -930,6 +935,10 @@ fn a_module_graph_counts_the_modules_downstream_of_a_change() {
     let (rust, rust_views) = built(&[]);
     assert!(rust.changes.iter().all(|c| c.downstream.is_none()));
     assert!(!report::csv(&rust).contains("downstream"));
+    let html = report::html(&rust, &rust_views).unwrap();
+    assert!(html.contains("reaches through code marked >"));
+    assert!(html.contains("those whose code uses code it edits"));
+    assert!(!html.contains("import a module it edits"));
     let json = rust_views.script_json().unwrap();
     assert!(json.contains("\"language\":\"rust\"") && !json.contains("\"downstream\""));
 }

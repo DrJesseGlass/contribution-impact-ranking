@@ -8,9 +8,17 @@
 //!
 //! A change reaches the modules that import those it edits, directly or
 //! not, and the end points they are in. Each is built after what it
-//! imports, so these are what a build of the repository may build again
-//! after the change: at most, since a change that leaves what a module
-//! exports as it was may spare some, which its files don't say.
+//! imports, so a build of the repository may build these again after the
+//! change, though a change that leaves what a module exports as it was may
+//! spare some, which its files don't say. A change to what every module is
+//! built with, such as `lean-toolchain`, the lakefile or
+//! `lake-manifest.json`, builds them all again, which isn't counted here:
+//! those aren't modules, or are imported by none.
+//!
+//! Modules are found from the repository's root only: a package whose
+//! modules lie under a `srcDir`, as Lean's own do under `src/`, resolves
+//! few of its imports, and the report's count of those that name a module
+//! of the repository says so.
 //!
 //! A test imports code, but no code imports a test, so the target's tests
 //! are left out, as Rust's are: a change to one reaches nothing, and none
@@ -27,8 +35,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use crate::codegraph::{CodeGraph, Language, Radius, Step};
 use crate::repo::Facts;
 
-/// The modules a Lean file's header imports, by name, in order.
+/// The modules a Lean file's header imports, by name, in order. A byte
+/// order mark before it is passed over.
 pub fn imports(source: &str) -> Vec<String> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut words = Words { rest: source };
     let mut out = Vec::new();
     while let Some(word) = words.next() {
@@ -67,9 +77,18 @@ pub fn module_path(name: &str) -> String {
     out
 }
 
-/// The module a file is, by name.
+/// The module a file is, by name: a part with a dot or a space in it is
+/// in guillemets, as [`module_path`] reads it.
 fn module_name(path: &str) -> String {
-    path.strip_suffix(".lean").unwrap_or(path).replace('/', ".")
+    let path = path.strip_suffix(".lean").unwrap_or(path);
+    let parts: Vec<String> = path
+        .split('/')
+        .map(|part| match part.contains(['.', ' ']) {
+            true => format!("\u{ab}{part}\u{bb}"),
+            false => part.to_string(),
+        })
+        .collect();
+    parts.join(".")
 }
 
 /// The words of Lean source, past whitespace and comments: `-- ...` to the
@@ -350,6 +369,7 @@ mod tests {
             imports("prelude\nimport Init.Core\r\nimport Init.Data\r\n"),
             ["Init.Core", "Init.Data"]
         );
+        assert_eq!(imports("\u{feff}/- (c) -/\nmodule\nimport A.B\n"), ["A.B"]);
         // Without the module system, and a header that stops mid-way.
         assert_eq!(
             imports("import Mathlib\n\nexample : 1 = 1 := rfl\n"),
@@ -377,6 +397,9 @@ mod tests {
             module_name("Mathlib/Algebra/Group/Basic.lean"),
             "Mathlib.Algebra.Group.Basic"
         );
+        for name in ["\u{ab}Odd.Name\u{bb}.Part", "A.\u{ab}With space\u{bb}"] {
+            assert_eq!(module_name(&module_path(name)), name);
+        }
     }
 
     /// A small Mathlib: `Mathlib.lean` imports every module, and a test
