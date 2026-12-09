@@ -372,11 +372,19 @@ jobs:
             fi
           done
 
+      # The root forwards links to $FORWARD's page only when it has one, as
+      # `site` takes no target it isn't given.
       - name: Put the site together
         run: |
           tomls=()
           while IFS= read -r toml; do tomls+=("$toml"); done < with-pages.txt
-          ./"$TOOL" site --reports reports --out site --forward "$FORWARD" "${tomls[@]}"
+          forward=()
+          if [ -f "reports/$FORWARD/index.html" ]; then
+            forward=(--forward "$FORWARD")
+          else
+            echo "::warning::$FORWARD has no page, so the root's links don't go on to it"
+          fi
+          ./"$TOOL" site --reports reports --out site "${forward[@]}" "${tomls[@]}"
 
       - name: Keep the site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
