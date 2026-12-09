@@ -802,6 +802,13 @@ impl WorkClone {
         git(&self.path, &all)
     }
 
+    /// git's version, as `git --version` says it: another git may merge
+    /// otherwise.
+    pub fn version(&self) -> Result<String> {
+        let out = self.git(&["--version"])?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
     /// A place to merge changes in, with [`Merges`].
     pub fn merges(&self) -> Result<Merges<'_>> {
         let alternate = self
@@ -1336,8 +1343,16 @@ impl Merges<'_> {
             return Ok(HashSet::new());
         }
         // `diff.<driver>.binary <value>` for each driver that says; git
-        // exits 1 when none does.
+        // exits 1, saying nothing, when none does.
         let config = self.git(&["config", "--get-regexp", r"^diff\..*\.binary$"])?;
+        let none = config.status.code() == Some(1) && config.stdout.is_empty();
+        if !config.status.success() && !none {
+            bail!(
+                "git config --get-regexp failed in {}{}",
+                self.work.path.display(),
+                detail(&config.stderr)
+            );
+        }
         let says_binary: HashSet<String> = String::from_utf8_lossy(&config.stdout)
             .lines()
             .filter_map(|line| {

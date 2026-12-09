@@ -580,13 +580,13 @@ fn build_report(
     let dropped = work.forget(&keep, &commit)?;
     let done = gathered.work;
     eprintln!(
-        "facts read for {} pull requests and carried over for {}; of {} pairs that change \
-         a file in common, {} change lines apart in each; {} merges onto their branch, and \
-         {} of pairs; the rest from the cache. {dropped} closed heads dropped",
+        "facts read for {} pull requests and carried over for {}; of {} pairs that share no \
+         commits but change a file in common, {} change lines apart in each; {} merges onto \
+         their branch, and {} of pairs; the rest from the cache. {dropped} closed heads dropped",
         done.read,
         done.carried,
-        done.merged.sharing,
-        done.merged.apart,
+        done.merged.share_a_file,
+        done.merged.lines_apart,
         done.merged.changes,
         done.merged.pairs
     );

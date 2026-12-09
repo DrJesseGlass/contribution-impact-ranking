@@ -406,8 +406,8 @@ pub fn gather(
                 gathered.conflicts.pairs.extend(part.pairs);
                 gathered.work.merged.changes += merged.changes;
                 gathered.work.merged.pairs += merged.pairs;
-                gathered.work.merged.sharing += merged.sharing;
-                gathered.work.merged.apart += merged.apart;
+                gathered.work.merged.share_a_file += merged.share_a_file;
+                gathered.work.merged.lines_apart += merged.lines_apart;
             }
             (Err(err), None) => gathered.conflicts_error = Some(format!("{err:#}")),
             (Err(err), Some(branch)) => {
@@ -941,7 +941,7 @@ mod tests {
             read: 0,
             carried: 3,
             merged: conflicts::Merged {
-                sharing: 1,
+                share_a_file: 1,
                 ..conflicts::Merged::default()
             },
         };

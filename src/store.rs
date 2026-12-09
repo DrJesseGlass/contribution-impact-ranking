@@ -208,10 +208,11 @@ CREATE TABLE conflicts (
 
 /// Version 6, for every file: a change merged onto a revision keeps the
 /// lines it changes in each file (repo::Onto's `lines`), which rows
-/// written before lack, so they are dropped and merged again. Pairs keep
-/// their rows: the keys they are cached at are the same.
+/// written before lack, and keys hold git's version, so merges and pairs
+/// cached before are dropped and merged again.
 const SCHEMA_6: &str = "
 DELETE FROM merges;
+DELETE FROM conflicts;
 ";
 
 /// A pair of changes merged together, each with its key (see
@@ -403,6 +404,20 @@ impl Store {
             for ((a, a_key), (b, b_key), files) in pairs {
                 let files = files.as_ref().map(serde_json::to_string).transpose()?;
                 insert.execute(params![repo, a, a_key, b, b_key, files])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops the cached merges of `pairs`.
+    pub fn drop_pairs(&mut self, repo: &str, pairs: &[(u64, u64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut pair =
+                tx.prepare("DELETE FROM conflicts WHERE repo = ?1 AND a = ?2 AND b = ?3")?;
+            for (a, b) in pairs {
+                pair.execute(params![repo, a, b])?;
             }
         }
         tx.commit()?;
@@ -1107,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn version_5_s_merges_without_their_lines_are_dropped_and_its_pairs_kept() {
+    fn version_5_s_merges_and_pairs_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.sqlite");
         let mut store = Store::open(&path).unwrap();
@@ -1129,7 +1144,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
         assert!(store.merges("o/n").unwrap().is_empty());
-        assert_eq!(store.pairs("o/n").unwrap().len(), 1);
+        assert!(store.pairs("o/n").unwrap().is_empty());
     }
 
     #[test]
