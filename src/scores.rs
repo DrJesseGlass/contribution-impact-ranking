@@ -242,6 +242,11 @@ impl Scorer {
         self.lines_per_hour
     }
 
+    /// Whether `path` is in the tests class (`[size.tests]`).
+    pub fn is_test(&self, path: &str) -> bool {
+        config::matches_within(&self.tests, path)
+    }
+
     /// The classes `path` is in, whatever their weight.
     pub fn classes_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'static str> + 'a {
         self.classes

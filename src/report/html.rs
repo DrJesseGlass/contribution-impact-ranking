@@ -22,6 +22,7 @@ use super::text::{
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
+use crate::codegraph::Language;
 use crate::conflicts::Conflict;
 use crate::fixes::How;
 use crate::order::Lane;
@@ -2254,6 +2255,18 @@ fn glossary(out: &mut String, report: &Report) {
                     Some(_) => "The code graph wasn't built for this report, so it reaches \
                                 none through code."
                         .to_string(),
+                    None if report.graph.language == Language::Lean => format!(
+                        "The uses come from the graph of the {} modules of the code at the \
+                         revision, each with the modules its header imports, tests left out \
+                         (a test imports code, but no code imports a test): a pull request \
+                         reaches the modules that import those it edits, directly or not, and \
+                         the end points they are in. Each row also says how many modules \
+                         those are (downstream): each is built after what it imports, so a \
+                         build may build them again after the change. That is the most it \
+                         builds again, as a change that leaves what a module exports as it was \
+                         may spare some.",
+                        report.graph.items
+                    ),
                     None => format!(
                         "The uses come from a graph of the {} items of the code at the \
                          revision, each with the items its code names: a path names what its \

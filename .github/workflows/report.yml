@@ -9,7 +9,8 @@
 # Each target's snapshot and work clone of pull request heads are kept
 # between runs in the Actions cache, so a run fetches only what changed;
 # with an empty cache it starts over, which costs Candle about 50 GraphQL
-# points (the first run's GITHUB_TOKEN had 4,964 left after it). Each
+# points (the first run's GITHUB_TOKEN had 4,964 left after it) and
+# Mathlib about 800, measured locally, in 18 minutes. Each
 # report is kept as an artifact of the run, and the site, a folder per
 # target with a page listing them at the root (`site`), is deployed from
 # main to GitHub Pages when the repository variable PAGES is "true". Candle's
@@ -109,7 +110,11 @@ jobs:
     name: report ${{ matrix.target.slug }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Mathlib's first run, with nothing cached, snapshots its backlog in
+    # about 18 minutes and fetches some 3,000 heads for its first report,
+    # which took 10 minutes on an 8-core laptop; a day's run then takes a
+    # few.
+    timeout-minutes: 120
     strategy:
       # One target's failure doesn't stop the others.
       fail-fast: false

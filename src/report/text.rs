@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use super::{BumpReport, ChangeReport, Report, TopicTag, ascii, numbered};
 use crate::checks::{self, Check, ClosedIssue, Edited};
+use crate::codegraph::Language;
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::repeats::Added;
@@ -36,8 +37,17 @@ pub fn text(report: &Report) -> String {
     line(&mut out, &format!("end points: {}", counts.join(", ")));
     line(
         &mut out,
-        "reach: +N end points added, ~N edited; blast radius: of each kind's end points, \
-         those edited or reached through code\n",
+        match report.graph.language {
+            Language::Rust => {
+                "reach: +N end points added, ~N edited; blast radius: of each kind's end \
+                 points, those edited or reached through code\n"
+            }
+            Language::Lean => {
+                "reach: +N end points added, ~N edited; blast radius: of each kind's end \
+                 points, those edited or reached through imports, and the modules that import \
+                 those it edits, directly or not (downstream)\n"
+            }
+        },
     );
 
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
@@ -331,14 +341,19 @@ pub fn text(report: &Report) -> String {
     let graph = &report.graph;
     // A graph not built is in the warnings.
     if graph.error.is_none() {
-        line(
-            &mut out,
-            &format!(
+        let summary = match graph.language {
+            Language::Rust => format!(
                 "code graph: {} items in {} files, {} references between them; {} of the {} \
                  references their code writes name an item of the workspace",
                 graph.items, graph.files, graph.edges, graph.resolved, graph.references
             ),
-        );
+            Language::Lean => format!(
+                "module graph: {} modules, {} imports between them; {} of the {} imports \
+                 their headers write name a module of the repository",
+                graph.items, graph.edges, graph.resolved, graph.references
+            ),
+        };
+        line(&mut out, &summary);
     }
     let repeats = &report.repeats;
     line(
@@ -503,24 +518,29 @@ pub(super) fn describe_reach(change: &ChangeReport) -> String {
 
 /// `models 48/123, examples 41/120`: of each kind's end points at the
 /// revision, those a change edits or reaches through code, if it reaches
-/// any.
+/// any; and for Lean, `; 412 modules downstream`, the modules that import
+/// those it edits, if any do.
 pub(super) fn describe_radius(
     change: &ChangeReport,
     endpoints: &BTreeMap<String, usize>,
 ) -> Option<String> {
-    if change.reach.values().all(|t| t.reached.is_empty()) {
-        return None;
+    let mut parts = Vec::new();
+    if change.reach.values().any(|t| !t.reached.is_empty()) {
+        let kinds: Vec<String> = change
+            .reach
+            .iter()
+            .filter(|(_, t)| t.radius() > 0)
+            .map(|(kind, t)| {
+                let of = endpoints.get(kind).copied().unwrap_or(0);
+                format!("{kind} {}/{of}", t.radius())
+            })
+            .collect();
+        parts.push(kinds.join(", "));
     }
-    let kinds: Vec<String> = change
-        .reach
-        .iter()
-        .filter(|(_, t)| t.radius() > 0)
-        .map(|(kind, t)| {
-            let of = endpoints.get(kind).copied().unwrap_or(0);
-            format!("{kind} {}/{of}", t.radius())
-        })
-        .collect();
-    Some(kinds.join(", "))
+    if let Some(n) = change.downstream.filter(|&n| n > 0) {
+        parts.push(format!("{n} module{} downstream", plural(n)));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// What a type also changes, at most six groups.

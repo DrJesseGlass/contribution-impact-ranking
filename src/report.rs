@@ -146,6 +146,10 @@ pub struct ChangeReport {
     /// By kind, the end points it adds and edits, and those it reaches
     /// through references to the code it edits.
     pub reach: BTreeMap<String, Touched>,
+    /// Lean only: the modules that import those it edits, directly or not,
+    /// as [`crate::codegraph::Radius::downstream`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downstream: Option<usize>,
     /// Changed files in no end point.
     pub shared_files: Vec<String>,
     pub size: Size,
@@ -633,6 +637,7 @@ impl Report {
                 machines,
                 topics: change_topics,
                 reach,
+                downstream: radius.and_then(|r| r.downstream),
                 shared_files: classification.reach.shared.clone(),
                 size,
                 own_commits: own.own_commits,

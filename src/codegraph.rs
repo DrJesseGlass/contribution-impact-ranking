@@ -44,6 +44,10 @@
 //! the `forward` of each field's type), and every path the code has
 //! counts, whatever the config: a norm's fallback a model never takes.
 //! Tests aren't followed: a test calls code, but nothing calls a test.
+//!
+//! A tree with a lakefile at its root is Lean's: its graph is of modules
+//! and their imports instead (level L1), from [`leangraph`], with the
+//! target's tests (`[size.tests]`) left out.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -52,24 +56,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::Classifier;
 use crate::items::{self, Import, Node, Nodes, Ref};
+use crate::leangraph;
 use crate::local::parallel;
 use crate::repo::{Facts, WorkClone};
+use crate::scores::Scorer;
 
 /// The code graph at a revision, as a report shows it: its size, and each
 /// open change's blast radius.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CodeGraph {
-    /// Rust files of the workspace's crates read.
+    /// What its items are.
+    #[serde(default, skip_serializing_if = "Language::is_rust")]
+    pub language: Language,
+    /// Rust files of the workspace's crates read, or Lean's modules.
     pub files: usize,
     /// Of those, the ones that don't parse.
     pub unparsed: Vec<String>,
-    /// Items, outside tests.
+    /// Items, outside tests; or Lean's modules.
     pub items: usize,
-    /// References between items found.
+    /// References between items found; or imports between modules, each
+    /// once per module.
     pub edges: usize,
     /// References written outside tests, paths and method calls, each once
     /// per item, and how many name an item of the workspace: the rest name
-    /// the standard library's or other crates'.
+    /// the standard library's or other crates'. For Lean, the imports the
+    /// headers write, and how many name a module of the repository: the
+    /// rest name other packages'.
     pub references: usize,
     pub resolved: usize,
     /// Why the code couldn't be read, if it couldn't: the report goes on
@@ -86,21 +98,42 @@ pub struct CodeGraph {
     pub changes: Vec<Radius>,
 }
 
+/// The language a graph is of, which says what its items are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// Rust's items, and the items their code names (L2).
+    #[default]
+    Rust,
+    /// Lean's modules, and the modules each imports (L1).
+    Lean,
+}
+
+impl Language {
+    fn is_rust(&self) -> bool {
+        *self == Language::Rust
+    }
+}
+
 /// The end points a change reaches through references to the items it
 /// edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Radius {
     pub number: u64,
-    /// Items it edits that the revision has.
+    /// Items it edits that the revision has, or modules.
     pub edited: usize,
     /// By kind and end point, the way it is reached, in
     /// [`CodeGraph::steps`]: from an item the change edits to the first
     /// item reached in it, each used by the next. The end points the
     /// change's own files are in are left out.
     pub reached: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
+    /// Lean only: the modules that import those it edits, directly or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream: Option<usize>,
 }
 
-/// An item, by its file and its path there, as [`items`] names it.
+/// An item, by its file and its path there, as [`items`] names it; or a
+/// module, by its file and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub file: String,
@@ -154,18 +187,28 @@ impl CodeGraph {
     }
 }
 
+/// The files at a tree's root that make it a Lake package, Lean's.
+const LAKEFILES: [&str; 2] = ["lakefile.lean", "lakefile.toml"];
+
 /// The code graph at `rev`, a commit in `work` whose tree the classifier
-/// holds, with the blast radius of each of `facts`' changes.
+/// holds, with the blast radius of each of `facts`' changes: Lean's when
+/// the tree has a lakefile at its root, without the files `scorer` takes as
+/// tests, and Rust's otherwise.
 pub fn read(
     work: &WorkClone,
     rev: &str,
     classifier: &Classifier,
+    scorer: &Scorer,
     facts: &[Facts],
 ) -> Result<CodeGraph> {
-    let paths: Vec<&str> = classifier
-        .tree()
+    let tree = classifier.tree();
+    let lean = LAKEFILES.iter().any(|file| tree.contains(file));
+    let paths: Vec<&str> = tree
         .entries()
-        .filter(|path| path.ends_with(".rs") || path.ends_with("Cargo.toml"))
+        .filter(|path| match lean {
+            true => path.ends_with(".lean"),
+            false => path.ends_with(".rs") || path.ends_with("Cargo.toml"),
+        })
         .collect();
     let blobs = work.files(rev, &paths)?;
     let files: Vec<(String, String)> = paths
@@ -178,6 +221,10 @@ pub fn read(
             .endpoint_of(path)
             .map(|(kind, endpoint)| (kind.to_string(), endpoint.to_string()))
     };
+    if lean {
+        let test = |path: &str| scorer.is_test(path);
+        return Ok(leangraph::build(&files, &endpoint, &test, facts));
+    }
     build(&files, &endpoint, facts)
 }
 
@@ -224,6 +271,7 @@ pub fn build(
             number: facts.number,
             edited,
             reached,
+            downstream: None,
         });
     }
     Ok(out)
@@ -539,6 +587,7 @@ impl Graph {
 
     fn summary(&self) -> CodeGraph {
         CodeGraph {
+            language: Language::Rust,
             files: self.files.len() + self.unparsed.len(),
             unparsed: self.unparsed.clone(),
             items: self.nodes.iter().filter(|n| !n.test).count(),
@@ -1363,6 +1412,57 @@ impl candle::Module for Linear {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn a_tree_with_a_lakefile_is_read_as_lean_without_its_tests() {
+        use crate::config::Config;
+        use crate::repo::testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "Lib/A.lean", "module\n");
+        write(&root, "Lib/B.lean", "module\npublic import Lib.A\n");
+        write(&root, "LibTest/T.lean", "import Lib.A\n");
+        // Rust too, which a Lean tree's graph leaves out.
+        write(&root, "Cargo.toml", "[package]\nname = \"x\"\n");
+        write(&root, "src/lib.rs", "pub fn f() {}\n");
+        let rust = commit(&root, "without a lakefile");
+        write(&root, "lakefile.toml", "name = \"lib\"\n");
+        let lean = commit(&root, "with one");
+        git(&root, &["checkout", "-q", "-b", "a"]);
+        write(&root, "Lib/A.lean", "module\n-- edited\n");
+        write(&root, "src/lib.rs", "pub fn f() { let _ = 1; }\n");
+        let edit = commit(&root, "edit A and f");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let config = Config::parse(
+            "[repository]\nowner = \"o\"\nname = \"r\"\n[endpoints.libs]\npaths = [\"Lib/*\"]\n\
+             [size.tests]\nweight = 0.25\npaths = [\"LibTest\"]\n",
+        )
+        .unwrap();
+        let scorer = Scorer::new(&config).unwrap();
+        let graph_at = |rev: &str| {
+            let tree = crate::repo::tree_at(&root, rev).unwrap();
+            let classifier = Classifier::new(&config, tree).unwrap();
+            let facts = [work.facts(1, &edit, rev).unwrap().unwrap()];
+            read(&work, rev, &classifier, &scorer, &facts).unwrap()
+        };
+        let graph = graph_at(&lean);
+        assert_eq!(graph.language, Language::Lean);
+        // A and B; the test is left out.
+        assert_eq!((graph.files, graph.edges), (2, 1));
+        let radius = graph.of(1).unwrap();
+        assert_eq!(radius.downstream, Some(1));
+        assert_eq!(radius.of_kind("libs").collect::<Vec<_>>(), ["Lib/B.lean"]);
+        // Without the lakefile, Rust's: f is edited, and nothing uses it.
+        let graph = graph_at(&rust);
+        assert_eq!(graph.language, Language::Rust);
+        assert_eq!(graph.files, 1);
+        assert_eq!(
+            graph.of(1).map(|r| (r.edited, r.downstream)),
+            Some((1, None))
+        );
     }
 
     #[test]
