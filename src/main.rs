@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -555,6 +555,7 @@ fn build_report(
         }
         None => (None, None),
     };
+    let related = report::related(&items, numbers);
     let gathered = local::gather(
         &work,
         &mut store,
@@ -562,7 +563,7 @@ fn build_report(
         &url,
         &commit,
         &config.repository.branch,
-        &report::related(&items, numbers),
+        &related,
         |n| {
             eprintln!(
                 "fetching {n} pull request heads into {}",
@@ -570,6 +571,16 @@ fn build_report(
             )
         },
     )?;
+    // Changes closed since need neither their merges nor their heads.
+    let keep: HashSet<u64> = related.iter().map(|item| item.number).collect();
+    store.forget_merges(&repo, &keep)?;
+    let dropped = work.forget(&keep)?;
+    let done = gathered.work;
+    eprintln!(
+        "facts read for {} pull requests and carried over for {}; {} merged onto their \
+         branch, and {} pairs; the rest from the cache. {dropped} closed heads dropped",
+        done.read, done.carried, done.merged.changes, done.merged.pairs
+    );
     // The order doesn't need the map, so a map that can't be read is a
     // warning.
     let repeats = repeats::read(

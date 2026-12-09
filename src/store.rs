@@ -6,7 +6,7 @@
 //! Item tables are normalized so the snapshot can be queried directly, e.g.
 //! `SELECT path, count(*) FROM files GROUP BY path ORDER BY 2 DESC`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -16,9 +16,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
-use crate::repo::{FACTS_VERSION, Facts};
+use crate::repo::{FACTS_VERSION, Facts, Onto};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -173,13 +173,46 @@ DROP TABLE sync;
 ALTER TABLE sync_4 RENAME TO sync;
 ";
 
-/// A pair of changes merged together, each at its head, and the files they
-/// conflict in, if they do.
+/// Version 5, for every file: merges cached by what they depend on rather
+/// than by revision, so a revision that moves on merges again only the
+/// changes whose files it touched. The old rows are dropped.
+const SCHEMA_5: &str = "
+DROP TABLE merges;
+DROP TABLE conflicts;
+
+-- Each change merged with git merge-tree onto the commit it is compared
+-- with, at a key that says what the merge depends on (conflicts::key):
+-- what it changes there, as JSON (repo::Onto), or NULL when it conflicts.
+-- A cache: a row whose key differs is merged again.
+CREATE TABLE merges (
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    files TEXT,
+    PRIMARY KEY (repo, number)
+);
+
+-- Each pair of changes that merge cleanly onto that commit, merged
+-- together (a the lower number), at the keys of both: the files they
+-- conflict in, as a JSON array, or NULL when they merge cleanly.
+CREATE TABLE conflicts (
+    repo TEXT NOT NULL,
+    a INTEGER NOT NULL,
+    a_key TEXT NOT NULL,
+    b INTEGER NOT NULL,
+    b_key TEXT NOT NULL,
+    files TEXT,
+    PRIMARY KEY (repo, a, b)
+);
+";
+
+/// A pair of changes merged together, each with its key (see
+/// [`crate::conflicts`]), and the files they conflict in, if they do.
 pub type Pair = ((u64, String), (u64, String), Option<Vec<String>>);
 
-/// A change merged onto a revision at its head, and the files it changes
+/// A change merged onto a revision, with its key, and what it changes
 /// there, or none when it conflicts with the revision.
-pub type Merge = (u64, String, Option<Vec<String>>);
+pub type Merge = (u64, String, Option<Onto>);
 
 pub struct Store {
     conn: Connection,
@@ -221,10 +254,11 @@ impl Store {
                 tx.execute_batch(SCHEMA_2)?;
                 tx.execute_batch(SCHEMA_3)?;
                 tx.execute_batch(SCHEMA_4)?;
+                tx.execute_batch(SCHEMA_5)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1..=3 => {
+            1..=4 => {
                 let tx = conn.transaction()?;
                 if version == 1 {
                     tx.execute_batch(SCHEMA_2)?;
@@ -232,7 +266,10 @@ impl Store {
                 if version <= 2 {
                     tx.execute_batch(SCHEMA_3)?;
                 }
-                tx.execute_batch(SCHEMA_4)?;
+                if version <= 3 {
+                    tx.execute_batch(SCHEMA_4)?;
+                }
+                tx.execute_batch(SCHEMA_5)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -245,20 +282,20 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// The cached facts for `number`, if they were read at `head` and `rev`
-    /// in the current format.
-    pub fn facts(&self, repo: &str, number: u64, head: &str, rev: &str) -> Result<Option<Facts>> {
-        let text: Option<String> = self
+    /// The cached facts for `number`, if they were read at `head` in the
+    /// current format, with the commit they were compared with.
+    pub fn facts(&self, repo: &str, number: u64, head: &str) -> Result<Option<(String, Facts)>> {
+        let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT facts FROM facts
-                 WHERE repo = ?1 AND number = ?2 AND head = ?3 AND rev = ?4 AND version = ?5",
-                params![repo, number, head, rev, FACTS_VERSION],
-                |row| row.get(0),
+                "SELECT rev, facts FROM facts
+                 WHERE repo = ?1 AND number = ?2 AND head = ?3 AND version = ?4",
+                params![repo, number, head, FACTS_VERSION],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         // A row that no longer parses is a miss, not an error.
-        Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+        Ok(row.and_then(|(rev, text)| Some((rev, serde_json::from_str(&text).ok()?))))
     }
 
     /// Caches facts read at `rev`, replacing what each change had.
@@ -278,57 +315,52 @@ impl Store {
         Ok(())
     }
 
-    /// Each change merged onto `rev`, by number.
-    pub fn merges(&self, repo: &str, rev: &str) -> Result<HashMap<u64, Merge>> {
+    /// Each change merged onto the commit it is compared with, by number.
+    pub fn merges(&self, repo: &str) -> Result<HashMap<u64, Merge>> {
         let mut query = self
             .conn
-            .prepare("SELECT number, head, files FROM merges WHERE repo = ?1 AND rev = ?2")?;
-        let rows = query.query_map(params![repo, rev], |row| {
+            .prepare("SELECT number, key, files FROM merges WHERE repo = ?1")?;
+        let rows = query.query_map(params![repo], |row| {
             let files: Option<String> = row.get(2)?;
             Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, files))
         })?;
         let mut merges = HashMap::new();
         for row in rows {
-            let (number, head, files) = row?;
+            let (number, key, files) = row?;
             // A row that no longer parses is a miss, not an error.
             let files = match files.map(|text| serde_json::from_str(&text)) {
                 None => None,
                 Some(Ok(files)) => Some(files),
                 Some(Err(_)) => continue,
             };
-            merges.insert(number, (number, head, files));
+            merges.insert(number, (number, key, files));
         }
         Ok(merges)
     }
 
-    /// Caches merges onto `rev`, replacing what each change had, and drops
-    /// those onto other revisions.
-    pub fn save_merges(&mut self, repo: &str, rev: &str, merges: &[Merge]) -> Result<()> {
+    /// Caches merges, replacing what each change had.
+    pub fn save_merges(&mut self, repo: &str, merges: &[Merge]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM merges WHERE repo = ?1 AND rev <> ?2",
-            params![repo, rev],
-        )?;
         {
             let mut insert = tx.prepare(
-                "INSERT OR REPLACE INTO merges (repo, number, head, rev, files)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO merges (repo, number, key, files)
+                 VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (number, head, files) in merges {
+            for (number, key, files) in merges {
                 let files = files.as_ref().map(serde_json::to_string).transpose()?;
-                insert.execute(params![repo, number, head, rev, files])?;
+                insert.execute(params![repo, number, key, files])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Each pair merged together onto `rev`, by numbers.
-    pub fn pairs(&self, repo: &str, rev: &str) -> Result<HashMap<(u64, u64), Pair>> {
-        let mut query = self.conn.prepare(
-            "SELECT a, a_head, b, b_head, files FROM conflicts WHERE repo = ?1 AND rev = ?2",
-        )?;
-        let rows = query.query_map(params![repo, rev], |row| {
+    /// Each pair merged together, by numbers.
+    pub fn pairs(&self, repo: &str) -> Result<HashMap<(u64, u64), Pair>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT a, a_key, b, b_key, files FROM conflicts WHERE repo = ?1")?;
+        let rows = query.query_map(params![repo], |row| {
             let (a, b): (u64, u64) = (row.get(0)?, row.get(2)?);
             let files: Option<String> = row.get(4)?;
             Ok(((a, b), ((a, row.get(1)?), (b, row.get(3)?), files)))
@@ -347,22 +379,49 @@ impl Store {
         Ok(pairs)
     }
 
-    /// Caches pairs merged together onto `rev`, each lower number first,
-    /// replacing what each pair had, and drops those onto other revisions.
-    pub fn save_pairs(&mut self, repo: &str, rev: &str, pairs: &[Pair]) -> Result<()> {
+    /// Caches pairs merged together, each lower number first, replacing
+    /// what each pair had.
+    pub fn save_pairs(&mut self, repo: &str, pairs: &[Pair]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM conflicts WHERE repo = ?1 AND rev <> ?2",
-            params![repo, rev],
-        )?;
         {
             let mut insert = tx.prepare(
-                "INSERT OR REPLACE INTO conflicts (repo, a, a_head, b, b_head, rev, files)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO conflicts (repo, a, a_key, b, b_key, files)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for ((a, a_head), (b, b_head), files) in pairs {
+            for ((a, a_key), (b, b_key), files) in pairs {
                 let files = files.as_ref().map(serde_json::to_string).transpose()?;
-                insert.execute(params![repo, a, a_head, b, b_head, rev, files])?;
+                insert.execute(params![repo, a, a_key, b, b_key, files])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops the merges of changes not in `keep`, such as those closed
+    /// since, and the pairs with them: the rest are kept whatever
+    /// revision they were merged onto.
+    pub fn forget_merges(&mut self, repo: &str, keep: &HashSet<u64>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let numbers: Vec<u64> = tx
+            .prepare("SELECT number FROM merges WHERE repo = ?1")?
+            .query_map(params![repo], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let pairs: Vec<(u64, u64)> = tx
+            .prepare("SELECT a, b FROM conflicts WHERE repo = ?1")?
+            .query_map(params![repo], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        {
+            let mut merge = tx.prepare("DELETE FROM merges WHERE repo = ?1 AND number = ?2")?;
+            for number in numbers.iter().filter(|n| !keep.contains(n)) {
+                merge.execute(params![repo, number])?;
+            }
+            let mut pair =
+                tx.prepare("DELETE FROM conflicts WHERE repo = ?1 AND a = ?2 AND b = ?3")?;
+            for (a, b) in pairs
+                .iter()
+                .filter(|(a, b)| !keep.contains(a) || !keep.contains(b))
+            {
+                pair.execute(params![repo, a, b])?;
             }
         }
         tx.commit()?;
@@ -1005,68 +1064,103 @@ mod tests {
             assert_eq!(now, SCHEMA_VERSION);
             store.save_facts("o/n", "rev", &[facts(7, "head")]).unwrap();
             store
-                .save_merges("o/n", "rev", &[(7, "head".into(), Some(Vec::new()))])
+                .save_merges("o/n", &[(7, "key".into(), Some(Onto::default()))])
                 .unwrap();
-            store.save_pairs("o/n", "rev", &[]).unwrap();
+            store.save_pairs("o/n", &[]).unwrap();
         }
     }
 
     #[test]
-    fn merges_and_pairs_are_cached_for_one_revision() {
+    fn version_4_s_merges_by_revision_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.sqlite");
+        Store::open(&path).unwrap().upsert(&candle()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE merges; DROP TABLE conflicts; {SCHEMA_3} \
+             INSERT INTO merges VALUES ('o/n', 7, 'head', 'rev', NULL); \
+             INSERT INTO conflicts VALUES ('o/n', 7, 'h7', 8, 'h8', 'rev', NULL); \
+             PRAGMA user_version = 4;"
+        ))
+        .unwrap();
+        drop(conn);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
+        assert!(store.merges("o/n").unwrap().is_empty());
+        assert!(store.pairs("o/n").unwrap().is_empty());
+        store
+            .save_merges("o/n", &[(7, "key".into(), None)])
+            .unwrap();
+        assert_eq!(store.merges("o/n").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn merges_and_pairs_are_cached_by_key_until_forgotten() {
         let mut store = Store::in_memory().unwrap();
         let repo = "o/n";
         let merge = |n: u64, files: Option<&[&str]>| -> Merge {
-            (
-                n,
-                format!("h{n}"),
-                files.map(|files| files.iter().map(|f| f.to_string()).collect()),
-            )
+            let onto = files.map(|files| Onto {
+                files: files.iter().map(|f| f.to_string()).collect(),
+                removed: (files.iter())
+                    .filter(|f| f.starts_with("gone"))
+                    .map(|f| f.to_string())
+                    .collect(),
+            });
+            (n, format!("k{n}"), onto)
         };
         store
-            .save_merges(repo, "rev1", &[merge(7, Some(&["a.rs"])), merge(8, None)])
+            .save_merges(
+                repo,
+                &[merge(7, Some(&["a.rs", "gone.rs"])), merge(8, None)],
+            )
             .unwrap();
         let pair = |a: u64, b: u64, files: Option<&[&str]>| -> Pair {
             (
-                (a, format!("h{a}")),
-                (b, format!("h{b}")),
+                (a, format!("k{a}")),
+                (b, format!("k{b}")),
                 files.map(|files| files.iter().map(|f| f.to_string()).collect()),
             )
         };
         store
             .save_pairs(
                 repo,
-                "rev1",
                 &[pair(7, 9, Some(&["a.rs", "b.rs"])), pair(7, 10, None)],
             )
             .unwrap();
-        let merges = store.merges(repo, "rev1").unwrap();
-        assert_eq!(merges[&7], merge(7, Some(&["a.rs"])));
+        let merges = store.merges(repo).unwrap();
+        assert_eq!(merges[&7], merge(7, Some(&["a.rs", "gone.rs"])));
+        assert_eq!(merges[&7].2.as_ref().unwrap().removed, ["gone.rs"]);
         assert_eq!(merges[&8], merge(8, None));
-        assert!(store.merges(repo, "rev2").unwrap().is_empty());
-        assert!(store.merges("o/other", "rev1").unwrap().is_empty());
-        let pairs = store.pairs(repo, "rev1").unwrap();
+        assert!(store.merges("o/other").unwrap().is_empty());
+        let pairs = store.pairs(repo).unwrap();
         assert_eq!(pairs[&(7, 9)], pair(7, 9, Some(&["a.rs", "b.rs"])));
         assert_eq!(pairs[&(7, 10)], pair(7, 10, None));
+        // Another key replaces a change's row.
+        store
+            .save_merges(repo, &[(8, "k8 again".into(), None)])
+            .unwrap();
+        assert_eq!(store.merges(repo).unwrap()[&8].1, "k8 again");
+
+        // Forgetting #8 and #10, closed, keeps the rest, whatever revision
+        // they were merged onto.
+        store.forget_merges(repo, &HashSet::from([7, 9])).unwrap();
+        let mut numbers: Vec<u64> = store.merges(repo).unwrap().into_keys().collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [7]);
+        let pairs: Vec<(u64, u64)> = store.pairs(repo).unwrap().into_keys().collect();
+        assert_eq!(pairs, [(7, 9)]);
+
         // A row that no longer parses is a miss.
         store
             .conn
             .execute("UPDATE conflicts SET files = 'x' WHERE b = 9", [])
             .unwrap();
-        assert!(!store.pairs(repo, "rev1").unwrap().contains_key(&(7, 9)));
+        assert!(!store.pairs(repo).unwrap().contains_key(&(7, 9)));
         store
             .conn
             .execute("UPDATE merges SET files = 'x' WHERE number = 7", [])
             .unwrap();
-        assert!(!store.merges(repo, "rev1").unwrap().contains_key(&7));
-
-        // Another revision replaces them all.
-        store
-            .save_merges(repo, "rev2", &[merge(8, Some(&[]))])
-            .unwrap();
-        store.save_pairs(repo, "rev2", &[]).unwrap();
-        assert!(store.merges(repo, "rev1").unwrap().is_empty());
-        assert!(store.pairs(repo, "rev1").unwrap().is_empty());
-        assert_eq!(store.merges(repo, "rev2").unwrap().len(), 1);
+        assert!(!store.merges(repo).unwrap().contains_key(&7));
     }
 
     fn facts(number: u64, head: &str) -> Facts {
@@ -1086,20 +1180,21 @@ mod tests {
     }
 
     #[test]
-    fn cached_facts_hit_only_for_the_same_head_and_revision() {
+    fn cached_facts_hit_for_the_same_head_with_the_commit_compared_with() {
         let mut store = Store::in_memory().unwrap();
         let repo = "o/n";
         store.save_facts(repo, "rev1", &[facts(7, "h1")]).unwrap();
-        assert_eq!(
-            store.facts(repo, 7, "h1", "rev1").unwrap(),
-            Some(facts(7, "h1"))
-        );
-        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
-        assert_eq!(store.facts(repo, 7, "h1", "rev2").unwrap(), None);
-        assert_eq!(store.facts("o/other", 7, "h1", "rev1").unwrap(), None);
+        let hit = Some(("rev1".to_string(), facts(7, "h1")));
+        assert_eq!(store.facts(repo, 7, "h1").unwrap(), hit);
+        assert_eq!(store.facts(repo, 7, "h2").unwrap(), None);
+        assert_eq!(store.facts("o/other", 7, "h1").unwrap(), None);
+        // Carried to another commit, the row says so.
+        store.save_facts(repo, "rev2", &[facts(7, "h1")]).unwrap();
+        let hit = Some(("rev2".to_string(), facts(7, "h1")));
+        assert_eq!(store.facts(repo, 7, "h1").unwrap(), hit);
         // A new head replaces the row rather than adding one.
         store.save_facts(repo, "rev1", &[facts(7, "h2")]).unwrap();
-        assert_eq!(store.facts(repo, 7, "h1", "rev1").unwrap(), None);
+        assert_eq!(store.facts(repo, 7, "h1").unwrap(), None);
         let rows: i64 = store
             .conn
             .query_row("SELECT count(*) FROM facts", [], |row| row.get(0))
@@ -1110,7 +1205,7 @@ mod tests {
             .conn
             .execute("UPDATE facts SET version = version + 1", [])
             .unwrap();
-        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
+        assert_eq!(store.facts(repo, 7, "h2").unwrap(), None);
         store
             .conn
             .execute(
@@ -1118,7 +1213,7 @@ mod tests {
                 [FACTS_VERSION],
             )
             .unwrap();
-        assert_eq!(store.facts(repo, 7, "h2", "rev1").unwrap(), None);
+        assert_eq!(store.facts(repo, 7, "h2").unwrap(), None);
     }
 
     #[test]

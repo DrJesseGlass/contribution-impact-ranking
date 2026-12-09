@@ -133,7 +133,10 @@ pub fn tree_at(repo: &Path, commit: &str) -> Result<Tree> {
 /// request heads are fetched into it, so the user's clone is only read. It
 /// holds a copy of every ref of that clone under `refs/source/`, refreshed
 /// on open, so any of its revisions can be compared with, and heads under
-/// `refs/pull/<number>`.
+/// `refs/pull/<number>`. It borrows the clone's objects (git alternates)
+/// rather than copying them, so its own are only what the heads add: a
+/// clone given later must hold the history an earlier one did, as any
+/// full clone of the repository does.
 #[derive(Debug, Clone)]
 pub struct WorkClone {
     path: PathBuf,
@@ -166,18 +169,28 @@ const PINNED: &[&str] = &[
     "log.showSignature=false",
 ];
 
+/// The work clone's config key that says it borrows the clone's objects
+/// and keeps none of its own copies (see [`WorkClone::open`]). Its fetches
+/// leave git's own upkeep, which would run in the background, to
+/// [`WorkClone::forget`].
+const PACKED: &str = "contribution-impact-ranking.packed";
+
 /// How many refspecs go in one `git fetch`.
 const FETCH_BATCH: usize = 100;
 
 impl WorkClone {
-    /// Opens the work clone at `path`, creating it if needed, and copies
-    /// in `source`'s refs.
+    /// Opens the work clone at `path`, creating it if needed, borrows
+    /// `source`'s objects and copies in its refs. One that copied the
+    /// clone's objects, before it borrowed them, drops its copies, and
+    /// whatever nothing refers to: once it has, its config says so
+    /// (`PACKED`), and until then each open tries, warning when it can't.
     pub fn open(path: &Path, source: &Path) -> Result<Self> {
         // Relative to the work clone, where git will run.
         let source = source
             .canonicalize()
             .with_context(|| format!("{} is not readable", source.display()))?;
-        if !path.join("HEAD").exists() {
+        let created = !path.join("HEAD").exists();
+        if created {
             std::fs::create_dir_all(path)
                 .with_context(|| format!("creating {}", path.display()))?;
             git(path, &["init", "--quiet", "--bare"])?;
@@ -197,6 +210,33 @@ impl WorkClone {
                  run `git fetch --unshallow` in it"
             );
         }
+        let objects = git(
+            Path::new(source),
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+        )?;
+        let objects = PathBuf::from(String::from_utf8_lossy(&objects).trim())
+            .canonicalize()
+            .with_context(|| format!("{source} has no objects directory"))?;
+        let objects = objects
+            .to_str()
+            .context("the clone's objects path is not UTF-8")?;
+        let alternates = path.join("objects/info/alternates");
+        let borrowed = std::fs::read_to_string(&alternates).ok();
+        let borrowing = format!("{objects}\n");
+        if created {
+            git(path, &["config", PACKED, "true"])?;
+        }
+        if borrowed.as_deref() != Some(borrowing.as_str()) {
+            std::fs::create_dir_all(path.join("objects/info"))?;
+            std::fs::write(&alternates, &borrowing)
+                .with_context(|| format!("writing {}", alternates.display()))?;
+        }
+        // With the objects borrowed, the fetch copies refs alone.
         git(
             path,
             &[
@@ -205,15 +245,91 @@ impl WorkClone {
                 "--no-tags",
                 "--prune",
                 "--no-write-fetch-head",
+                "--no-auto-maintenance",
                 source,
                 "+refs/*:refs/source/*",
                 "+HEAD:refs/source/HEAD",
             ],
         )
         .with_context(|| format!("copying refs from {source}"))?;
+        let packed = run(path, &["config", "--get", PACKED])?;
+        if !packed.status.success() {
+            // Packs only what the clone lacks, the heads' own objects, and
+            // drops what nothing refers to, such as heads pushed over,
+            // which an earlier run may have left loose. It can wait: the
+            // copies cost only room.
+            match git(path, &["gc", "--quiet", "--prune=now"]) {
+                Ok(_) => {
+                    git(path, &["config", PACKED, "true"])?;
+                }
+                Err(error) => eprintln!(
+                    "warning: {} keeps its copies of {source}'s objects for now: {error:#}",
+                    path.display()
+                ),
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
         })
+    }
+
+    /// Drops the heads of changes not in `keep`, such as those closed
+    /// since, so that their objects can go, and lets git pack and prune
+    /// when it is due (`gc --auto`, in the foreground). How many it
+    /// dropped.
+    pub fn forget(&self, keep: &HashSet<u64>) -> Result<usize> {
+        let mut gone: Vec<u64> = (self.heads()?.into_keys())
+            .filter(|number| !keep.contains(number))
+            .collect();
+        gone.sort_unstable();
+        if !gone.is_empty() {
+            let input: String = gone
+                .iter()
+                .map(|number| format!("delete refs/pull/{number}\n"))
+                .collect();
+            git_input(&self.path, &["update-ref", "--stdin"], input.as_bytes())?;
+        }
+        git(
+            &self.path,
+            &["-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"],
+        )?;
+        Ok(gone.len())
+    }
+
+    /// Every path in `rev`'s tree, files and directories, with its mode,
+    /// type and object, which change whenever its content does.
+    pub fn listing(&self, rev: &str) -> Result<Listing> {
+        let out = self.git(&["ls-tree", "-r", "-t", "-z", "--full-tree", rev])?;
+        let mut listing = Listing::new();
+        // `<mode> <type> <object><TAB><path>`, each ended by a NUL.
+        for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let record = String::from_utf8_lossy(record);
+            let (entry, path) = (record.split_once('\t'))
+                .with_context(|| format!("git ls-tree {rev} printed an unexpected record"))?;
+            listing.insert(path.to_string(), entry.to_string());
+        }
+        Ok(listing)
+    }
+
+    /// What `to`, a commit after `from`, changed: the commits it has that
+    /// `from` lacks, and the paths whose content differs. None when `from`
+    /// isn't an ancestor of `to`, or the work clone lacks either.
+    pub fn moved(&self, from: &str, to: &str) -> Result<Option<Moved>> {
+        if !self.is_ancestor(from, to)? {
+            return Ok(None);
+        }
+        let commits = self.git(&["rev-list", &format!("{from}..{to}")])?;
+        let paths = self.git(&["diff", "--name-only", "-z", "--no-renames", from, to])?;
+        Ok(Some(Moved {
+            commits: String::from_utf8_lossy(&commits)
+                .lines()
+                .map(String::from)
+                .collect(),
+            paths: (String::from_utf8_lossy(&paths).split('\0'))
+                .filter(|path| !path.is_empty())
+                .map(String::from)
+                .collect(),
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -268,6 +384,7 @@ impl WorkClone {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--no-auto-maintenance",
             url,
         ];
         args.extend(specs.iter().map(String::as_str));
@@ -708,8 +825,7 @@ impl WorkClone {
             .iter()
             .enumerate()
             .filter(|(_, file)| {
-                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-                name == "Cargo.toml"
+                read_at_revision(&file.path)
                     && readable(&file.path)
                     && file.old_path.as_deref().is_none_or(readable)
             })
@@ -818,6 +934,45 @@ impl WorkClone {
 /// changes, so cached facts are read again.
 pub const FACTS_VERSION: i64 = 9;
 
+/// Every path in a commit's tree, files and directories, with what
+/// `git ls-tree` says of it: `<mode> <type> <object>`.
+pub type Listing = HashMap<String, String>;
+
+/// What a revision changed since an earlier one, from [`WorkClone::moved`].
+#[derive(Debug, Default)]
+pub struct Moved {
+    pub commits: HashSet<String>,
+    pub paths: HashSet<String>,
+}
+
+/// What a change merged onto a revision changes there, from
+/// [`Merges::changed`]: the files, at the paths the revision has them (a
+/// renamed file at both), and of those, the ones it removes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Onto {
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+/// Whether facts read `path` at the revision compared with, as well as at
+/// the base and head: a manifest, whose dependencies are compared with
+/// the revision's.
+fn read_at_revision(path: &str) -> bool {
+    path.rsplit('/').next() == Some("Cargo.toml")
+}
+
+impl Facts {
+    /// The files whose content at the revision compared with these facts
+    /// depend on (see [`read_at_revision`]): the rest come from the base
+    /// and head alone.
+    pub fn read_at_revision(&self) -> impl Iterator<Item = &str> {
+        (self.files.iter())
+            .map(|file| file.path.as_str())
+            .filter(|path| read_at_revision(path))
+    }
+}
+
 /// `git log -z --format=%x01%H %P --numstat`: each commit's header, then
 /// `added<TAB>deleted<TAB>path` per file, every field ending in a NUL. A
 /// rename leaves the path empty and gives the old and new path as the next
@@ -921,8 +1076,9 @@ impl Merges<'_> {
     /// The files `merged`, a commit from [`Self::onto`], changes on `rev`:
     /// those of its change, where the revision has them, so at a path the
     /// revision renamed a file to. A renamed file is at both its paths.
-    pub fn changed(&self, rev: &str, merged: &str) -> Result<Vec<String>> {
-        let out = self.git(&["diff", "--name-only", "-z", "--no-renames", rev, merged])?;
+    /// Also those of them it removes.
+    pub fn changed(&self, rev: &str, merged: &str) -> Result<Onto> {
+        let out = self.git(&["diff", "--name-status", "-z", "--no-renames", rev, merged])?;
         if !out.status.success() {
             bail!(
                 "git diff {rev} {merged} failed in {}{}",
@@ -930,11 +1086,14 @@ impl Merges<'_> {
                 detail(&out.stderr)
             );
         }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(String::from)
-            .collect())
+        let mut onto = Onto::default();
+        for named in named(&out.stdout)? {
+            if named.status == b'D' {
+                onto.removed.push(named.path.clone());
+            }
+            onto.files.push(named.path);
+        }
+        Ok(onto)
     }
 
     /// The files in which `a` and `b` conflict when merged together, from
@@ -1111,6 +1270,17 @@ fn hunk_starts(header: &str) -> Option<(usize, usize)> {
     let new = words.next()?.strip_prefix('+')?;
     let start = |range: &str| range.split(',').next()?.parse::<usize>().ok();
     Some((start(old)?, start(new)?))
+}
+
+/// A 128-bit FNV-1a hash of `bytes`, in hex: stable across builds and
+/// machines, unlike std's hasher, for keys kept in the snapshot.
+pub fn digest(bytes: &[u8]) -> String {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    format!("{hash:032x}")
 }
 
 /// See [`FileFacts::change`].
@@ -1308,6 +1478,34 @@ pub fn cfg_predicates(text: &str) -> Vec<String> {
 /// Runs git and returns its stdout, failing if git exits non-zero.
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = run(repo, args)?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed in {}{}",
+            args.join(" "),
+            repo.display(),
+            detail(&output.stderr)
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Runs git with `input` on its stdin, and returns its stdout, failing if
+/// git exits non-zero.
+fn git_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = command(repo)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run git; is it installed and on PATH?")?;
+    let mut stdin = child.stdin.take().context("git's stdin")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the writer to git panicked"))??;
     if !output.status.success() {
         bail!(
             "git {} failed in {}{}",
@@ -1571,6 +1769,92 @@ mod tests {
             error.contains("does not appear to be a git repository"),
             "{error}"
         );
+    }
+
+    /// What `git count-objects -v` says of `repo`: its own objects, loose
+    /// and packed.
+    fn own_objects(repo: &Path) -> u64 {
+        let out = testing::git(repo, &["count-objects", "-v"]);
+        let count = |name: &str| -> u64 {
+            (out.lines())
+                .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
+                .unwrap()
+        };
+        count("count:") + count("in-pack:")
+    }
+
+    #[test]
+    fn the_work_clone_borrows_the_clone_s_objects_and_keeps_its_heads() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.rs", "fn a() {}\n");
+        let main = commit(&root, "main");
+        // Packed, as a clone's objects are.
+        git(&root, &["gc", "-q"]);
+        let path = dir.path().join("work.git");
+        let work = WorkClone::open(&path, &root).unwrap();
+        // Its refs, but none of the objects: those are the clone's.
+        assert_eq!(own_objects(&path), 0);
+        let alternates = std::fs::read_to_string(path.join("objects/info/alternates")).unwrap();
+        let objects = root.join(".git/objects").canonicalize().unwrap();
+        assert_eq!(alternates, format!("{}\n", objects.display()));
+        assert_eq!(
+            work.commit_of("refs/source/heads/main").unwrap(),
+            Some(main.clone())
+        );
+
+        // A work clone that copied the clone's objects, as before it
+        // borrowed them, drops its copies the next time it opens, and
+        // keeps what the clone lacks: a head fetched from elsewhere.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        git(&elsewhere, &["init", "-q", "-b", "main"]);
+        git(&elsewhere, &["pull", "-q", root.to_str().unwrap(), "main"]);
+        write(&elsewhere, "b.rs", "fn b() {}\n");
+        let head = commit(&elsewhere, "head");
+        std::fs::remove_file(path.join("objects/info/alternates")).unwrap();
+        git(&path, &["config", "--unset", PACKED]);
+        let url = elsewhere.to_str().unwrap();
+        let fetched = work.fetch(url, &[("refs/heads/main".into(), "refs/pull/7".into())]);
+        assert_eq!(fetched, Fetched::default());
+        git(
+            &path,
+            &[
+                "fetch",
+                "-q",
+                root.to_str().unwrap(),
+                "+refs/*:refs/copied/*",
+            ],
+        );
+        // And an object nothing refers to, such as a head pushed over.
+        git_with_input(&path, &["hash-object", "-w", "--stdin"], b"stray\n");
+        let copied = own_objects(&path);
+        assert!(copied > 4);
+        // While another gc runs, the copies wait for the next open.
+        let host = Command::new("hostname").output().unwrap().stdout;
+        let lock = format!(
+            "{} {}",
+            std::process::id(),
+            String::from_utf8_lossy(&host).trim()
+        );
+        std::fs::write(path.join("gc.pid"), lock).unwrap();
+        WorkClone::open(&path, &root).unwrap();
+        assert_eq!(own_objects(&path), copied);
+        std::fs::remove_file(path.join("gc.pid")).unwrap();
+        let work = WorkClone::open(&path, &root).unwrap();
+        // The head's commit, tree and blob.
+        assert_eq!(own_objects(&path), 3);
+        assert!(work.present(&[&head]).unwrap().contains(&head));
+        assert!(work.facts(7, &head, &main).unwrap().is_some());
+
+        // Closed, its head is dropped, and the others kept.
+        git(&path, &["update-ref", "refs/pull/8", &main]);
+        assert_eq!(work.forget(&HashSet::from([8])).unwrap(), 1);
+        assert_eq!(work.heads().unwrap(), HashMap::from([(8, main.clone())]));
+        assert_eq!(work.forget(&HashSet::from([8])).unwrap(), 0);
     }
 
     #[test]
@@ -1882,10 +2166,12 @@ pub fn gone() {}
             Some(vec!["a.txt".to_string()])
         );
         assert_eq!(merges.conflicts(&tx, &tz).unwrap(), None);
-        assert_eq!(merges.changed(&main, &tx).unwrap(), ["a.txt"]);
-        // A renamed file is at both its paths.
+        assert_eq!(merges.changed(&main, &tx).unwrap().files, ["a.txt"]);
+        // A renamed file is at both its paths, and removed from one.
         let tv = tree(&v).unwrap();
-        assert_eq!(merges.changed(&main, &tv).unwrap(), ["b.txt", "c.txt"]);
+        let renamed = merges.changed(&main, &tv).unwrap();
+        assert_eq!(renamed.files, ["b.txt", "c.txt"]);
+        assert_eq!(renamed.removed, ["b.txt"]);
         // The same merge makes the same tree.
         assert_eq!(tree(&x), Some(tx));
         assert!(merges.onto(&main, "no-such-commit").is_err());
