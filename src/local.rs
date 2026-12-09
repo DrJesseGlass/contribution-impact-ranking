@@ -406,6 +406,8 @@ pub fn gather(
                 gathered.conflicts.pairs.extend(part.pairs);
                 gathered.work.merged.changes += merged.changes;
                 gathered.work.merged.pairs += merged.pairs;
+                gathered.work.merged.sharing += merged.sharing;
+                gathered.work.merged.apart += merged.apart;
             }
             (Err(err), None) => gathered.conflicts_error = Some(format!("{err:#}")),
             (Err(err), Some(branch)) => {
@@ -933,12 +935,15 @@ mod tests {
         assert_eq!(fetched.facts.len(), 5);
         // Release's new commit is none of theirs and touches none of their
         // files: their facts are carried over to it, and nothing is merged
-        // again.
+        // again. #4 and #5 still share r.rs, their lines touching.
         assert_eq!(at(&store), Some(moved.clone()));
         let carried = Work {
             read: 0,
             carried: 3,
-            merged: conflicts::Merged::default(),
+            merged: conflicts::Merged {
+                sharing: 1,
+                ..conflicts::Merged::default()
+            },
         };
         assert_eq!(fetched.work, carried);
         assert_eq!(fetched.stray_default, None);

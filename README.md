@@ -125,7 +125,12 @@ only the pull requests a new commit meets, by changing their files or
 taking in their commits, are read and merged again; and the work clone
 borrows the clone's objects rather than copying them, keeping only what
 its pull requests' heads reach beyond the revision, which a later clone
-may lack. Each run says how many it read and merged.
+may lack. Each run says how many it read and merged. The fourth (step 4):
+two pull requests are merged together only where the lines they change
+touch, as git's merge conflicts there and nowhere else; of the 220,120
+pairs of Mathlib's open pull requests that share a file, most through
+`Mathlib.lean`, 218,940 change lines apart, and a full report of
+Mathlib takes 10 minutes.
 
 ## Documents
 

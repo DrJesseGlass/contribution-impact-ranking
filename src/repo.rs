@@ -146,8 +146,8 @@ pub struct WorkClone {
     path: PathBuf,
 }
 
-/// Settings that change what diffs and logs print, pinned so that facts and
-/// patch ids don't depend on the user's git config.
+/// Settings that change what diffs, logs and merges make, pinned so that
+/// facts, patch ids and conflicts don't depend on the user's git config.
 const PINNED: &[&str] = &[
     "-c",
     "core.quotePath=false",
@@ -171,6 +171,10 @@ const PINNED: &[&str] = &[
     "diff.renameLimit=1000",
     "-c",
     "log.showSignature=false",
+    // Merges as GitHub's: git's text merge for a file whose attributes
+    // name no other.
+    "-c",
+    "merge.default=text",
 ];
 
 /// The work clone's config key that names, as a digest, its own refs and
@@ -1148,10 +1152,20 @@ pub struct Moved {
 
 /// What a change merged onto a revision changes there, from
 /// [`Merges::changed`]: the files, at the paths the revision has them (a
-/// renamed file at both).
+/// renamed file at both), and the lines it changes in those it edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Onto {
     pub files: Vec<String>,
+    /// For each file it edits as text in place, one the revision has as a
+    /// regular file of the same mode: the revision's lines each of its
+    /// changes there replaces, as `[start, end)` from 0, an insertion
+    /// empty at the line it goes before. They are the changes
+    /// `git merge-tree` finds, from a histogram diff with no indent
+    /// heuristic, and it merges two whose lines in a file neither overlap
+    /// nor touch. Not for a file it adds, removes, changes the mode or
+    /// type of, or that git takes as binary.
+    #[serde(default)]
+    pub lines: BTreeMap<String, Vec<(u32, u32)>>,
 }
 
 /// Whether facts read `path` at the revision compared with, as well as at
@@ -1272,24 +1286,90 @@ impl Merges<'_> {
         Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
     }
 
-    /// The files `merged`, a commit from [`Self::onto`], changes on `rev`:
-    /// those of its change, where the revision has them, so at a path the
-    /// revision renamed a file to. A renamed file is at both its paths.
+    /// What `merged`, a commit from [`Self::onto`], changes on `rev`: the
+    /// files of its change, where the revision has them, so at a path the
+    /// revision renamed a file to (a renamed file is at both its paths),
+    /// and the lines it changes in each it edits (see [`Onto::lines`]).
     pub fn changed(&self, rev: &str, merged: &str) -> Result<Onto> {
-        let out = self.git(&["diff", "--name-only", "-z", "--no-renames", rev, merged])?;
-        if !out.status.success() {
-            bail!(
-                "git diff {rev} {merged} failed in {}{}",
-                self.work.path.display(),
-                detail(&out.stderr)
-            );
-        }
-        let files = String::from_utf8_lossy(&out.stdout)
+        let diff = |args: &[&str]| -> Result<Vec<u8>> {
+            let mut all = vec!["diff", "--no-renames", "--no-color", "--no-ext-diff"];
+            all.extend_from_slice(args);
+            all.extend([rev, merged]);
+            let out = self.git(&all)?;
+            if !out.status.success() {
+                bail!(
+                    "git diff {rev} {merged} failed in {}{}",
+                    self.work.path.display(),
+                    detail(&out.stderr)
+                );
+            }
+            Ok(out.stdout)
+        };
+        let files = String::from_utf8_lossy(&diff(&["--name-only", "-z"])?)
             .split('\0')
             .filter(|path| !path.is_empty())
             .map(String::from)
             .collect();
-        Ok(Onto { files })
+        // With context: with none, git trims the lines both files end in
+        // before it diffs them, and may then place a change elsewhere
+        // than a merge does.
+        let patch = diff(&[
+            "-U1",
+            "--histogram",
+            "--no-indent-heuristic",
+            "--no-textconv",
+        ])?;
+        let lines = changed_lines(&String::from_utf8_lossy(&patch));
+        Ok(Onto { files, lines })
+    }
+
+    /// Of `paths`, those whose merge may not be what the lines each side
+    /// changes say (see [`Onto::lines`]), by their attributes: one that
+    /// names another way to merge them than git's text merge (`merge`), or
+    /// that has a diff take them as text whatever they hold, where a merge
+    /// takes a binary file as binary (`diff` set, or a diff driver git's
+    /// config says is binary or not). The work clone is bare, so the
+    /// repository's own `.gitattributes` files are read by neither; its
+    /// own, `*.rs diff=rust`, names a driver for hunk headers only.
+    pub fn attributed(&self, paths: &[&str]) -> Result<HashSet<String>> {
+        if paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // `diff.<driver>.binary <value>` for each driver that says; git
+        // exits 1 when none does.
+        let config = self.git(&["config", "--get-regexp", r"^diff\..*\.binary$"])?;
+        let says_binary: HashSet<String> = String::from_utf8_lossy(&config.stdout)
+            .lines()
+            .filter_map(|line| {
+                let key = line.split(' ').next()?;
+                let driver = key.strip_prefix("diff.")?.strip_suffix(".binary")?;
+                Some(driver.to_string())
+            })
+            .collect();
+        let input: Vec<u8> = (paths.iter())
+            .flat_map(|path| path.bytes().chain([0]))
+            .collect();
+        let out = git_input(
+            &self.work.path,
+            &["check-attr", "-z", "--stdin", "merge", "diff"],
+            &input,
+        )?;
+        // `<path> NUL <attribute> NUL <value> NUL` for each.
+        let out = String::from_utf8_lossy(&out);
+        let fields: Vec<&str> = out.split('\0').collect();
+        Ok(fields
+            .chunks_exact(3)
+            .filter(|field| match (field[1], field[2]) {
+                (_, "unspecified") => false,
+                // git's text merge, which `merge.default` is pinned to.
+                ("merge", value) => value != "set",
+                // Binary to a diff: it has no lines, so it is merged.
+                (_, "unset") => false,
+                (_, "set") => true,
+                (_, driver) => says_binary.contains(driver),
+            })
+            .map(|field| field[0].to_string())
+            .collect())
     }
 
     /// The files in which `a` and `b` conflict when merged together, from
@@ -1455,6 +1535,80 @@ impl Changed {
             text: text.to_string(),
         }
     }
+}
+
+/// The lines each file's changes replace on the old side of `patch`, a
+/// `git diff` with context and without renames (see [`Onto::lines`]), for
+/// each file it modifies as text and whose `index` line gives its mode, as
+/// it does when the mode is unchanged, as a regular file's.
+fn changed_lines(patch: &str) -> BTreeMap<String, Vec<(u32, u32)>> {
+    let mut found: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    // The file being read, if it is such a file, and its changes so far.
+    let mut file: Option<(String, Vec<(u32, u32)>)> = None;
+    let mut regular = false;
+    let mut in_header = false;
+    // The next old line, from 0, and where the current change began.
+    let mut old: u32 = 0;
+    let mut start: Option<u32> = None;
+    let close = |file: &mut Option<(String, Vec<(u32, u32)>)>, start: &mut Option<u32>, old| {
+        if let (Some((_, changes)), Some(start)) = (file.as_mut(), start.take()) {
+            changes.push((start, old));
+        }
+    };
+    for line in patch.split('\n') {
+        if line.starts_with("diff --git ") {
+            close(&mut file, &mut start, old);
+            found.extend(file.take());
+            (in_header, regular) = (true, false);
+            continue;
+        }
+        if in_header {
+            if let Some(index) = line.strip_prefix("index ") {
+                regular = matches!(index.rsplit(' ').next(), Some("100644" | "100755"))
+                    && index.contains(' ');
+            } else if let Some(path) = line.strip_prefix("+++ ") {
+                file = (header_path(path, "b/"))
+                    .filter(|_| regular)
+                    .map(|path| (path, Vec::new()));
+            } else if line.starts_with("@@") {
+                in_header = false;
+            }
+            if in_header {
+                continue;
+            }
+        }
+        if file.is_none() {
+            continue;
+        }
+        if line.starts_with("@@") {
+            close(&mut file, &mut start, old);
+            match old_side(line) {
+                Some((at, 0)) => old = at,
+                Some((at, _)) => old = at.saturating_sub(1),
+                // Not a diff this can read: the file is left out.
+                None => file = None,
+            }
+        } else if line.starts_with('-') {
+            start.get_or_insert(old);
+            old += 1;
+        } else if line.starts_with('+') {
+            start.get_or_insert(old);
+        } else if !line.starts_with('\\') {
+            // Context, an empty line among it, or the end.
+            close(&mut file, &mut start, old);
+            old += 1;
+        }
+    }
+    close(&mut file, &mut start, old);
+    found.extend(file);
+    found
+}
+
+/// A hunk header's old side: its first line, from 1, and how many lines.
+fn old_side(header: &str) -> Option<(u32, u32)> {
+    let old = header.split(' ').nth(1)?.strip_prefix('-')?;
+    let (at, count) = old.split_once(',').unwrap_or((old, "1"));
+    Some((at.parse().ok()?, count.parse().ok()?))
 }
 
 /// The first line number on each side of a hunk header,
@@ -2451,6 +2605,111 @@ pub fn gone() {}
         let other = commit(&root, "other");
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         assert_eq!(work.branch(&other, &main).unwrap(), None);
+    }
+
+    #[test]
+    fn a_merge_says_which_lines_of_each_file_it_edits_its_changes_replace() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let numbered = |n: usize| (1..=n).map(|i| format!("line {i}\n")).collect::<String>();
+        write(&root, "a.txt", &numbered(12));
+        write(&root, "sp ace.txt", &numbered(3));
+        write(&root, "end.txt", "a\nb");
+        write(&root, "mode.sh", &numbered(3));
+        write(&root, "bin.dat", "a\0b\n");
+        std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+        // Where git's diffs differ, a merge's: by histogram, not Myers; with
+        // no indent heuristic; and with the whole file, not trimmed of the
+        // lines both end in, as a diff with no context is.
+        write(&root, "algorithm.txt", "}\nb\nc\n}\n");
+        write(&root, "indent.txt", "fn f() {\nfn f() {\n    y\n}\n");
+        let run = |n: usize| format!("start\n{}", "x\n".repeat(n));
+        write(&root, "run.txt", &run(1000));
+        let main = commit(&root, "base");
+        // Line 2 replaced, a line after 5, 9 and 10 removed, one at the end.
+        let mut a = numbered(12).replace("line 2\n", "line 2 x\n");
+        a = a.replace("line 5\n", "line 5\nnew\n");
+        a = a.replace("line 9\nline 10\n", "");
+        a.push_str("end\n");
+        write(&root, "a.txt", &a);
+        write(&root, "sp ace.txt", "line 1\nline 2\nline 3\nline 4\n");
+        // The last line gains the newline it lacked, and one follows.
+        write(&root, "end.txt", "a\nb\nc\n");
+        write(&root, "new.txt", "new\n");
+        write(&root, "mode.sh", "line 1\nline 2 x\nline 3\n");
+        let mode = root.join("mode.sh");
+        let mut permissions = std::fs::metadata(&mode).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&mode, permissions).unwrap();
+        write(&root, "bin.dat", "a\0c\n");
+        write(&root, "algorithm.txt", "}\n}\nc\n");
+        write(&root, "indent.txt", "fn f() {\n    y\n");
+        write(&root, "run.txt", &run(1001));
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink("sp ace.txt", root.join("link")).unwrap();
+        let head = commit(&root, "edits");
+
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let merges = work.merges().unwrap();
+        let merged = merges.onto(&main, &head).unwrap().unwrap();
+        let onto = merges.changed(&main, &merged).unwrap();
+        assert_eq!(
+            onto.files,
+            [
+                "a.txt",
+                "algorithm.txt",
+                "bin.dat",
+                "end.txt",
+                "indent.txt",
+                "link",
+                "mode.sh",
+                "new.txt",
+                "run.txt",
+                "sp ace.txt"
+            ]
+        );
+        // Neither a new file, a mode or a link changed, nor a binary one.
+        let expected: BTreeMap<String, Vec<(u32, u32)>> = [
+            ("a.txt", vec![(1, 2), (5, 5), (8, 10), (12, 12)]),
+            // Myers: (1, 3), (4, 4).
+            ("algorithm.txt", vec![(1, 2), (3, 4)]),
+            ("end.txt", vec![(1, 2)]),
+            // With the heuristic: (0, 1), (3, 4).
+            ("indent.txt", vec![(1, 2), (3, 4)]),
+            // Trimmed: (490, 490).
+            ("run.txt", vec![(1001, 1001)]),
+            ("sp ace.txt", vec![(3, 3)]),
+        ]
+        .into_iter()
+        .map(|(path, lines)| (path.to_string(), lines))
+        .collect();
+        assert_eq!(onto.lines, expected);
+    }
+
+    #[test]
+    fn hunk_headers_give_the_old_side() {
+        assert_eq!(old_side("@@ -3,2 +3,4 @@ fn f() {"), Some((3, 2)));
+        assert_eq!(old_side("@@ -7 +7,2 @@"), Some((7, 1)));
+        assert_eq!(old_side("@@ -0,0 +1 @@"), Some((0, 0)));
+        assert_eq!(old_side("@@ +1 -1 @@"), None);
+        // A file of none: an insertion at its start.
+        assert_eq!(
+            changed_lines(
+                "diff --git a/e b/e\nindex 1..2 100644\n--- a/e\n+++ b/e\n@@ -0,0 +1 @@\n+x\n"
+            ),
+            [("e".to_string(), vec![(0, 0)])].into()
+        );
+        // A removed line that looks like a header, and one more change.
+        assert_eq!(
+            changed_lines(
+                "diff --git a/f b/f\nindex 1..2 100755\n--- a/f\n+++ b/f\n\
+                 @@ -1,3 +1,2 @@\n a\n--- a/f\n c\n@@ -9,2 +8,3 @@\n i\n+j\n k\n"
+            ),
+            [("f".to_string(), vec![(1, 2), (9, 9)])].into()
+        );
     }
 
     #[test]
