@@ -580,9 +580,15 @@ fn build_report(
     let dropped = work.forget(&keep, &commit)?;
     let done = gathered.work;
     eprintln!(
-        "facts read for {} pull requests and carried over for {}; {} merges onto their \
-         branch, and {} of pairs; the rest from the cache. {dropped} closed heads dropped",
-        done.read, done.carried, done.merged.changes, done.merged.pairs
+        "facts read for {} pull requests and carried over for {}; of {} pairs that share no \
+         commits but change a file in common, {} change lines apart in each; {} merges onto \
+         their branch, and {} of pairs; the rest from the cache. {dropped} closed heads dropped",
+        done.read,
+        done.carried,
+        done.merged.share_a_file,
+        done.merged.lines_apart,
+        done.merged.changes,
+        done.merged.pairs
     );
     // The order doesn't need the map, so a map that can't be read is a
     // warning.

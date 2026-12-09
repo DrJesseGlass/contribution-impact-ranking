@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::model::{Change, ChangedFile, Commit, Item, ItemKind, ItemRef, ItemState};
 use crate::repo::{FACTS_VERSION, Facts, Onto};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE items (
@@ -206,6 +206,15 @@ CREATE TABLE conflicts (
 );
 ";
 
+/// Version 6, for every file: a change merged onto a revision keeps the
+/// lines it changes in each file (repo::Onto's `lines`), which rows
+/// written before lack, and keys hold git's version, so merges and pairs
+/// cached before are dropped and merged again.
+const SCHEMA_6: &str = "
+DELETE FROM merges;
+DELETE FROM conflicts;
+";
+
 /// A pair of changes merged together, each with its key (see
 /// [`crate::conflicts`]), and the files they conflict in, if they do.
 pub type Pair = ((u64, String), (u64, String), Option<Vec<String>>);
@@ -255,10 +264,11 @@ impl Store {
                 tx.execute_batch(SCHEMA_3)?;
                 tx.execute_batch(SCHEMA_4)?;
                 tx.execute_batch(SCHEMA_5)?;
+                tx.execute_batch(SCHEMA_6)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1..=4 => {
+            1..=5 => {
                 let tx = conn.transaction()?;
                 if version == 1 {
                     tx.execute_batch(SCHEMA_2)?;
@@ -269,7 +279,10 @@ impl Store {
                 if version <= 3 {
                     tx.execute_batch(SCHEMA_4)?;
                 }
-                tx.execute_batch(SCHEMA_5)?;
+                if version <= 4 {
+                    tx.execute_batch(SCHEMA_5)?;
+                }
+                tx.execute_batch(SCHEMA_6)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -391,6 +404,20 @@ impl Store {
             for ((a, a_key), (b, b_key), files) in pairs {
                 let files = files.as_ref().map(serde_json::to_string).transpose()?;
                 insert.execute(params![repo, a, a_key, b, b_key, files])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops the cached merges of `pairs`.
+    pub fn drop_pairs(&mut self, repo: &str, pairs: &[(u64, u64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut pair =
+                tx.prepare("DELETE FROM conflicts WHERE repo = ?1 AND a = ?2 AND b = ?3")?;
+            for (a, b) in pairs {
+                pair.execute(params![repo, a, b])?;
             }
         }
         tx.commit()?;
@@ -1095,12 +1122,39 @@ mod tests {
     }
 
     #[test]
+    fn version_5_s_merges_and_pairs_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store.upsert(&candle()).unwrap();
+        let onto = Onto {
+            files: vec!["a.rs".into()],
+            ..Onto::default()
+        };
+        store
+            .save_merges("o/n", &[(7, "k7".into(), Some(onto))])
+            .unwrap();
+        store
+            .save_pairs("o/n", &[((7, "k7".into()), (8, "k8".into()), None)])
+            .unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.items("huggingface/candle").unwrap().len(), 56);
+        assert!(store.merges("o/n").unwrap().is_empty());
+        assert!(store.pairs("o/n").unwrap().is_empty());
+    }
+
+    #[test]
     fn merges_and_pairs_are_cached_by_key_until_forgotten() {
         let mut store = Store::in_memory().unwrap();
         let repo = "o/n";
         let merge = |n: u64, files: Option<&[&str]>| -> Merge {
             let onto = files.map(|files| Onto {
                 files: files.iter().map(|f| f.to_string()).collect(),
+                lines: [("a.rs".to_string(), vec![(2, 3), (9, 9)])].into(),
             });
             (n, format!("k{n}"), onto)
         };
