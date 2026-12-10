@@ -73,7 +73,7 @@ backends 2/6, examples 41/120". In labels, use buckets as nixpkgs does
 (`reach-models: 51-100`).
 
 Other languages: Lean comes first (M4), where L1 is the module graph its
-`import` lines give exactly, then Python (M5), because most of the Hugging
+`import` lines give exactly, then Python (M6), because most of the Hugging
 Face backlog is Python. SCIP indexers exist for several languages, and
 tree-sitter can stand in for `syn` at L2.
 
@@ -99,7 +99,7 @@ that each make the same non-contiguous kernel fix in `conv1d`.
 
 ## Scores
 
-Each score is shown with its parts. Weights are config values, and M7
+Each score is shown with its parts. Weights are config values, and M8
 calibrates them against measured regression history.
 
 **Effective size.** Lines changed, weighted by the class of their file:
@@ -113,7 +113,7 @@ hour, a first guess).
 **Risk.** Blast radius x effective size in shared code x coverage gaps x
 regression history of the touched area. Shown as a tier (low / medium / high)
 plus its parts. M1 has L0 reach, effective size and tests; coverage gaps
-(M6) and regression history (M7) join later. *Shared source* is source in no
+(M7) and regression history (M8) join later. *Shared source* is source in no
 end point (except an addition's registration), in an end point other code
 runs on (Candle's backends), or in a careful file. A test is any change to
 a file under the tests class's paths, or to a Rust item in a `tests`
@@ -509,7 +509,7 @@ and a script in the page draws it as SVG and lists. A page opened from disk
 can't fetch a file beside it or load an ES module, so the data and the
 script are both in the page, and the views open from disk, from Pages or
 offline. The views use only the report, so they work unchanged for every
-target and source, including mailing-list series (M9). There is no server,
+target and source, including mailing-list series (M10). There is no server,
 no build step and no library: the layered layout is drawn by hand (layers
 by longest path, long edges routed through a slot in each layer they cross,
 order within a layer by the mean place of each node's neighbours), as are
@@ -638,6 +638,10 @@ the base), and changing the same items, which is drawn only for the pull
 request chosen, since such pairs merge cleanly and there can be many. Below
 the drawing, the plan is written out, as it is without script.
 
+With `--branch NAME`, `together` makes its plan's set a branch of the
+clone, a merge commit per pull request, by number, each after those it
+is stacked on: what a fork of the target holds (M5 step 1).
+
 ## LLM use (optional, last)
 
 - Only where rules can't decide: ambiguous types, perf claims written as
@@ -656,7 +660,7 @@ settle.
 |---|---|
 | `config` | Load and validate the target's TOML. Fail if a configured path doesn't exist in the repository, as Rust's `tidy` checks `triagebot.toml` |
 | `model` | `Item`: the source-neutral record every later stage reads |
-| `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M9) sits beside it |
+| `github` | GitHub GraphQL, paginated and incremental; converts to `Item` and keeps its raw shapes private. A mailing-list source (M10) sits beside it |
 | `fixtures` | Frozen `Item`s for tests, written as ASCII-only JSON |
 | `store` | SQLite snapshot: items, labels, files, commits, closing references, sync watermarks, and a cache of facts and merges from the work clone; later edges and scores. Items are normalized, so they can be queried directly |
 | `snapshot` | Incremental sync from the source into `store`, and the closed issues open changes close |
@@ -735,12 +739,13 @@ cargo run -- check-config targets/huggingface-candle.toml \
 Sections still to come, added by the step that first reads them:
 
 ```toml
-[hardware]       # M6: concrete machines, each mapped to a [machines] name
+[hardware]       # M7: concrete machines, each mapped to a [machines] name
 "MacBook Air M1 8GB" = "aarch64"
 
-[fork]           # M4: a fork whose fix branches run each issue's example
+[fork]           # M4, M5: the target's fork
 repository = "owner/lean4"
-branches = "fix/{issue}"
+fixes = "fix/{issue}"    # M4: its fix branches, which run each issue's example
+branch = "next"          # M5: the branch the set the report chooses is merged into
 
 [issues]         # M4: issues to fix go by (1 + votes)^a x w
 votes = 1        # a, the exponent on votes
@@ -751,21 +756,23 @@ priority = { "P-medium" = 1.0, "P-low" = 0.5 }   # w, a weight per label
 
 Order: get Candle right, give it an interface people use, then widen: to
 Lean, a second language whose backlog is larger than any Hugging Face
-repository's, then to the rest of Hugging Face and PyTorch. Everything
-after M5 applies to every configured target. The long-term goal is the
-Linux kernel (M9), which needs a mailing-list source instead of GitHub.
+repository's; then forks made from what the report chooses (M5), Candle's
+first; then to the rest of Hugging Face and PyTorch. Everything
+after M6 applies to every configured target. The long-term goal is the
+Linux kernel (M10), which needs a mailing-list source instead of GitHub.
 
 | # | Milestone | Done when |
 |---|---|---|
 | M1 | **Read-only Candle report.** Ingest all open PRs and issues with files, commits, reactions and closing references into SQLite. Path-rule types, file-level reach, stacks via SHA and `patch-id`, overlap clusters, votes carried through `fixes` edges. Static HTML + CSV, with graph views. | It finds, unaided, every fixture in the [Candle snapshot](research/candle-snapshot-2026-11-25.md): the fused-backward cluster, the conv_transpose1d pair, the #3668 stack, the #3723/#3667 overlap, the #3458 stray edits |
-| M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 and M5 can add Lean and Python | Blast radius for the snapshot PRs matches a manual check |
+| M2 | Function-level code graph (`syn`, then SCIP), behind a language-neutral interface so M4 and M6 can add Lean and Python | Blast radius for the snapshot PRs matches a manual check |
 | M3 | **Interface.** Scheduled Action + Pages + Projects v2 sync | Board updates daily without intervention, and a Candle maintainer can act on the report without an explanation from us |
 | M4 | **Lean** (see [below](#m4-lean)): Mathlib's pull requests, then Lean's issues | Mathlib runs daily from a new TOML file plus a Lean backend (its imports and declarations), and the stacks it finds agree with Mathlib's `blocked-by-other-PR` labels on a sample; of 20 open Lean bugs the report says no longer happen on the latest toolchain, checked by hand, at least 18 are right; a fork's fix branch shows its issue's example failing on nightly and passing on the branch, with what `related` says of it; of the first 20 issues the fixer's order lists, checked by hand, each still fails on nightly with no fix in progress; Batteries works with only a new TOML file |
-| M5 | **Hugging Face and PyTorch** (see [below](#m5-hugging-face-and-pytorch)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend; PyTorch's MPS pull requests are ranked with their `ghstack` stacks found |
-| M6 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
-| M7 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
-| M8 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
-| M9 | **Linux kernel** (long term; see [below](#m9-linux-kernel-long-term)) | Ranks one subsystem's open patch series from lore.kernel.org |
+| M5 | **Forks** (see [below](#m5-forks)): a fork of a target, made each day as its revision with the set of open pull requests the report chooses merged in, built and tested | Candle's fork is made daily by the workflow, builds, passes its tests, and its page says what is in it and why |
+| M6 | **Hugging Face and PyTorch** (see [below](#m6-hugging-face-and-pytorch)) | A Rust repository works with only a new TOML file; `transformers` works with a new TOML file plus a Python code-graph backend; PyTorch's MPS pull requests are ranked with their `ghstack` stacks found |
+| M7 | Benchmark blocks and coverage matrix | The f16 KV series shows per-machine evidence |
+| M8 | Bugs raised (declared + SZZ); risk weights calibrated | Regression rate per area published for every target |
+| M9 | Opt-in GitHub App (stage 2) | One maintainer-run installation |
+| M10 | **Linux kernel** (long term; see [below](#m10-linux-kernel-long-term)) | Ranks one subsystem's open patch series from lore.kernel.org |
 
 ### M1 steps
 
@@ -979,7 +986,57 @@ Each step is one PR.
 | 6 (done) | Declared stacks, and a waiting lane. `[stacks] phrases` names what a line of a description starts with, after a list mark and an unticked task box if any, before the changes it is built on, as Mathlib's template writes `- [ ] depends on: #123` and ticks the box once #123 is merged; a line in an HTML comment, prose ("This depends on #12") and a placeholder (`#abc`) aren't declarations. A change is stacked on each change compared with it that it declares, as on one whose commits it holds: shared commits find half of Mathlib's, as a change that holds most of its base's commits and few of its own holds the other as much as the other holds it, which the commits alone take for history both share, and the same work. A declaration the commits contradict, or that would close a cycle, is left out, read in number order; and a change's bases' bases are its own, through declarations or commits, so commits two changes share as work of a base one of theirs is built on are no evidence they are the same work. Nor do a change and one it is declared built on conflict or overlap, as was already so of a stack by commits: merging the base first settles what they share. A stacked change's size is of its own commits, each file at most what its diff changes, since summed its commits count a line each time a long-lived branch reworks it: both are at most its own work, the diff holding its bases' too; a file the diff doesn't list, its commits changed and changed back, unless the source listed only some. One whose bases hold none of its commits is sized by its diff. `[lanes.waiting]` says what makes a change not ready for review, `drafts` and `labels`: such a change goes to the waiting lane whatever its risk, its row, the CSV's new `waiting` column and the JSON say why, the page and the text state the rule, the page lists no next reviews for it, its plans consider none (one chosen by number is left out, with why, as a draft is), the history counts it, and the board's Lane field gains a `waiting` option, which a board made before needs only once an item waits. A target that sets neither has no waiting lane. Mathlib's TOML waits on drafts and on the 15 labels its review dashboard (`queueboard-core`) reads as not awaiting review, and declares with `depends on` | Mathlib's review lanes hold only what can be reviewed now, and its declared stacks are stacks. Measured 2026-12-09 at 89cf8dfb (2,988 open pull requests): 2,206 wait, 762 of them drafts and 1,290 labeled `merge-conflict`, 713 `awaiting-author`, 561 `blocked-by-other-PR` and 338 `WIP` (1,163 have more than one reason), so the lanes hold 782: fast 532, standard 199 and careful 51, where main's held 1,727, 926 and 335. Stacks went from 398 to 628, 225 of the 230 added labeled `blocked-by-other-PR`, and series from 205 to 322; of 948 duplicate pairs, 368 are gone, 352 of them one built on the other and 16 sharing only the commits of a base both are built on, and clusters went from 216 to 112; and 133 of the 1,219 pairs that conflict, each a change and one it declares it is built on, no longer count. With main's TOML, the sizes alone made 270 stacked changes smaller, from 1,550,862 effective lines to 205,648 in all, and 75 tiers lower, so the careful lane went from 335 to 298; and bases' bases took #44577 off #29533's direct bases, which it reaches through #26218 and #46021, and lowered the commits 9 duplicate pairs share. On Candle, 7 of its 14 stacks are smaller, #2920 from 193 effective lines to 77.5 and #3592 from 305 to 173.5, with no tier or lane changed and places within the standard lane moved; the report is otherwise the same as main's at both revisions, the CSV with an empty `waiting` column, and the same with nothing cached and after the move. From the cache, with git refused the network so that fetching the 3 heads that moved since the snapshot fails at once, a report of Mathlib takes 28 to 31 s, as main's takes 28 s, and 75 s of CPU, against 64 s with main's TOML and 68 s for main's binary; fetched from GitHub, those 3 heads made a report take from 31 s to 17 minutes, main's as well. Candle's report takes 36.9 s at the older revision, 17.5 s after the move and 7.1 s again, as main's takes 38.4, 15.7 and 7.4 s. |
 | 7 | Lean's declarations (L2). A Lean file's items are its declarations, as a Rust file's are its functions, methods, types and macro calls: facts read both sides of each changed `.lean` file, a renamed one's both in the language of its new path, and keep the declarations its changed lines are in, and those it adds, so two changes that change the same declaration overlap, and two that add the same one, by its full name in the same file, look like the same work. Lean's syntax is extensible, so a file isn't parsed: its commands are found where they start, at a line's first column as Mathlib writes them, with a doc comment, an attribute, a modifier, a `#` command or a command's keyword, Lean's and Mathlib's, past comments and strings, raw strings (`r#"..."#`) too; a line that starts with anything else (a match arm, `where`, `deriving`, a proof that isn't indented) goes on with the command before it. A declaration (`theorem`, `lemma`, `def`, `instance`, `structure`, `class`, `inductive`, `abbrev`, `example`, `axiom`, `opaque`, `alias` and Mathlib's `irreducible_def` and `proof_wanted`) is named by its name under the namespaces open, each part of a dotted `namespace` a scope of its own that `end` closes, unless it starts with `_root_`; one without a name, an anonymous instance or an example, by its header up to `:=`, `where` or `\|`, its comments left out; and declarations of one name in a file, as examples of one statement are, by their order too, the second `name (2)`. It spans its doc comment, attributes and modifiers, and its lines up to the last with code before the next command, so blank lines and comments between declarations belong to none; a command that ends with `in`, as `open Foo in` does, is its first line. Other commands are no items. The page's glossary says overlaps change the same declarations on a Lean target. The facts' version goes up, so every change's facts are read again once | Mathlib's pull requests overlap, and add the same declarations. Measured 2026-12-10 on Mathlib at 89cf8dfb: its 9,387 files hold 281,905 declarations, 24,106 named by their header; within a file no two share a name but bare `example`s, in 3 files, and one spans more than 300 lines, a 376-line `partial def`. Of the 2,988 open pull requests, 10,473 pairs overlap, where none did, among 1,464 pull requests, 200 of them pairs of two ready for review; 248 more pairs look like the same work, 151 for the declarations both add alone, 70 for alike titles and a declaration both change that few others do, and 27 for both, none fewer, and 336 others gain evidence, so 148 pull requests gain the duplicates check and clusters go from 112 to 167. Reading the facts of 2,984 pull requests again takes 850 to 980 s of CPU once, 209 and 230 s in two runs and 18 minutes in a third; then a report takes 27 s, as main's takes 32 s. Candle has no Lean files, so its report is the same as main's at both revisions, with nothing cached and after the move; in two runs of each, it takes 37.9 and 39.9 s at the older revision, 15.4 and 16.1 s after the move and 7.2 to 7.5 s again, as main's takes 39.8 and 45.2 s, 16.4 and 23.9 s, and 7.3 to 9.5 s. |
 
-### M5: Hugging Face and PyTorch
+### M5: Forks
+
+Review is what holds a backlog up: a pull request ready to merge can wait
+for months, and so can what it fixes. A fork that moves faster shows the
+fixes work, and gives those who need them a way to use them now. The
+report already chooses what such a fork would hold: `together` finds the
+set of open pull requests worth most that merge together, that aren't
+the same work, and that come with those they are stacked on (see
+[Merging together](#merging-together)). So a fork is the target's
+revision with that set merged in, made again each day by the workflow,
+built and tested: upstream plus the best ready pull requests. Its
+history is a merge commit per pull request, and the report's page is its
+changelog, what is in it and why, and what is left out and why. The
+choice is the public ranking's, not the fork keeper's; a fork that holds
+its keeper's own pull requests, chosen by number, says so.
+
+Lean is the exception that makes a fork more than faster. lean4 takes no
+pull requests from outside (M4 plan item 3), so a fork is the only place
+an outside fix can be merged at all. That fork is a target of its own:
+outside contributors open pull requests against it, the report ranks them
+as any target's, and each fix carries its evidence, Lean's own tests
+passing on it and Mathlib building against it, for the issue it fixes to
+link to. Using another toolchain costs users more than using a fork of a
+Rust crate does (Mathlib's prebuilt cache is built for the official one),
+so its readers are contributors and the FRO first.
+
+Plan:
+
+1. **A branch from a plan** (step 1): `together --branch NAME` makes its
+   set a branch of the clone.
+2. **Built and tested.** The target's config says how to build and test
+   it; a set whose build fails is cut at the first merge that fails it,
+   which is left out with why, and merged again without it.
+3. **Published.** The target's `[fork]` (whose `fixes` are M4's) names
+   the fork's repository and its `branch`; the daily workflow pushes the
+   branch there, with a token that
+   can push to that fork alone, and the page says what the fork holds,
+   what is left out, and how its build went.
+4. **A fork's set.** Of more than one lane, the first few of each, or
+   pull requests chosen in the config.
+5. **Lean's fork**, a target of its own, as above.
+
+#### M5 steps
+
+Each step is one PR.
+
+| Step | Scope | Done when |
+|---|---|---|
+| 1 | A branch from a plan. `together --branch NAME`, with a lane, a topic or pull requests, makes the plan's set a branch of the clone: the revision with each pull request merged in, as a merge commit of the branch so far and its head, by number, each after those it is stacked on, so that one stacked on another merges from it. Its commits are the tool's (`contribution-impact-ranking`), each dated as the later of its parents, and each message is the pull request's number and title, in ASCII, with nothing that moves with the backlog, such as its place or score: so the same set on the same revision makes the same branch, and a day without change has nothing to push. Nor does a message link the pull request, or any issue its title names, by a URL or `#` and its number: pushed to a fork, a commit that does shows on the issue's timeline, again each day the revision moves. The work clone makes the commits, and the clone fetches them, with the tool named in the branch's reflog. Made again each time, a branch of the name is replaced only if the tool set it last, to where it still is, as its reflog says: so never one someone made, even from the tool's, nor one they moved since; and the one checked out only if it is already there, since git won't move it. A name git doesn't take as it is, a set none of which merges, and no set at all are refused, before the report is built | Of the 21 open pull requests of this repository's author in Candle, at 27c71477 (2026-12-03), 11 merge together as a branch in 9 to 13 s, 46 files and 6,902 lines added: 8 left out conflict with the revision, one is a draft and one the same work as one merged. By number, its tree is the one merging them in the plan's order makes. Made again, the branch is the same commit, checked out or not; a branch of the author's own is refused before the report is built, and one checked out isn't moved |
+
+### M6: Hugging Face and PyTorch
 
 Open backlog on 2026-11-25 (GraphQL `totalCount`):
 
@@ -1025,9 +1082,9 @@ Rust repository. Plan:
    PRs share no commits (each PR's base tree is the head tree of the one
    below it, in 64 of 64 sampled), diffs from the base commit, and a filter
    by path. Its reverts, each with a reason and a class, are the best
-   ground truth found for M7.
+   ground truth found for M8.
 
-### M9: Linux kernel (long term)
+### M10: Linux kernel (long term)
 
 The kernel is the hardest test of running from outside, and the furthest from
 Candle's shape:
@@ -1049,7 +1106,7 @@ Candle's shape:
   Kconfig, so reach needs a set of reference configs. For L3, `scip-clang`
   (to evaluate) indexes from `compile_commands.json`.
 - **Ground truth for bugs raised.** `Fixes:` trailers are standard (see
-  [prior art](research/prior-art.md#linux-kernel-general-knowledge)), so M7
+  [prior art](research/prior-art.md#linux-kernel-general-knowledge)), so M8
   has years of declared regressions to calibrate against.
 - **Scale.** Far more traffic than any GitHub target. Ingest has to be
   incremental from the first run.

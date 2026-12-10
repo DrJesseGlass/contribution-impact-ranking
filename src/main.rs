@@ -250,6 +250,14 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// Make this branch in the clone: the revision with the set
+        /// merged into it by number, each after those it is stacked on, a
+        /// merge commit per pull request, made by this tool. Made again
+        /// each time, it replaces a branch of the name only if this tool
+        /// set it last, to where it still is. Needs a lane, a topic or pull
+        /// requests: the set it is made from.
+        #[arg(long)]
+        branch: Option<String>,
         /// Open pull requests to consider, instead of a lane's or topic's.
         numbers: Vec<u64>,
     },
@@ -413,6 +421,7 @@ fn main() -> Result<ExitCode> {
             topic,
             first,
             json,
+            branch,
             numbers,
         } => {
             let scopes = match (lane, topic) {
@@ -427,7 +436,16 @@ fn main() -> Result<ExitCode> {
                 (None, None) if !numbers.is_empty() => vec![Scope::Chosen(numbers)],
                 (None, None) => Vec::new(),
             };
-            merge_together(&target, &repo, &rev, db, scopes, first, json)
+            if branch.is_some() && scopes.is_empty() {
+                bail!("--branch needs a lane, a topic or pull requests: the set it is made from");
+            }
+            let run = TogetherRun {
+                scopes,
+                first,
+                json,
+                branch,
+            };
+            merge_together(&target, &repo, &rev, db, run)
         }
         Command::Count {
             target,
@@ -658,15 +676,32 @@ struct Built {
     heads: HashMap<u64, String>,
 }
 
+/// What `together` is asked for: the sets to plan, or none for each lane's
+/// `first`; whether in JSON; and the branch to make of the one set.
+struct TogetherRun {
+    scopes: Vec<Scope>,
+    first: usize,
+    json: bool,
+    branch: Option<String>,
+}
+
 fn merge_together(
     target: &Path,
     repo_path: &Path,
     rev: &str,
     db: Option<PathBuf>,
-    scopes: Vec<Scope>,
-    first: usize,
-    json: bool,
+    run: TogetherRun,
 ) -> Result<ExitCode> {
+    let TogetherRun {
+        scopes,
+        first,
+        json,
+        branch,
+    } = run;
+    // A branch that won't be made is said before the report is built.
+    if let Some(name) = &branch {
+        repo::branch_to_make(repo_path, name)?;
+    }
     let built = build_report(target, repo_path, rev, db, &[], None)?;
     let report = &built.report;
     // None asked for: each lane that holds pull requests.
@@ -704,6 +739,35 @@ fn merge_together(
     match json {
         true => println!("{}", to_ascii_json(&plans)?),
         false => print!("{}", report::together_text(&plans, report)),
+    }
+    if let Some(name) = branch {
+        // One scope was asked for: the branch is its plan's.
+        let plan = &plans[0];
+        if !plan.merged {
+            bail!("the set wasn't merged with git, so no branch {name} is made");
+        }
+        if plan.merge.is_empty() {
+            bail!("none of the set merges, so no branch {name} is made");
+        }
+        let merges: Vec<(String, String)> = together::branch_order(report, &plan.merge)
+            .into_iter()
+            .map(|n| (built.heads[&n].clone(), report::merge_message(report, n)))
+            .collect();
+        let tip = built
+            .work
+            .make_branch(repo_path, &name, &report.commit, &merges)?;
+        let said = format!(
+            "Branch {name} at {}: {} pull request{} merged onto {rev} ({}).",
+            &tip[..12],
+            merges.len(),
+            if merges.len() == 1 { "" } else { "s" },
+            &report.commit[..12]
+        );
+        // On stdout after the text, or apart from the JSON.
+        match json {
+            true => eprintln!("{said}"),
+            false => println!("\n{said}"),
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

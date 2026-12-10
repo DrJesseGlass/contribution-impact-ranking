@@ -224,6 +224,19 @@ pub fn plans(
     })
 }
 
+/// The order in which a branch made from a plan merges `merge`, the
+/// plan's set: each after the changes it is stacked on, and otherwise by
+/// number, not by place, so that the same set makes the same branch as
+/// places move.
+pub fn branch_order(report: &Report, merge: &[u64]) -> Vec<u64> {
+    let direct: HashMap<u64, &[u64]> = report
+        .stacks
+        .iter()
+        .map(|s| (s.number, s.bases.as_slice()))
+        .collect();
+    order(merge.to_vec(), |n| n, &direct)
+}
+
 /// The first `first` of each lane that holds changes ready for review.
 pub fn lanes(report: &Report, first: usize) -> Vec<Scope> {
     Lane::REVIEW

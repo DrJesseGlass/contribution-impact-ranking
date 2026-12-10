@@ -3294,6 +3294,37 @@ fn together_says_a_plan_in_text_and_json() {
     assert_eq!(json["rebase"][0]["with"][0]["number"], 3823);
 }
 
+#[test]
+fn a_branch_s_merge_commit_names_its_pull_request_without_linking_it() {
+    let mut report = report();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3823)
+        .unwrap();
+    change.title = "Fuse the backward pass \u{2014} faster (fixes #2168, a/b#3, GH-4, \
+                    https://x.org/y and http://z, # 5, C#, GH-x)"
+        .into();
+    assert_eq!(
+        report::merge_message(&report, 3823),
+        "Merge pull request 3823: Fuse the backward pass - faster (fixes number 2168, \
+         a/bnumber 3, GH 4, x.org/y and z, # 5, C#, GH-x)\n"
+    );
+    assert_eq!(report::merge_message(&report, 1), "Merge pull request 1\n");
+}
+
+#[test]
+fn a_branch_merges_its_set_by_number_each_after_its_bases() {
+    // #3 is stacked on #7, opened after it, as a stack of its own may be.
+    let mut report = report();
+    let mut stack = report.stacks[0].clone();
+    stack.number = 3;
+    stack.bases = vec![7];
+    report.stacks.push(stack);
+    let order = together::branch_order(&report, &[9, 3, 1, 7, 5]);
+    assert_eq!(order, [1, 5, 7, 3, 9]);
+}
+
 /// The report of every open pull request, with each of `landing` landing
 /// on its branch.
 #[test]

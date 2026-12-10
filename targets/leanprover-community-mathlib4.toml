@@ -155,7 +155,7 @@ labels = ["t-topology"]
 
 # Effective size: lines changed, each weighted by the class of its file. A
 # file in no class is source and weighs 1. The weights, and review's 400
-# effective lines an hour, are Candle's first guesses, for M7 to calibrate.
+# effective lines an hour, are Candle's first guesses, for M8 to calibrate.
 [size]
 lines_per_hour = 400
 one_review = 400

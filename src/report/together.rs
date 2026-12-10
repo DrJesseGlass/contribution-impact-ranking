@@ -18,6 +18,42 @@ pub fn together_text(plans: &[Plan], report: &Report) -> String {
     ascii(&out)
 }
 
+/// The message of the commit that merges `number` into a branch made from
+/// a plan: its number and title, in ASCII. Nothing in it moves with the
+/// backlog, as a place or a score does, so the same set makes the same
+/// branch. Nor does it name an issue or pull request as GitHub links one,
+/// by a link or `#` and its number: pushed to a fork, a commit that does
+/// shows on that issue's timeline, again each time the branch is made
+/// anew.
+pub fn merge_message(report: &Report, number: u64) -> String {
+    match report.change(number) {
+        Some(change) => format!(
+            "Merge pull request {number}: {}\n",
+            unlinked(&ascii(&change.title))
+        ),
+        None => format!("Merge pull request {number}\n"),
+    }
+}
+
+/// `text` without what GitHub takes for a link to an issue or pull
+/// request: `#` before a number, as in `#12` or `owner/name#12`, is
+/// `number `, `GH-12` is `GH 12`, and a link loses its `http://` or
+/// `https://`.
+fn unlinked(text: &str) -> String {
+    let text = text.replace("https://", "").replace("http://", "");
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let digit = chars.peek().is_some_and(char::is_ascii_digit);
+        match c {
+            '#' if digit => out.push_str("number "),
+            '-' if digit && out.ends_with("GH") => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn describe_plan(out: &mut String, plan: &Plan, report: &Report) {
     let mut line = |indent: usize, text: &str| {
         out.push_str(&" ".repeat(indent));

@@ -187,6 +187,51 @@ const OWNED: &str = "contribution-impact-ranking.owned";
 /// How many refspecs go in one `git fetch`.
 const FETCH_BATCH: usize = 100;
 
+/// Who makes the commits of a branch the tool makes (see
+/// [`WorkClone::make_branch`]): their author and committer, and what sets
+/// the branch, as its reflog says.
+pub const MADE_BY: &str = "contribution-impact-ranking";
+const MADE_BY_EMAIL: &str = "contribution-impact-ranking@localhost";
+
+/// The work clone's ref for a branch it makes while the clone fetches it,
+/// removed then (see [`WorkClone::make_branch`]).
+const MAKING: &str = "refs/together/making";
+
+/// Whether [`WorkClone::make_branch`] may make the branch `name` of the
+/// clone at `clone`, and the branch's last commit if it has one. It may
+/// if git takes the name as it is, and if the branch, if any, was last set
+/// by the tool, to where it still is, as the branch's reflog says: so not
+/// one someone made, even from the tool's, nor one they moved since.
+pub fn branch_to_make(clone: &Path, name: &str) -> Result<Option<String>> {
+    // As it is: git takes `@{-1}` for the branch checked out before.
+    let named = run(clone, &["check-ref-format", "--branch", name])?;
+    if !named.status.success() || named.stdout.trim_ascii() != name.as_bytes() {
+        bail!("{name} is not a branch name git takes");
+    }
+    let branch = format!("refs/heads/{name}");
+    let tip = run(clone, &["rev-parse", "--verify", "--quiet", &branch])?;
+    if !tip.status.success() {
+        return Ok(None);
+    }
+    let tip = String::from_utf8(tip.stdout)?.trim().to_string();
+    let last = git(
+        clone,
+        &[
+            PINNED,
+            &["reflog", "show", "-1", "--format=%H %gs", &branch],
+        ]
+        .concat(),
+    )?;
+    if !String::from_utf8_lossy(&last).starts_with(&format!("{tip} {MADE_BY}: ")) {
+        bail!(
+            "{} has a branch {name} that this tool didn't set last, or that moved since, \
+             so it isn't replaced; delete it or choose another name",
+            clone.display()
+        );
+    }
+    Ok(Some(tip))
+}
+
 impl WorkClone {
     /// Opens the work clone at `path`, creating it if needed, borrows
     /// `source`'s objects and copies in its refs. Its own refs that reach
@@ -831,6 +876,97 @@ impl WorkClone {
             alternate,
             objects,
         })
+    }
+
+    /// Makes the branch `name` in the clone at `clone`: `rev` with each of
+    /// `merges`, a head and its commit's message, merged into it in turn,
+    /// as a merge commit of the branch so far and the head, so that one
+    /// stacked on another merges from it. The commits are the tool's
+    /// ([`MADE_BY`]), each dated as the later of its parents, so the same
+    /// merges make the same branch. A branch of that name is replaced only
+    /// as [`branch_to_make`] says, so never one someone works on; and git
+    /// won't replace the one checked out, unless it is already there. The
+    /// branch's last commit.
+    pub fn make_branch(
+        &self,
+        clone: &Path,
+        name: &str,
+        rev: &str,
+        merges: &[(String, String)],
+    ) -> Result<String> {
+        let tip = branch_to_make(clone, name)?;
+        let mut at = rev.to_string();
+        for (head, message) in merges {
+            // git in the work clone, writing its objects there, and
+            // committing as the tool at `date`, in UTF-8 whatever the
+            // config says, which would otherwise name its encoding.
+            let merged = |args: &[&str], date: &str| -> Result<String> {
+                let mut all: Vec<&str> = PINNED.to_vec();
+                all.extend_from_slice(&["-c", "i18n.commitEncoding=UTF-8"]);
+                all.extend_from_slice(args);
+                let mut git = command(&self.path);
+                git.args(&all);
+                for (who, value) in [("NAME", MADE_BY), ("EMAIL", MADE_BY_EMAIL), ("DATE", date)] {
+                    git.env(format!("GIT_AUTHOR_{who}"), value);
+                    git.env(format!("GIT_COMMITTER_{who}"), value);
+                }
+                let out = git
+                    .output()
+                    .context("failed to run git; is it installed and on PATH?")?;
+                if !out.status.success() {
+                    bail!(
+                        "git {} failed in {}{}",
+                        args.join(" "),
+                        self.path.display(),
+                        detail(&out.stderr)
+                    );
+                }
+                Ok(String::from_utf8(out.stdout)?.trim().to_string())
+            };
+            let dates = git(
+                &self.path,
+                &[PINNED, &["show", "-s", "--format=%ct", &at, head]].concat(),
+            )?;
+            let date = (String::from_utf8_lossy(&dates).lines())
+                .filter_map(|line| line.trim().parse::<i64>().ok())
+                .max()
+                .unwrap_or(0);
+            let date = format!("@{date} +0000");
+            // Clean, as the plan's merges were, so just the tree; or it
+            // says so.
+            let tree = merged(&["merge-tree", "--write-tree", &at, head], &date)
+                .with_context(|| format!("merging {head} into the branch"))?;
+            let commit = ["commit-tree", &tree, "-p", &at, "-p", head, "-m", message];
+            at = merged(&commit, &date)?;
+        }
+        // Already there: nothing to set, even on the branch checked out.
+        if tip.as_deref() == Some(at.as_str()) {
+            return Ok(at);
+        }
+        // The clone fetches it, as the tool for its reflog, from a ref the
+        // work clone has only meanwhile: once fetched, the clone keeps it.
+        let path = self.path.canonicalize()?;
+        let path = path
+            .to_str()
+            .context("the work clone's path is not UTF-8")?;
+        git(&self.path, &["update-ref", MAKING, &at])?;
+        let fetched = command(clone)
+            .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+            .arg(path)
+            .arg(format!("+{MAKING}:refs/heads/{name}"))
+            .env("GIT_REFLOG_ACTION", MADE_BY)
+            .output()
+            .context("failed to run git; is it installed and on PATH?");
+        git(&self.path, &["update-ref", "-d", MAKING])?;
+        let fetched = fetched?;
+        if !fetched.status.success() {
+            bail!(
+                "git fetch of the branch {name} failed in {}{}",
+                clone.display(),
+                detail(&fetched.stderr)
+            );
+        }
+        Ok(at)
     }
 
     /// Commits in `range`, oldest first, with line counts. Merges have no
@@ -2590,6 +2726,136 @@ end Nat
         assert!(!new.unparsed);
         assert_eq!(new.items, set(&["moved"]));
         assert!(new.added_items.is_empty());
+    }
+
+    #[test]
+    fn a_branch_is_the_revision_with_each_head_merged_in_turn() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let lines = |edits: &[usize]| -> String {
+            (1..=10)
+                .map(|n| match edits.contains(&n) {
+                    true => format!("{n} edited\n"),
+                    false => format!("{n}\n"),
+                })
+                .collect()
+        };
+        write(&root, "a.txt", &lines(&[]));
+        let main = commit(&root, "base");
+        // #1 edits line 2, #2 is stacked on it and edits line 5, and #3
+        // edits line 9, committed later than the rest.
+        git(&root, &["checkout", "-q", "-b", "one", &main]);
+        write(&root, "a.txt", &lines(&[2]));
+        let one = commit(&root, "one");
+        git(&root, &["checkout", "-q", "-b", "two"]);
+        write(&root, "a.txt", &lines(&[2, 5]));
+        let two = commit(&root, "two");
+        git(&root, &["checkout", "-q", "-b", "three", &main]);
+        write(&root, "a.txt", &lines(&[9]));
+        git(&root, &["add", "-A"]);
+        let later = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(["commit", "-q", "--no-verify", "-m", "three"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_COMMITTER_DATE", "@2000000000 +0000")
+            .status()
+            .unwrap();
+        assert!(later.success());
+        let three = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "-q", "main"]);
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        // A config that would name another encoding in each commit.
+        let config = ["config", "i18n.commitEncoding", "ISO-8859-1"];
+        git(&dir.path().join("work.git"), &config);
+        let merges: Vec<(String, String)> = [(&one, 1), (&two, 2), (&three, 3)]
+            .iter()
+            .map(|(head, n)| (head.to_string(), format!("Merge #{n}\n\nWhy.\n")))
+            .collect();
+        let tip = work.make_branch(&root, "next", &main, &merges).unwrap();
+        assert_eq!(git(&root, &["rev-parse", "next"]), tip);
+        let object = git(&root, &["cat-file", "commit", "next"]);
+        assert!(!object.contains("\nencoding "), "{object}");
+        // Back from its last commit, each merges a head into the one
+        // before, as the tool, dated as the later of the two.
+        let log = git(
+            &root,
+            &["log", "--first-parent", "--format=%P %an %ct %s", "next"],
+        );
+        let log: Vec<Vec<&str>> = log.lines().map(|l| l.split(' ').collect()).collect();
+        let at = |n: usize| git(&root, &["rev-parse", &format!("next~{n}")]);
+        let date = |commit: &str| git(&root, &["show", "-s", "--format=%ct", commit]);
+        assert_eq!(log.len(), 4);
+        for (n, (head, message)) in [(&three, "#3"), (&two, "#2"), (&one, "#1")]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(log[n][..2], [at(n + 1).as_str(), head.as_str()]);
+            assert_eq!(log[n][2], MADE_BY);
+            assert_eq!(log[n][4..], ["Merge", message]);
+        }
+        assert_eq!(at(3), main);
+        assert_eq!(log[0][3], "2000000000");
+        assert_eq!(log[1][3], date(&two).max(date(&at(2))));
+        assert_eq!(git(&root, &["show", "-s", "--format=%b", "next"]), "Why.");
+        assert_eq!(
+            git(&root, &["show", "next:a.txt"]),
+            lines(&[2, 5, 9]).trim()
+        );
+        // Made again, it is the same; from fewer, it is replaced.
+        assert_eq!(
+            work.make_branch(&root, "next", &main, &merges).unwrap(),
+            tip
+        );
+        let fewer = work
+            .make_branch(&root, "next", &main, &merges[..1])
+            .unwrap();
+        assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
+        assert_eq!(git(&root, &["rev-parse", "next^2"]), one);
+        // Not a branch someone made, even from the tool's.
+        git(&root, &["branch", "mine", "next"]);
+        for (name, at) in [("two", &two), ("mine", &fewer)] {
+            let error = work.make_branch(&root, name, &main, &merges).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("didn't set last"),
+                "{error:#}"
+            );
+            assert_eq!(git(&root, &["rev-parse", name]), *at);
+        }
+        // Checked out, it is made again only as it is.
+        git(&root, &["checkout", "-q", "next"]);
+        let again = work.make_branch(&root, "next", &main, &merges[..1]);
+        assert_eq!(again.unwrap(), fewer);
+        assert!(work.make_branch(&root, "next", &main, &merges).is_err());
+        assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
+        // Nor one moved since the tool set it, by a commit that names it.
+        write(&root, "b.txt", "b\n");
+        commit(&root, "contribution-impact-ranking: mine");
+        git(&root, &["checkout", "-q", "main"]);
+        let error = work.make_branch(&root, "next", &main, &merges).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("didn't set last"),
+            "{error:#}"
+        );
+        // Nor a name git doesn't take, or takes for another.
+        for name in ["a..b", "@{-1}", ""] {
+            let error = work.make_branch(&root, name, &main, &merges).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a branch name"),
+                "{error:#}"
+            );
+        }
+        // The work clone keeps nothing of them.
+        let refs = git(
+            &dir.path().join("work.git"),
+            &["for-each-ref", "refs/together"],
+        );
+        assert_eq!(refs, "");
     }
 
     #[test]
