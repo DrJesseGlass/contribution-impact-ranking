@@ -12,6 +12,7 @@ pub mod github;
 pub mod history;
 pub mod items;
 pub mod leangraph;
+pub mod leanitems;
 pub mod local;
 pub mod manifest;
 pub mod model;

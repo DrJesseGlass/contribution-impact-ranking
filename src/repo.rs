@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::items;
+use crate::leanitems;
 use crate::manifest::{self, Bump};
 use crate::model::{ChangedFile, FileStatus};
 
@@ -904,8 +905,9 @@ impl WorkClone {
     }
 
     /// Reads the diff into `files`: for each file, a fingerprint of its
-    /// change; for each Rust file, also the items it changes and adds, and
-    /// the cfg predicates its changed lines name.
+    /// change; for each Rust or Lean file, also the items it changes and
+    /// adds; and for each Rust file, the cfg predicates its changed lines
+    /// name.
     fn read_patch(&self, base: &str, head: &str, files: &mut [FileFacts]) -> Result<()> {
         let out = self.git(&[
             "diff",
@@ -965,38 +967,45 @@ impl WorkClone {
             }
         }
 
-        // Both sides of each changed Rust file, from one git call. A path
-        // that holds a newline can't be asked for, and one decoded lossily
-        // isn't the real path, so those files are left unparsed.
-        let mut rust: Vec<usize> = Vec::new();
+        // Both sides of each changed Rust or Lean file, from one git call. A
+        // path that holds a newline can't be asked for, and one decoded
+        // lossily isn't the real path, so those files are left unparsed.
+        // Both sides are read in the language of the path the file has now:
+        // a rename from `build.rs.in` to `build.rs` is of Rust.
+        let mut code: Vec<(usize, Parser)> = Vec::new();
         for (i, file) in files.iter_mut().enumerate() {
-            if !file.path.ends_with(".rs") || changed[i].is_empty() {
+            let Some(parser) = items_of(&file.path) else {
+                continue;
+            };
+            if changed[i].is_empty() {
                 continue;
             }
             // From the diff alone, so a file that doesn't parse keeps them.
-            for line in &changed[i] {
-                file.cfgs.extend(cfg_predicates(&line.text));
+            if file.path.ends_with(".rs") {
+                for line in &changed[i] {
+                    file.cfgs.extend(cfg_predicates(&line.text));
+                }
             }
             let readable = |path: &str| !path.contains(['\n', '\u{fffd}']);
             if readable(&file.path) && file.old_path.as_deref().is_none_or(readable) {
-                rust.push(i);
+                code.push((i, parser));
             } else {
                 file.unparsed = true;
             }
         }
-        let specs: Vec<String> = rust
+        let specs: Vec<String> = code
             .iter()
-            .flat_map(|&i| {
+            .flat_map(|&(i, _)| {
                 let file = &files[i];
                 let before = file.old_path.as_ref().unwrap_or(&file.path);
                 [format!("{base}:{before}"), format!("{head}:{}", file.path)]
             })
             .collect();
         let blobs = self.blobs(&specs)?;
-        for (n, &i) in rust.iter().enumerate() {
+        for (n, &(i, parser)) in code.iter().enumerate() {
             let parse = |blob: &Option<Vec<u8>>| match blob {
                 None => Some(Vec::new()),
-                Some(bytes) => items::items(&String::from_utf8_lossy(bytes)),
+                Some(bytes) => parser(&String::from_utf8_lossy(bytes)),
             };
             let (Some(before), Some(after)) = (parse(&blobs[2 * n]), parse(&blobs[2 * n + 1]))
             else {
@@ -1144,7 +1153,23 @@ impl WorkClone {
 
 /// The format of [`Facts`] and how they are read. Bump it when either
 /// changes, so cached facts are read again.
-pub const FACTS_VERSION: i64 = 9;
+pub const FACTS_VERSION: i64 = 10;
+
+/// What finds a source file's items, or `None` if it doesn't parse.
+type Parser = fn(&str) -> Option<Vec<items::ItemSpan>>;
+
+/// How the items of a file at `path` are found: a Rust file's by parsing
+/// it, which may fail, and a Lean file's declarations by where their
+/// commands start, which can't.
+fn items_of(path: &str) -> Option<Parser> {
+    if path.ends_with(".rs") {
+        Some(items::items)
+    } else if path.ends_with(".lean") {
+        Some(|source| Some(leanitems::items(source)))
+    } else {
+        None
+    }
+}
 
 /// Every path in a commit's tree, files and directories, with what
 /// `git ls-tree` says of it: `<mode> <type> <object>`.
@@ -1508,14 +1533,15 @@ pub struct FileFacts {
     pub path: String,
     /// Where a renamed file came from.
     pub old_path: Option<String>,
-    /// Rust only: the items (see [`items`]) whose lines the diff adds or
-    /// removes.
+    /// Rust and Lean: the items (see [`items`] and [`leanitems`]) whose
+    /// lines the diff adds or removes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub items: BTreeSet<String>,
-    /// Rust only: of `items`, those the base version lacks.
+    /// Rust and Lean: of `items`, those the base version lacks.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub added_items: BTreeSet<String>,
-    /// Rust only: one side doesn't parse, so `items` is empty.
+    /// Rust and Lean: one side doesn't parse, or its path can't be asked
+    /// for, so `items` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unparsed: bool,
     /// Rust only: cfg predicates on added or removed lines, outside
@@ -2514,6 +2540,56 @@ pub fn gone() {}
         );
         assert_eq!(file.added_items, set(&["<Softmax as CustomOp1>::bwd"]));
         assert!(!file.unparsed && file.change.is_some());
+    }
+
+    #[test]
+    fn a_lean_files_declarations_are_read_from_both_sides_of_the_diff() {
+        use testing::{commit, git, write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let before = "import Mathlib.Order.Basic
+
+namespace Nat
+
+/-- Kept. -/
+theorem kept : 1 = 1 := rfl
+
+theorem edited : 2 = 2 := by
+  rfl
+
+theorem gone : 3 = 3 := rfl
+
+end Nat
+";
+        write(&root, "Mathlib/Foo.lean", before);
+        // Renamed, a file is read on both sides as its new path's language.
+        let old = "def moved : Nat := 0\ndef stays : Nat := 1\n";
+        write(&root, "Mathlib/Old.txt", old);
+        let main = commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "pr"]);
+        let after = before.replace("  rfl\n", "  simp\n").replace(
+            "theorem gone : 3 = 3 := rfl\n",
+            "lemma added : 4 = 4 := rfl\n",
+        );
+        write(&root, "Mathlib/Foo.lean", &after);
+        std::fs::remove_file(root.join("Mathlib/Old.txt")).unwrap();
+        write(&root, "Mathlib/New.lean", &old.replace(":= 0", ":= 2"));
+        let head = commit(&root, "edit");
+        let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
+        let facts = work.facts(1, &head, &main).unwrap().unwrap();
+        let file = |path: &str| facts.files.iter().find(|f| f.path == path).unwrap();
+        let set = |items: &[&str]| items.iter().map(|i| i.to_string()).collect::<BTreeSet<_>>();
+        let foo = file("Mathlib/Foo.lean");
+        assert_eq!(foo.items, set(&["Nat.added", "Nat.edited", "Nat.gone"]));
+        assert_eq!(foo.added_items, set(&["Nat.added"]));
+        assert!(!foo.unparsed && foo.cfgs.is_empty());
+        let new = file("Mathlib/New.lean");
+        assert_eq!(new.old_path.as_deref(), Some("Mathlib/Old.txt"));
+        assert!(!new.unparsed);
+        assert_eq!(new.items, set(&["moved"]));
+        assert!(new.added_items.is_empty());
     }
 
     #[test]

@@ -2464,8 +2464,12 @@ fn glossary(out: &mut String, report: &Report) {
                 "Stacks hold other pull requests' commits{}. Duplicates look like the same work, \
                  by the evidence each pair gives; a cluster of duplicates is joined pair by pair, \
                  so two of its members may only be alike through a third. Overlaps change the \
-                 same functions or types, so merging one may make the other conflict.",
-                declared(&report.rules.declared)
+                 same {}, so merging one may make the other conflict.",
+                declared(&report.rules.declared),
+                match report.graph.language {
+                    Language::Rust => "functions or types",
+                    Language::Lean => "declarations",
+                }
             ),
         ),
     ];
