@@ -16,7 +16,9 @@
 //! and close them, unless it starts with `_root_`. One without a name, an
 //! anonymous `instance`, an `example`, is named by its header, the words
 //! from its keyword to `:=`, `where` or `|`: `Nat.instance : Inhabited
-//! Foo`. A declaration spans its doc comment, attributes and modifiers,
+//! Foo`. Declarations of one name in a file, as examples of one statement
+//! are, are told apart by their order: the second is `name (2)`. A
+//! declaration spans its doc comment, attributes and modifiers,
 //! and its lines up to the last with code before the next command, so the
 //! blank lines and comments between declarations belong to none. A command
 //! that ends with `in`, as `open Foo in` and `set_option x 1 in` do, is the
@@ -24,6 +26,8 @@
 //!
 //! Other commands (`namespace`, `open`, `variable`, `attribute`, notation
 //! and macros) are not items, and their lines belong to none.
+
+use std::collections::HashMap;
 
 use crate::items::ItemSpan;
 
@@ -159,7 +163,7 @@ pub fn items(source: &str) -> Vec<ItemSpan> {
         let i = starts[at];
         // A command's doc comment, attributes and modifiers may each start
         // a line: they are one command with its keyword.
-        let command = read(source, tokens, i);
+        let command = read(tokens, i);
         while at < starts.len() && starts[at] < command.next {
             at += 1;
         }
@@ -188,6 +192,16 @@ pub fn items(source: &str) -> Vec<ItemSpan> {
                     prefix = Some(first_line);
                 }
             }
+        }
+    }
+    // Declarations of one name, as examples of one statement are, are told
+    // apart by their order: the second is `name (2)`.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for span in &mut out {
+        let count = seen.entry(span.path.clone()).or_default();
+        *count += 1;
+        if *count > 1 {
+            span.path = format!("{} ({count})", span.path);
         }
     }
     out
@@ -249,7 +263,7 @@ enum Kind {
 
 /// The command starting at `tokens[i]`: its doc comment, attributes and
 /// modifiers, then its keyword and what follows it.
-fn read(source: &str, tokens: &[Token], i: usize) -> Command {
+fn read(tokens: &[Token], i: usize) -> Command {
     let mut j = i;
     if tokens[j].doc {
         j += 1;
@@ -293,9 +307,9 @@ fn read(source: &str, tokens: &[Token], i: usize) -> Command {
             next: j + 1,
         },
         "class" if matches!(word(j + 1), Some("inductive" | "abbrev")) => {
-            declaration(source, tokens, j + 1)
+            declaration(tokens, j + 1)
         }
-        text if DECLARATIONS.contains(&text) => declaration(source, tokens, j),
+        text if DECLARATIONS.contains(&text) => declaration(tokens, j),
         _ => Command {
             kind: Kind::Other,
             next: j + 1,
@@ -305,7 +319,7 @@ fn read(source: &str, tokens: &[Token], i: usize) -> Command {
 
 /// The declaration whose keyword is `tokens[j]`, by its name, or by its
 /// header if it has none.
-fn declaration(source: &str, tokens: &[Token], j: usize) -> Command {
+fn declaration(tokens: &[Token], j: usize) -> Command {
     let example = tokens[j].text == "example";
     let mut k = j + 1;
     // An instance's priority comes before its name.
@@ -322,11 +336,20 @@ fn declaration(source: &str, tokens: &[Token], j: usize) -> Command {
             next: k,
         },
         _ => {
-            let from = tokens[j].at;
-            let to = header_end(tokens, k);
-            let header: Vec<&str> = source[from..to].split_whitespace().collect();
+            // Its tokens, apart where the source parts them, so that a
+            // comment in it is no part of its name; and as a string may hold
+            // a line break, with its spaces collapsed.
+            let header = &tokens[j..header_end(tokens, k)];
+            let mut name = String::new();
+            for (n, token) in header.iter().enumerate() {
+                if n > 0 && token.at > header[n - 1].end {
+                    name.push(' ');
+                }
+                name.push_str(token.text);
+            }
+            let words: Vec<&str> = name.split_whitespace().collect();
             Command {
-                kind: Kind::Declaration(header.join(" ")),
+                kind: Kind::Declaration(words.join(" ")),
                 next: k,
             }
         }
@@ -338,26 +361,24 @@ fn is_stop(token: &Token) -> bool {
     token.text == ":=" || (token.word && matches!(token.text, "where" | "|"))
 }
 
-/// Where the header of a declaration without a name ends: at `:=`,
-/// `where` or `|` outside brackets, or if none follows, at the end of the
-/// last token before the next line that starts at its first column.
+/// The token a declaration's header without a name ends before: `:=`,
+/// `where` or `|` outside brackets, or if none follows, the next that
+/// starts a line at its first column.
 fn header_end(tokens: &[Token], from: usize) -> usize {
     let mut depth = 0usize;
-    let mut last = tokens.get(from.saturating_sub(1)).map_or(0, |t| t.end);
-    for token in &tokens[from.min(tokens.len())..] {
+    for (k, token) in tokens.iter().enumerate().skip(from) {
         if token.first {
-            break;
+            return k;
         }
         if token.open {
             depth += 1;
         } else if token.close {
             depth = depth.saturating_sub(1);
         } else if depth == 0 && is_stop(token) {
-            return token.at;
+            return k;
         }
-        last = token.end;
     }
-    last
+    tokens.len()
 }
 
 /// The token after the bracket that closes the one `tokens[i]` opens.
@@ -467,7 +488,15 @@ fn lex(source: &str) -> Lexed<'_> {
             continue;
         }
         let len = if c == '"' {
-            string_len(rest)
+            // Right after `r` or `r#`, a raw string, as `r#"a "b" c"#`.
+            let raw = (tokens.last())
+                .filter(|t| t.word && t.end == at)
+                .and_then(|t| t.text.strip_prefix('r'))
+                .filter(|hashes| hashes.bytes().all(|b| b == b'#'));
+            match raw {
+                Some(hashes) => raw_string_len(rest, hashes.len()),
+                None => string_len(rest),
+            }
         } else if let Some(len) = char_len(rest) {
             len
         } else if rest.starts_with(":=") || rest.starts_with("@[") {
@@ -530,6 +559,16 @@ fn string_len(text: &str) -> usize {
         }
     }
     text.len()
+}
+
+/// The length of the raw string `text` starts with after its `r` and
+/// `hashes` of `#`: up to a quote and as many, with no escapes, or to the
+/// end of `text` if it doesn't end.
+fn raw_string_len(text: &str, hashes: usize) -> usize {
+    let close = format!("\"{}", "#".repeat(hashes));
+    text[1..]
+        .find(&close)
+        .map_or(text.len(), |at| 1 + at + close.len())
 }
 
 /// The length of the character literal `text` starts with, `'a'` or
@@ -694,6 +733,12 @@ example n : n + 0 = n := rfl
 example : f (n := 1) = 1 := rfl
 example : True
 alias \u{27e8}mp, mpr\u{27e9} := foo_iff
+instance : Foo -- generalize
+    Bar := sorry
+instance : Foo /- why -/ Bar := sorry
+example : 1 + 1 = 2 := by decide
+example : \"a
+  b\".length = 3 := rfl
 end Foo
 ";
         assert_eq!(
@@ -708,6 +753,12 @@ end Foo
                 // Unfinished, as a draft may be, it ends at the next command.
                 "Foo.example : True",
                 "Foo.alias \u{27e8}mp, mpr\u{27e9}",
+                // Comments are no part of a header, and the same header
+                // again is told apart by its order.
+                "Foo.instance : Foo Bar",
+                "Foo.instance : Foo Bar (2)",
+                "Foo.example : 1 + 1 = 2 (2)",
+                "Foo.example : \"a b\".length = 3",
             ]
         );
     }
@@ -774,6 +825,9 @@ theorem in_z : True -/
 /- outer /- inner -/
 theorem nested : True -/
 def k := a-- \"
+def raw := r\"C:\\\"
+def raw2 := r#\"a\"b\"#
+def re := re!\"a\\\"b\"
 theorem after : True := trivial
 ";
         assert_eq!(
@@ -790,7 +844,10 @@ theorem after : True := trivial
                 ("e".to_string(), 11, 12),
                 ("z".to_string(), 13, 13),
                 ("k".to_string(), 17, 17),
-                ("after".to_string(), 18, 18),
+                ("raw".to_string(), 18, 18),
+                ("raw2".to_string(), 19, 19),
+                ("re".to_string(), 20, 20),
+                ("after".to_string(), 21, 21),
             ]
         );
     }

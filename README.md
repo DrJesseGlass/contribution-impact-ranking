@@ -146,7 +146,7 @@ now: 782 of Mathlib's 2,988 open pull requests; and a description's
 full name, found by where Lean's commands start, so two pull requests that
 change the same declaration overlap, and two that add the same one look
 like the same work, as Rust's items do: of Mathlib's open pull requests,
-10,476 pairs overlap, where none did before.
+10,473 pairs overlap, where none did before.
 
 ## Documents
 
