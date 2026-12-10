@@ -18,6 +18,23 @@ pub fn together_text(plans: &[Plan], report: &Report) -> String {
     ascii(&out)
 }
 
+/// The message of the commit that merges `number` into a branch made from
+/// a plan: its title, its link, and its place in the review order, in
+/// ASCII.
+pub fn merge_message(report: &Report, number: u64) -> String {
+    let Some(change) = report.change(number) else {
+        return format!("Merge #{number}\n");
+    };
+    ascii(&format!(
+        "Merge #{number}: {}\n\n{}\n{} lane, place {}, score {:.2}.\n",
+        change.title,
+        change.url,
+        capitalized(change.lane.name()),
+        change.rank,
+        change.score
+    ))
+}
+
 fn describe_plan(out: &mut String, plan: &Plan, report: &Report) {
     let mut line = |indent: usize, text: &str| {
         out.push_str(&" ".repeat(indent));

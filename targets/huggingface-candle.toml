@@ -476,7 +476,7 @@ cfg = ['feature = "wgpu*"']
 
 # Effective size (M1 step 6): lines changed, each weighted by the class of
 # its file. A file in no class is source and weighs 1; a file in several
-# takes the lowest weight. The weights are first guesses, for M7 to
+# takes the lowest weight. The weights are first guesses, for M8 to
 # calibrate against review history.
 [size]
 # Effective lines a reviewer reads in an hour, for the estimated review

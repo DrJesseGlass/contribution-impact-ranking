@@ -3294,6 +3294,31 @@ fn together_says_a_plan_in_text_and_json() {
     assert_eq!(json["rebase"][0]["with"][0]["number"], 3823);
 }
 
+#[test]
+fn a_branch_s_merge_commit_names_its_pull_request_and_place() {
+    let mut report = report();
+    let change = report
+        .changes
+        .iter_mut()
+        .find(|c| c.number == 3823)
+        .unwrap();
+    change.title = "Fuse the backward pass \u{2014} faster".into();
+    let change = report.change(3823).unwrap();
+    let lane = change.lane.name();
+    assert_eq!(
+        report::merge_message(&report, 3823),
+        format!(
+            "Merge #3823: Fuse the backward pass - faster\n\n{}\n{}{} lane, place {}, score {:.2}.\n",
+            change.url,
+            lane[..1].to_uppercase(),
+            &lane[1..],
+            change.rank,
+            change.score
+        )
+    );
+    assert_eq!(report::merge_message(&report, 1), "Merge #1\n");
+}
+
 /// The report of every open pull request, with each of `landing` landing
 /// on its branch.
 #[test]

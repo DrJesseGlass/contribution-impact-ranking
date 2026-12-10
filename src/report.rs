@@ -38,7 +38,7 @@ pub use csv::csv;
 pub use html::html;
 pub use related::related_text;
 pub use text::text;
-pub use together::together_text;
+pub use together::{merge_message, together_text};
 
 #[derive(Debug, Serialize)]
 pub struct Report {
