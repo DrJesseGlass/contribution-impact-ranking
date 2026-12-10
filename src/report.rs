@@ -517,6 +517,17 @@ impl Report {
             .collect();
         stacks.sort_by_key(|stack| at[&stack.number]);
         let series = workgraph::series(&stacks);
+        // A change and one it is stacked on, declared or by commits, don't
+        // conflict or overlap: merging the base first settles what they
+        // share, as conflicts already take for a stack by commits.
+        let stacked = workgraph::stacked_pairs(&stacks);
+        let conflicts = Conflicts {
+            with_rev: gathered.conflicts.with_rev.clone(),
+            pairs: (gathered.conflicts.pairs.iter())
+                .filter(|conflict| !stacked.contains(&conflict.pair))
+                .cloned()
+                .collect(),
+        };
         let works: Vec<Work> = gathered
             .facts
             .iter()
@@ -533,7 +544,9 @@ impl Report {
         // An overlap is of two changes alone, so those across branches
         // are left out; duplicates are found on each branch by itself.
         let mut overlaps = workgraph::overlaps(&gathered.facts);
-        overlaps.retain(|overlap| branch(overlap.pair.0) == branch(overlap.pair.1));
+        overlaps.retain(|overlap| {
+            branch(overlap.pair.0) == branch(overlap.pair.1) && !stacked.contains(&overlap.pair)
+        });
         let duplicates = workgraph::duplicates_by(&works, branch);
         let clusters = workgraph::clusters(&duplicates);
 
@@ -691,12 +704,11 @@ impl Report {
                 score: 0.0,
                 branch: gathered.branch(item.number).map(String::from),
                 conflicts: {
-                    let mut others: Vec<u64> =
-                        gathered.conflicts.of(item.number).map(|(o, _)| o).collect();
+                    let mut others: Vec<u64> = conflicts.of(item.number).map(|(o, _)| o).collect();
                     others.sort_unstable();
                     others
                 },
-                conflicts_with_rev: gathered.conflicts.with_rev.contains(&item.number),
+                conflicts_with_rev: conflicts.with_rev.contains(&item.number),
                 replaced: inputs
                     .repeats
                     .of(item.number)
@@ -841,7 +853,7 @@ impl Report {
             stacks,
             series,
             overlaps,
-            conflicts: gathered.conflicts.clone(),
+            conflicts,
             repeats: {
                 let open: Vec<&Facts> = gathered
                     .facts

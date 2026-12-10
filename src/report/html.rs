@@ -54,6 +54,11 @@ fn purpose(lane: Lane) -> &'static str {
 
 /// What makes a pull request wait, as a sentence after the others on lanes,
 /// or nothing when nothing does.
+/// Whether the page shows a waiting lane, apart from the three by risk.
+fn waits_apart(report: &Report) -> bool {
+    report.lanes_shown().contains(&Lane::Waiting)
+}
+
 fn waiting_rule(report: &Report) -> String {
     describe_waiting(&report.rules.waiting).map_or_else(String::new, |rule| {
         format!(
@@ -140,10 +145,15 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
     let _ = writeln!(
         out,
         "<section id=\"review\" class=\"tab\">\n<h2>Review order</h2>\n<p class=\"intro\">Three \
-         queues, each reviewed from the top. Risk decides the lane; within a lane, pull requests \
+         queues, each reviewed from the top{}. Risk decides the lane; within a lane, pull requests \
          go by a score that votes, conflicts with other pull requests and copies of repeated code \
          replaced raise, and review time lowers, and a pull request comes after the ones it is \
          stacked on.{}</p>\n<div id=\"lanes\"></div>",
+        if waits_apart(report) {
+            ", and a waiting lane apart"
+        } else {
+            ""
+        },
         waiting_rule(report)
     );
     for lane in report.lanes_shown() {
@@ -353,7 +363,7 @@ fn todo(out: &mut String, report: &Report) {
     let _ = writeln!(
         out,
         "<div class=\"todo\">\n<h3>What to do</h3>\n<p class=\"intro\">{} pull requests are \
-         open. Each is in one of three <a href=\"#term-lane\">lanes</a> by the risk of merging \
+         open. Each{} is in one of three <a href=\"#term-lane\">lanes</a> by the risk of merging \
          it, and each lane is a queue to review from the top. The <b>fast</b> lane holds low-risk \
          changes, to review in batches, several at a sitting; the <b>careful</b> lane holds \
          high-risk ones, which change <a href=\"#term-tier\">careful files</a> or edit many \
@@ -368,9 +378,17 @@ fn todo(out: &mut String, report: &Report) {
          <a href=\"#glossary\">How to read this report</a>, after these lists.</p>\n\
          <div class=\"todo-lists\">\n<div>\n<h4>Review next</h4>",
         report.changes.len(),
+        if waits_apart(report) {
+            " one ready for review"
+        } else {
+            ""
+        },
         kinds(report, "or"),
         report.lines_per_hour,
-        match report.lanes.get(&Lane::Waiting).map_or(0, Vec::len) {
+        match (report.changes.iter())
+            .filter(|c| c.lane == Lane::Waiting)
+            .count()
+        {
             0 => waiting_rule(report),
             n => format!(
                 "{} Of the open pull requests, {n} wait, and the lanes below hold the rest.",

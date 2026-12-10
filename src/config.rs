@@ -680,6 +680,13 @@ impl Config {
                     format!("stacks.phrases[{i}]"),
                     "has no letters or digits",
                 ));
+            } else if phrase.trim() != phrase {
+                // A line's spaces before the phrase are skipped, so one
+                // that starts with a space would never match.
+                problems.push(problem(
+                    format!("stacks.phrases[{i}]"),
+                    "starts or ends with a space",
+                ));
             }
         }
         let Rank {
@@ -1162,7 +1169,7 @@ mod tests {
             [lanes.waiting]
             labels = [\"WIP\", \" \"]
             [stacks]
-            phrases = [\"depends on\", \": \"]
+            phrases = [\"depends on\", \": \", \" built on\"]
             [rank]
             votes = -1
             conflicts = nan
@@ -1189,6 +1196,7 @@ mod tests {
                 "lanes.unbatched[0]",
                 "lanes.waiting.labels[1]",
                 "stacks.phrases[1]",
+                "stacks.phrases[2]",
                 "rank.votes",
                 "rank.conflicts",
                 "rank.replaced",

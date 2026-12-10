@@ -273,9 +273,6 @@ impl Finder {
     }
 }
 
-/// The lines of `text` with blank lines dropped and each paragraph's
-/// wrapped lines joined: a line continues the one before unless it starts
-/// a block, or follows a heading. Headings and list items stay lines.
 /// What follows `phrase` at the start of `text`, ignoring case. A word
 /// that goes on past it ("depends onto #12") has no reference right after.
 fn after_phrase<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
@@ -284,6 +281,9 @@ fn after_phrase<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
         .then(|| &text[phrase.len()..])
 }
 
+/// The lines of `text` with blank lines dropped and each paragraph's
+/// wrapped lines joined: a line continues the one before unless it starts
+/// a block, or follows a heading. Headings and list items stay lines.
 fn paragraphs(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut open = false;

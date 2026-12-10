@@ -623,7 +623,6 @@ pub(super) fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
     parts.join("; ")
 }
 
-/// The reasons a tier was set, each briefly.
 /// What makes a change wait, as `[lanes.waiting]` says: "a draft, or one
 /// labeled WIP or awaiting-author". None when nothing does.
 pub(super) fn describe_waiting(waiting: &Waiting) -> Option<String> {
@@ -637,6 +636,7 @@ pub(super) fn describe_waiting(waiting: &Waiting) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", or "))
 }
 
+/// The reasons a tier was set, each briefly.
 pub(super) fn describe_reasons(risk: &Risk) -> Vec<String> {
     let some = |paths: &[String]| match paths {
         [one] => format!("careful file {one}"),

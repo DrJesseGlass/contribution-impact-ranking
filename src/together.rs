@@ -359,7 +359,7 @@ fn choose(
     let place = |n: u64| {
         report
             .change(n)
-            .map_or((Lane::Careful, usize::MAX, n), |c| (c.lane, c.rank, n))
+            .map_or((Lane::Waiting, usize::MAX, n), |c| (c.lane, c.rank, n))
     };
     let merge = order(
         chosen.iter().map(|&i| candidates[i]).collect(),

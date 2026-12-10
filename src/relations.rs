@@ -192,7 +192,7 @@ impl Relations {
         let place = |n: u64| {
             report
                 .change(n)
-                .map_or((Lane::Careful, usize::MAX), |c| (c.lane, c.rank))
+                .map_or((Lane::Waiting, usize::MAX), |c| (c.lane, c.rank))
         };
         related.sort_by_key(|&(other, relations)| {
             let weight = relations.first().map_or(usize::MAX, Relation::weight);

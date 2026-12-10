@@ -2586,6 +2586,36 @@ fn kinds(relations: &[Relation]) -> Vec<String> {
 }
 
 #[test]
+fn a_related_change_the_report_doesnt_hold_comes_after_one_that_waits() {
+    let text = format!("{}\n[lanes.waiting]\nlabels = [\"WIP\"]\n", candle_config());
+    let (report, views) = built_editing(&[3668, 3664], &text, |items, _| {
+        for item in items
+            .iter_mut()
+            .filter(|item| [3664, 3236].contains(&item.number))
+        {
+            item.labels.push("WIP".into());
+        }
+    });
+    assert_eq!(report.change(3664).unwrap().lane, Lane::Waiting);
+    assert!(report.change(3665).is_none());
+    // The page counts the waiting among those it reports, as it counts
+    // those open, though the lanes place every open change.
+    assert_eq!(report.lanes[&Lane::Waiting].len(), 2);
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains("2 pull requests are open."));
+    assert!(html.contains("Of the open pull requests, 1 wait,"));
+    // #3668's four bases relate to it alike; those the report doesn't
+    // hold come after the one it places, in the last lane.
+    let relations = Relations::new(&report);
+    let of: Vec<u64> = relations
+        .of(3668, &report)
+        .iter()
+        .map(|&(n, _)| n)
+        .collect();
+    assert_eq!(of[..4], [3664, 3665, 3666, 3667]);
+}
+
+#[test]
 fn relations_say_how_each_pair_of_open_changes_relates() {
     let report = report();
     let relations = Relations::new(&report);
@@ -3404,6 +3434,8 @@ fn changes_not_ready_wait_apart_and_descriptions_declare_stacks() {
                 }
                 // Built on #3724, #3823 is no longer the same work.
                 3823 => item.body = format!("{}\n- [ ] Depends on #3724", item.body),
+                // Sharing no commits with #3236, #3520 overlaps it.
+                3520 => item.body = format!("{}\n- [ ] depends on #3236", item.body),
                 // #4160 shares no commits with #3082, and is built on it;
                 // #3216 is merged, its box ticked.
                 4160 => {
@@ -3429,6 +3461,12 @@ fn changes_not_ready_wait_apart_and_descriptions_declare_stacks() {
     assert_eq!(report.stack(3458).unwrap().bases, [3768]);
     assert!(report.stack(3823).unwrap().bases.contains(&3724));
     assert!(!report.duplicates_of(3823).any(|(n, _)| n == 3724));
+    // Nor does it conflict with #3724, stacked on it; nor does #3520
+    // overlap #3236.
+    assert!(!report.conflicts.of(3823).any(|(n, _)| n == 3724));
+    assert!(!change(3823).conflicts.contains(&3724));
+    assert_eq!(report.stack(3520).unwrap().bases, [3236]);
+    assert!(!report.overlaps_of(3520).any(|(n, _)| n == 3236));
     for lane in Lane::REVIEW {
         let numbers = report.lanes.get(&lane).map_or(&[][..], Vec::as_slice);
         assert!(!numbers.contains(&3458) && !numbers.contains(&3768));
@@ -3483,6 +3521,8 @@ fn changes_not_ready_wait_apart_and_descriptions_declare_stacks() {
          the waiting lane whatever its risk."
     ));
     assert!(html.contains("Of the open pull requests, 2 wait, and the lanes below hold the rest."));
+    assert!(html.contains("Three queues, each reviewed from the top, and a waiting lane apart."));
+    assert!(html.contains("open. Each one ready for review is in one of three"));
     assert!(row(&html, 3458).contains("<span class=\"tag\">awaiting-author</span>"));
     assert!(row(&html, 3458).contains("waiting (awaiting-author), so in the waiting lane"));
     assert!(row(&html, 3768).contains("waiting (draft), so in the waiting lane; a draft"));
@@ -3539,6 +3579,9 @@ fn changes_not_ready_wait_apart_and_descriptions_declare_stacks() {
             .any(|(c, _)| c == "waiting")
     );
     assert!(plain.duplicates_of(3823).any(|(n, _)| n == 3724));
+    assert!(plain.conflicts.of(3823).any(|(n, _)| n == 3724));
+    assert!(plain.change(3823).unwrap().conflicts.contains(&3724));
+    assert!(plain.overlaps_of(3520).any(|(n, _)| n == 3236));
     // Nor is #4160 stacked, with no phrase to declare it by.
     assert!(plain.stack(4160).is_none());
     assert_eq!(plain.change(4160).unwrap().size, change(4160).size);

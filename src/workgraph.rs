@@ -247,7 +247,7 @@ pub fn sharing_files(changes: &[(&Facts, &[String])]) -> FilePairs {
     }
     let facts: Vec<&Facts> = changes.iter().map(|(facts, _)| *facts).collect();
     let unrelated = Unrelated::new(facts.iter().copied());
-    let stacked = stacked_pairs(&facts, &Declared::new());
+    let stacked = stacked_pairs(&stacks_of(&facts, &Declared::new()));
     let mut found = FilePairs::default();
     for (a, b) in pairs(&by_file).into_keys() {
         let pair = ordered(facts[a].number, facts[b].number);
@@ -422,7 +422,7 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
         }
     }
 
-    let stacked = stacked_pairs(&facts, &declared);
+    let stacked = stacked_pairs(&stacks_of(&facts, &declared));
     let mut duplicates: Vec<Duplicate> = evidence
         .into_iter()
         .map(|((a, b), evidence)| Duplicate {
@@ -538,16 +538,15 @@ fn pairs<K: Ord>(index: &BTreeMap<K, BTreeSet<usize>>) -> BTreeMap<(usize, usize
     pairs
 }
 
-/// Each change paired with every change it is stacked on, directly or
-/// through others, lower number first.
-fn stacked_pairs(facts: &[&Facts], declared: &Declared) -> HashSet<(u64, u64)> {
-    let stacks = stacks_of(facts, declared);
+/// Each change of `stacks` paired with every change it is stacked on,
+/// directly or through others, lower number first.
+pub fn stacked_pairs(stacks: &[Stack]) -> HashSet<(u64, u64)> {
     let bases: HashMap<u64, &[u64]> = stacks
         .iter()
         .map(|stack| (stack.number, stack.bases.as_slice()))
         .collect();
     let mut pairs = HashSet::new();
-    for stack in &stacks {
+    for stack in stacks {
         let mut todo: Vec<u64> = stack.bases.clone();
         let mut seen = HashSet::new();
         while let Some(base) = todo.pop() {
@@ -1237,7 +1236,7 @@ mod tests {
         );
         // The same commits merge cleanly, so they overlap nothing.
         assert!(overlaps(&facts).is_empty());
-        let stacked = stacked_pairs(&facts.iter().collect::<Vec<_>>(), &Declared::new());
+        let stacked = stacked_pairs(&stacks(&facts));
         assert!(stacked.contains(&(1, 4)) && stacked.contains(&(3, 4)));
     }
 
