@@ -141,7 +141,12 @@ those labels. The sixth (step 6): a pull request not ready for review, a
 draft or one labeled as waiting on its author or another pull request,
 goes to a waiting lane apart, so the other lanes hold what can be reviewed
 now: 782 of Mathlib's 2,988 open pull requests; and a description's
-`- [ ] depends on: #123` makes a stack, as shared commits do.
+`- [ ] depends on: #123` makes a stack, as shared commits do. The seventh
+(step 7): Lean's declarations, each `theorem`, `def` or `instance` by its
+full name, found by where Lean's commands start, so two pull requests that
+change the same declaration overlap, and two that add the same one look
+like the same work, as Rust's items do: of Mathlib's open pull requests,
+10,473 pairs overlap, where none did before.
 
 ## Documents
 

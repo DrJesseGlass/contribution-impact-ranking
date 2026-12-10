@@ -1084,7 +1084,8 @@ pub fn warnings(gathered: &Gathered, rev: &str) -> Vec<String> {
     let unparsed = gathered.unparsed();
     if !unparsed.is_empty() {
         warnings.push(format!(
-            "{} have Rust files that don't parse; their items there are not compared",
+            "{} have source files whose items can't be read, as a Rust file that doesn't parse \
+             does; their items there are not compared",
             numbered(&unparsed)
         ));
     }
