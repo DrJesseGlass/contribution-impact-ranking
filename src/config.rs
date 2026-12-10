@@ -57,6 +57,42 @@ pub struct Config {
     pub rank: Rank,
     #[serde(default)]
     pub repeats: Repeats,
+    /// The target's fork (M5): what a branch made from a plan must pass.
+    #[serde(default)]
+    pub fork: Fork,
+}
+
+/// The target's fork: a branch of its revision with the set of open pull
+/// requests the report chooses merged in (see `together --branch`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fork {
+    /// What the branch must pass, in order, each run in a checkout of it:
+    /// its build and tests, as the target's own CI runs them. A pull
+    /// request whose merge fails one is left out.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// What a build makes that the next one reuses, of what git ignores,
+    /// as `/target`, kept from one run to the next. Given, all else git
+    /// ignores, such as a `Cargo.lock` a build resolved, is removed as a
+    /// run starts, so each run resolves dependencies afresh, as the
+    /// target's CI does, and keeps to them while it runs. Not given, all
+    /// of it is kept.
+    #[serde(default)]
+    pub keep: Option<Vec<String>>,
+}
+
+/// A command a fork's branch must pass.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// What it is called, as `build` or `test`.
+    pub name: String,
+    /// The program and its arguments, run as they are, without a shell.
+    pub run: Vec<String>,
+    /// The minutes it may take, after which it is stopped and fails.
+    #[serde(default)]
+    pub minutes: Option<u64>,
 }
 
 /// Repeated code: items in different files that are near-copies (see
@@ -726,6 +762,26 @@ impl Config {
         if let Err(err) = self.board() {
             problems.push(problem("board.url", format!("{err:#}")));
         }
+        let mut names = BTreeSet::new();
+        for (i, step) in self.fork.steps.iter().enumerate() {
+            let at = format!("fork.steps[{i}]");
+            if step.name.trim().is_empty() {
+                problems.push(problem(format!("{at}.name"), "is empty"));
+            } else if !names.insert(step.name.as_str()) {
+                problems.push(problem(format!("{at}.name"), "names another step too"));
+            }
+            if step.run.first().is_none_or(|program| program.is_empty()) {
+                problems.push(problem(format!("{at}.run"), "names no program"));
+            }
+            if step.minutes == Some(0) {
+                problems.push(problem(format!("{at}.minutes"), "must be at least 1"));
+            }
+        }
+        for (i, path) in self.fork.keep.iter().flatten().enumerate() {
+            if path.trim().is_empty() {
+                problems.push(problem(format!("fork.keep[{i}]"), "is empty"));
+            }
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -1058,6 +1114,48 @@ mod tests {
     }
 
     const HEADER: &str = "[repository]\nowner = \"o\"\nname = \"n\"\n";
+
+    #[test]
+    fn a_fork_s_steps_are_named_once_and_run_a_program() {
+        let toml =
+            |steps: &str| format!("{HEADER}{steps}[endpoints.models]\npaths = [\"models/*\"]\n");
+        let good = toml(
+            "[fork]\nkeep = [\"/target\"]\n\
+             [[fork.steps]]\nname = \"build\"\nrun = [\"cargo\", \"check\"]\n\
+             [[fork.steps]]\nname = \"test\"\nrun = [\"cargo\", \"test\"]\nminutes = 30\n",
+        );
+        let config = Config::parse(&good).unwrap();
+        assert_eq!(config.fork.keep, Some(vec!["/target".to_string()]));
+        assert_eq!(
+            config.fork.steps[1],
+            Step {
+                name: "test".into(),
+                run: vec!["cargo".into(), "test".into()],
+                minutes: Some(30),
+            }
+        );
+        assert!(check(&good).is_ok());
+        let none = Config::parse(&toml("")).unwrap();
+        assert!(none.fork.steps.is_empty() && none.fork.keep.is_none());
+        let bad = toml(
+            "[fork]\nkeep = [\"/target\", \" \"]\n\
+             [[fork.steps]]\nname = \"build\"\nrun = []\n\
+             [[fork.steps]]\nname = \"build\"\nrun = [\"\"]\nminutes = 0\n\
+             [[fork.steps]]\nname = \" \"\nrun = [\"make\"]\n",
+        );
+        let problems = check(&bad).unwrap_err();
+        assert_eq!(
+            locations(&problems),
+            [
+                "fork.steps[0].run",
+                "fork.steps[1].name",
+                "fork.steps[1].run",
+                "fork.steps[1].minutes",
+                "fork.steps[2].name",
+                "fork.keep[1]",
+            ]
+        );
+    }
 
     #[test]
     fn a_board_is_a_project_s_url() {

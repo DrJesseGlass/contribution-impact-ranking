@@ -3,6 +3,7 @@
 
 use super::text::describe_hours;
 use super::{Report, ascii};
+use crate::fork::{Breaks, Built, StepRun};
 use crate::together::Plan;
 
 /// `together` as text: a block per plan, a line per pull request.
@@ -155,6 +156,82 @@ fn describe_plan(out: &mut String, plan: &Plan, report: &Report) {
             false => "Not merged with git: chosen from the conflicts of each pair.".to_string(),
         },
     );
+}
+
+/// How a branch made from a plan was built (see [`crate::fork`]): how its
+/// last commit did, each pull request left out once built with why, and
+/// whether the revision fails a step itself, in ASCII.
+pub fn built_text(built: &Built, report: &Report) -> String {
+    let mut out = String::new();
+    let place = |n: u64| {
+        report.change(n).map_or_else(
+            || format!("#{n}"),
+            |c| format!("#{n} {} #{}", c.lane.name(), c.rank),
+        )
+    };
+    let printed = |out: &mut String, step: &StepRun| {
+        out.push_str(&format!("{}, of what it printed:\n", took(step)));
+        for line in step.output.lines() {
+            out.push_str(&format!("      | {line}\n"));
+        }
+    };
+    if !built.left_out.is_empty() {
+        out.push_str(&format!("Left out once built, {}:\n", built.left_out.len()));
+        for broken in &built.left_out {
+            match &broken.why {
+                Breaks::Fails { step } => {
+                    out.push_str(&format!(
+                        "  {}: fails {} once merged after those before it, which pass it; the last ",
+                        place(broken.number),
+                        step.name
+                    ));
+                    printed(&mut out, step);
+                }
+                Breaks::StackedOn { on } => out.push_str(&format!(
+                    "  {}: stacked on #{on}, which fails\n",
+                    place(broken.number)
+                )),
+            }
+        }
+    }
+    match (&built.revision, built.run.failed()) {
+        (Some(revision), Some(failed)) => {
+            out.push_str(&format!(
+                "The branch fails {}, and so does {} ({}) itself, so which merge fails it isn't \
+                 known, and none is left out for it; the last ",
+                failed.name,
+                report.rev,
+                report.short_commit()
+            ));
+            let step = revision.failed().unwrap_or(failed);
+            printed(&mut out, step);
+        }
+        _ => {
+            let steps: Vec<String> = (built.run.steps.iter())
+                .map(|step| format!("{} in {}", step.name, describe_seconds(step.seconds)))
+                .collect();
+            out.push_str(&format!("Built: it passes {}.\n", steps.join(", ")));
+        }
+    }
+    ascii(&out)
+}
+
+fn took(step: &StepRun) -> String {
+    format!(
+        "{} lines, after {}",
+        step.output.lines().count(),
+        describe_seconds(step.seconds)
+    )
+}
+
+/// `seconds` as seconds under two minutes, else minutes, else hours and
+/// minutes.
+fn describe_seconds(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7200 => format!("{} min", (seconds + 30) / 60),
+        _ => format!("{} h {} min", seconds / 3600, (seconds % 3600 + 30) / 60),
+    }
 }
 
 fn capitalized(text: &str) -> String {

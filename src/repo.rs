@@ -886,16 +886,18 @@ impl WorkClone {
     /// merges make the same branch. A branch of that name is replaced only
     /// as [`branch_to_make`] says, so never one someone works on; and git
     /// won't replace the one checked out, unless it is already there. The
-    /// branch's last commit.
+    /// branch's commits, a merge each, in order: its last is its tip, and
+    /// with no merges there are none, and the branch is at `rev`.
     pub fn make_branch(
         &self,
         clone: &Path,
         name: &str,
         rev: &str,
         merges: &[(String, String)],
-    ) -> Result<String> {
+    ) -> Result<Vec<String>> {
         let tip = branch_to_make(clone, name)?;
         let mut at = rev.to_string();
+        let mut commits = Vec::new();
         for (head, message) in merges {
             // git in the work clone, writing its objects there, and
             // committing as the tool at `date`, in UTF-8 whatever the
@@ -938,10 +940,11 @@ impl WorkClone {
                 .with_context(|| format!("merging {head} into the branch"))?;
             let commit = ["commit-tree", &tree, "-p", &at, "-p", head, "-m", message];
             at = merged(&commit, &date)?;
+            commits.push(at.clone());
         }
         // Already there: nothing to set, even on the branch checked out.
         if tip.as_deref() == Some(at.as_str()) {
-            return Ok(at);
+            return Ok(commits);
         }
         // The clone fetches it, as the tool for its reflog, from a ref the
         // work clone has only meanwhile: once fetched, the clone keeps it.
@@ -966,7 +969,7 @@ impl WorkClone {
                 detail(&fetched.stderr)
             );
         }
-        Ok(at)
+        Ok(commits)
     }
 
     /// Commits in `range`, oldest first, with line counts. Merges have no
@@ -2003,7 +2006,7 @@ pub fn cfg_predicates(text: &str) -> Vec<String> {
 }
 
 /// Runs git and returns its stdout, failing if git exits non-zero.
-fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = run(repo, args)?;
     if !output.status.success() {
         bail!(
@@ -2777,7 +2780,8 @@ end Nat
             .iter()
             .map(|(head, n)| (head.to_string(), format!("Merge #{n}\n\nWhy.\n")))
             .collect();
-        let tip = work.make_branch(&root, "next", &main, &merges).unwrap();
+        let commits = work.make_branch(&root, "next", &main, &merges).unwrap();
+        let tip = commits[2].clone();
         assert_eq!(git(&root, &["rev-parse", "next"]), tip);
         let object = git(&root, &["cat-file", "commit", "next"]);
         assert!(!object.contains("\nencoding "), "{object}");
@@ -2800,6 +2804,7 @@ end Nat
             assert_eq!(log[n][4..], ["Merge", message]);
         }
         assert_eq!(at(3), main);
+        assert_eq!(commits, [at(2), at(1), at(0)]);
         assert_eq!(log[0][3], "2000000000");
         assert_eq!(log[1][3], date(&two).max(date(&at(2))));
         assert_eq!(git(&root, &["show", "-s", "--format=%b", "next"]), "Why.");
@@ -2810,12 +2815,21 @@ end Nat
         // Made again, it is the same; from fewer, it is replaced.
         assert_eq!(
             work.make_branch(&root, "next", &main, &merges).unwrap(),
-            tip
+            commits
         );
         let fewer = work
             .make_branch(&root, "next", &main, &merges[..1])
             .unwrap();
+        assert_eq!(fewer.len(), 1);
+        let fewer = fewer[0].clone();
         assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
+        // From none, it is the revision.
+        assert!(
+            work.make_branch(&root, "bare", &main, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(git(&root, &["rev-parse", "bare"]), main);
         assert_eq!(git(&root, &["rev-parse", "next^2"]), one);
         // Not a branch someone made, even from the tool's.
         git(&root, &["branch", "mine", "next"]);
@@ -2830,7 +2844,7 @@ end Nat
         // Checked out, it is made again only as it is.
         git(&root, &["checkout", "-q", "next"]);
         let again = work.make_branch(&root, "next", &main, &merges[..1]);
-        assert_eq!(again.unwrap(), fewer);
+        assert_eq!(again.unwrap(), std::slice::from_ref(&fewer));
         assert!(work.make_branch(&root, "next", &main, &merges).is_err());
         assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
         // Nor one moved since the tool set it, by a commit that names it.

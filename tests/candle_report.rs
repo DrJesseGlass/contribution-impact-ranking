@@ -11,6 +11,7 @@ use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::codegraph::{CodeGraph, Language, Radius};
 use contribution_impact_ranking::config::Config;
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
+use contribution_impact_ranking::fork;
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local::Gathered;
 use contribution_impact_ranking::model::{ChangedFile, FileStatus, Item, ItemKind, ItemState};
@@ -3323,6 +3324,86 @@ fn a_branch_merges_its_set_by_number_each_after_its_bases() {
     report.stacks.push(stack);
     let order = together::branch_order(&report, &[9, 3, 1, 7, 5]);
     assert_eq!(order, [1, 5, 7, 3, 9]);
+}
+
+#[test]
+fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
+    let report = report();
+    let step = |name: &str, passed: bool, seconds: u64, output: &str| fork::StepRun {
+        name: name.into(),
+        passed,
+        seconds,
+        output: output.into(),
+    };
+    let passes = fork::Run {
+        steps: vec![
+            step("check", true, 95, ""),
+            step("test", true, 3725, ""),
+            step("doc-test", true, 7530, ""),
+        ],
+    };
+    let failed = step(
+        "test",
+        false,
+        610,
+        "error[E0308]: mismatched types\n  \u{2192} here",
+    );
+    let mut built = fork::Built {
+        merged: vec![4194],
+        tip: "abc".into(),
+        run: passes,
+        left_out: vec![
+            fork::Broken {
+                number: 3666,
+                why: fork::Breaks::Fails {
+                    step: failed.clone(),
+                },
+            },
+            fork::Broken {
+                number: 3668,
+                why: fork::Breaks::StackedOn { on: 3666 },
+            },
+        ],
+        revision: None,
+    };
+    let place = |n: u64| {
+        let c = report.change(n).unwrap();
+        format!("#{n} {} #{}", c.lane.name(), c.rank)
+    };
+    let text = report::built_text(&built, &report);
+    assert!(text.is_ascii());
+    assert_eq!(
+        text,
+        format!(
+            "Left out once built, 2:\n  {}: fails test once merged after those before it, \
+             which pass it; the last 2 lines, after 10 min, of what it printed:\n      \
+             | error[E0308]: mismatched types\n      |   -> here\n  {}: stacked on #3666, \
+             which fails\nBuilt: it passes check in 95 s, test in 62 min, doc-test in 2 h 6 min.\n",
+            place(3666),
+            place(3668)
+        )
+    );
+    // A revision that fails too.
+    built.left_out.clear();
+    built.run = fork::Run {
+        steps: vec![step("check", true, 5, ""), failed.clone()],
+    };
+    built.revision = Some(fork::Run {
+        steps: vec![
+            step("check", true, 5, ""),
+            step("test", false, 30, "it fails"),
+        ],
+    });
+    assert_eq!(
+        report::built_text(&built, &report),
+        format!(
+            "The branch fails test, and so does {} ({}) itself, so which merge fails it isn't \
+             known, and none is left out for it; the last 1 lines, after 30 s, of what it \
+             printed:\n      | it fails\n",
+            report.rev,
+            report.short_commit()
+        )
+    );
 }
 
 /// The report of every open pull request, with each of `landing` landing
