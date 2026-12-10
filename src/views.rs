@@ -181,6 +181,9 @@ pub struct Pr {
     pub title: String,
     pub url: String,
     pub draft: bool,
+    /// Why it waits, if it does: see [`ChangeReport::waiting`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
     pub types: Vec<String>,
     pub topics: Vec<String>,
     pub tier: Tier,
@@ -277,6 +280,7 @@ impl Pr {
             title: change.title.clone(),
             url: change.url.clone(),
             draft: change.draft,
+            waiting: change.waiting.clone(),
             types: change.types.iter().map(|t| t.name.clone()).collect(),
             topics: change.topics.iter().map(|t| t.name.clone()).collect(),
             tier: change.risk.tier,
@@ -336,16 +340,19 @@ pub struct Issue {
 /// the lanes some PR is in.
 /// How many of a scope's PRs each lane holds.
 fn lanes_of(scope: Scope) -> BTreeMap<Lane, usize> {
-    Lane::ALL
-        .iter()
-        .map(|&lane| (lane, scope.changes().filter(|c| c.lane == lane).count()))
+    scope
+        .report
+        .lanes_shown()
+        .into_iter()
+        .map(|lane| (lane, scope.changes().filter(|c| c.lane == lane).count()))
         .collect()
 }
 
 fn lanes(report: &Report) -> BTreeMap<Lane, usize> {
-    Lane::ALL
-        .iter()
-        .map(|&lane| (lane, report.lanes.get(&lane).map_or(0, Vec::len)))
+    report
+        .lanes_shown()
+        .into_iter()
+        .map(|lane| (lane, report.lanes.get(&lane).map_or(0, Vec::len)))
         .collect()
 }
 
@@ -1255,9 +1262,10 @@ fn tree_of(scope: Scope) -> Vec<TreeNode> {
             report,
         )
     }
-    Lane::ALL
-        .iter()
-        .map(|&lane| {
+    report
+        .lanes_shown()
+        .into_iter()
+        .map(|lane| {
             let roots: Vec<TreeNode> = report
                 .lanes
                 .get(&lane)
@@ -1407,6 +1415,7 @@ mod tests {
                 own: votes,
                 through: Vec::new(),
             },
+            waiting: Vec::new(),
             lane: Lane::Standard,
             rank,
             ahead_of_ready: false,

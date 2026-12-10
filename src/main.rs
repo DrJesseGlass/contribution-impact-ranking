@@ -418,7 +418,8 @@ fn main() -> Result<ExitCode> {
             let scopes = match (lane, topic) {
                 (Some(name), _) => {
                     let Some(lane) = Lane::ALL.into_iter().find(|l| l.name() == name) else {
-                        bail!("no lane {name}: the lanes are fast, standard and careful");
+                        let names: Vec<&str> = Lane::ALL.iter().map(|l| l.name()).collect();
+                        bail!("no lane {name}: the lanes are {}", names.join(", "));
                     };
                     vec![Scope::Lane(lane, first)]
                 }
@@ -613,6 +614,8 @@ fn build_report(
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        waiting: &config.lanes.waiting,
+        stacks: &config.stacks,
         rank: &config.rank,
         items: &items,
         numbers,
@@ -781,7 +784,8 @@ fn write_report(
         let path = out.join(name);
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
-    let lanes: Vec<String> = Lane::ALL
+    let lanes: Vec<String> = report
+        .lanes_shown()
         .iter()
         .map(|lane| {
             let count = report.lanes.get(lane).map_or(0, Vec::len);

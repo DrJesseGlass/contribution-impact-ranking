@@ -89,6 +89,19 @@ const NEGATION_AFTER: usize = 2;
 static LIST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:[\s*+\-.,:;()\[\]]|issues?\b|and\b)*$").unwrap());
 
+/// A line's list mark and task box, if any, before a declared stack's
+/// phrase: the box's mark is captured, a space when unticked.
+static DECLARING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[(?P<tick>[ xX])\]\s*)?").unwrap()
+});
+
+/// What may come between the references a declared stack lists: "#11,
+/// #12 and #13".
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?i:[\s,]*(?:and\s+)?)").unwrap());
+
+/// An HTML comment, which Markdown doesn't show.
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+
 /// Finds references to one repository's issues and pull requests.
 pub struct Finder {
     repo: String,
@@ -168,6 +181,38 @@ impl Finder {
             .collect()
     }
 
+    /// The changes `text` declares itself built on: on each line that
+    /// starts with one of `phrases` (after a list mark and an unticked task
+    /// box, if any, and ignoring case), the references right after it, as
+    /// `- [ ] depends on: #12, #13 [text]`, in order. A ticked box means
+    /// the change it names is merged; text in an HTML comment isn't shown.
+    pub fn declared(&self, text: &str, phrases: &[String]) -> Vec<u64> {
+        let text = COMMENT.replace_all(text, "");
+        let mut numbers = Vec::new();
+        for line in text.lines() {
+            let lead = DECLARING.captures(line).expect("matches any line");
+            if lead.name("tick").is_some_and(|tick| tick.as_str() != " ") {
+                continue;
+            }
+            let rest = &line[lead.get(0).map_or(0, |m| m.end())..];
+            let Some(after) = phrases.iter().find_map(|phrase| after_phrase(rest, phrase)) else {
+                continue;
+            };
+            let mut at = line.len() - after.len();
+            at += after.len() - after.trim_start_matches([' ', '\t', ':']).len();
+            while let Some((start, end, number)) =
+                self.references(line).find(|&(start, _, _)| start >= at)
+            {
+                if start != at {
+                    break;
+                }
+                numbers.push(number);
+                at = end + BETWEEN.find(&line[end..]).map_or(0, |m| m.end());
+            }
+        }
+        numbers
+    }
+
     /// References in `text`, as (start, end, number).
     fn references<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize, u64)> + 'a {
         self.reference.captures_iter(text).filter_map(move |c| {
@@ -226,6 +271,14 @@ impl Finder {
         }
         numbers
     }
+}
+
+/// What follows `phrase` at the start of `text`, ignoring case. A word
+/// that goes on past it ("depends onto #12") has no reference right after.
+fn after_phrase<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
+    let head = text.get(..phrase.len())?;
+    head.eq_ignore_ascii_case(phrase)
+        .then(|| &text[phrase.len()..])
 }
 
 /// The lines of `text` with blank lines dropped and each paragraph's
@@ -482,6 +535,32 @@ mod tests {
         // the body too.
         let found = fixed(&item("t", "Fixes #95 and #31.", &[], &[31]));
         assert_eq!(found, [(31, How::Closes)]);
+    }
+
+    #[test]
+    fn a_line_that_starts_with_a_phrase_declares_what_it_is_built_on() {
+        let finder = Finder::new("o/n");
+        let phrases = ["depends on".to_string(), "Stacked on".to_string()];
+        let declared = |text: &str| finder.declared(text, &phrases);
+        assert_eq!(
+            declared(
+                "Adds a lemma.\n\n---\n\n- [ ] depends on: #12\n- [ ] Depends on #13, #14 and \
+                 https://github.com/o/n/pull/15 [the API]\n* [x] depends on: #16\n\
+                 stacked on o/n#17\n1. [ ] depends on: #18 (after #19)"
+            ),
+            [12, 13, 14, 15, 17, 18]
+        );
+        // Prose, a commented line, another repository, a template's
+        // placeholder and a longer word aren't declarations.
+        assert!(
+            declared(
+                "This depends on #20.\n<!-- - [ ] depends on: #21 -->\n<!--\n- [ ] depends on: \
+                 #22\n-->\n- [ ] depends on: other/repo#23\n- [ ] depends on: #abc [optional \
+                 extra text]\n- [ ] depends onto #24\n- [ ] depends on: see #25"
+            )
+            .is_empty()
+        );
+        assert!(finder.declared("- [ ] depends on: #26", &[]).is_empty());
     }
 
     #[test]

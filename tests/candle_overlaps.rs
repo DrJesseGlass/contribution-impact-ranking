@@ -30,6 +30,7 @@ impl Edges {
                     facts,
                     title: &item.title,
                     closes: &item.change.as_ref().unwrap().closes,
+                    declares: &[],
                 }
             })
             .collect();

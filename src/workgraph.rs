@@ -27,6 +27,10 @@ pub struct Stack {
     pub files: BTreeMap<String, u64>,
 }
 
+/// The changes each change declares itself built on, by number, as its
+/// description says (see [`crate::config::Stacks`]).
+pub type Declared = BTreeMap<u64, Vec<u64>>;
+
 /// Finds every change stacked on another.
 ///
 /// B is stacked on A when B holds A's commits, matched by SHA or by patch
@@ -37,13 +41,14 @@ pub struct Stack {
 /// commit of two is as likely common history as a stack. Two changes that
 /// each hold the other this way only share history, and neither is stacked.
 pub fn stacks(facts: &[Facts]) -> Vec<Stack> {
-    stacks_of(&facts.iter().collect::<Vec<_>>())
+    stacks_of(&facts.iter().collect::<Vec<_>>(), &Declared::new())
 }
 
-/// [`stacks`] of borrowed facts.
-pub fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
+/// [`stacks`] of borrowed facts, with the stacks changes declare (see
+/// [`stacked_on`]).
+pub fn stacks_of(facts: &[&Facts], declared: &Declared) -> Vec<Stack> {
     let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
-    let on = stacked_on(&sets);
+    let on = stacked_on(facts, &sets, declared);
     on.iter()
         .map(|(&b, all_bases)| {
             // A base of another base is implied.
@@ -78,9 +83,72 @@ pub fn stacks_of(facts: &[&Facts]) -> Vec<Stack> {
         .collect()
 }
 
-/// For each change stacked on others, by index into `sets`, every change it
-/// is stacked on, directly or through others.
-fn stacked_on(sets: &[Commits]) -> BTreeMap<usize, BTreeSet<usize>> {
+/// For each change stacked on others, by index into `facts` (whose commits
+/// `sets` holds), every change it is stacked on, directly or through
+/// others: by their commits, and as `declared`. A change declared built on
+/// another is stacked on it, as when the two hold each other's commits,
+/// which the commits alone leave unstacked, or none: Mathlib's #46356 holds
+/// 10 of the 11 commits of #45721, which it depends on, and has 3 of its
+/// own. A declaration of a change not among `facts`, or one the commits
+/// contradict or that would close a cycle, is left out: declarations are
+/// read in the order of the changes' numbers, so of a cycle, the one read
+/// last.
+fn stacked_on(
+    facts: &[&Facts],
+    sets: &[Commits],
+    declared: &Declared,
+) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut on = stacked_by_commits(sets);
+    let index: HashMap<u64, usize> = facts
+        .iter()
+        .enumerate()
+        .map(|(i, facts)| (facts.number, i))
+        .collect();
+    for (number, bases) in declared {
+        let Some(&b) = index.get(number) else {
+            continue;
+        };
+        for base in bases {
+            let Some(&a) = index.get(base) else {
+                continue;
+            };
+            if a != b && !reaches(&on, a, b) {
+                on.entry(b).or_default().insert(a);
+            }
+        }
+    }
+    // Each change's bases' bases are its own.
+    let changes: Vec<usize> = on.keys().copied().collect();
+    for b in changes {
+        let mut all = BTreeSet::new();
+        let mut todo: Vec<usize> = on[&b].iter().copied().collect();
+        while let Some(a) = todo.pop() {
+            if a != b && all.insert(a) {
+                todo.extend(on.get(&a).into_iter().flatten().copied());
+            }
+        }
+        on.insert(b, all);
+    }
+    on
+}
+
+/// Whether `from` is stacked on `to`, by `on`, directly or not.
+fn reaches(on: &BTreeMap<usize, BTreeSet<usize>>, from: usize, to: usize) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![from];
+    while let Some(at) = todo.pop() {
+        if at == to {
+            return true;
+        }
+        if seen.insert(at) {
+            todo.extend(on.get(&at).into_iter().flatten().copied());
+        }
+    }
+    false
+}
+
+/// [`stacked_on`] by commits alone.
+fn stacked_by_commits(sets: &[Commits]) -> BTreeMap<usize, BTreeSet<usize>> {
     // Only changes sharing a commit or a patch id can be related.
     let mut holders: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     for (i, set) in sets.iter().enumerate() {
@@ -179,7 +247,7 @@ pub fn sharing_files(changes: &[(&Facts, &[String])]) -> FilePairs {
     }
     let facts: Vec<&Facts> = changes.iter().map(|(facts, _)| *facts).collect();
     let unrelated = Unrelated::new(facts.iter().copied());
-    let stacked = stacked_pairs(&facts);
+    let stacked = stacked_pairs(&stacks_of(&facts, &Declared::new()));
     let mut found = FilePairs::default();
     for (a, b) in pairs(&by_file).into_keys() {
         let pair = ordered(facts[a].number, facts[b].number);
@@ -212,6 +280,8 @@ pub struct Work<'a> {
     pub title: &'a str,
     /// Issues it says it closes.
     pub closes: &'a [ItemRef],
+    /// The changes it declares itself built on (see [`stacked_on`]).
+    pub declares: &'a [u64],
 }
 
 /// Why two changes look like the same work.
@@ -267,6 +337,11 @@ pub const RARE_ITEM: usize = 4;
 /// reports them.
 pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
     let facts: Vec<&Facts> = works.iter().map(|work| work.facts).collect();
+    let declared: Declared = works
+        .iter()
+        .filter(|work| !work.declares.is_empty())
+        .map(|work| (work.facts.number, work.declares.to_vec()))
+        .collect();
     let sets: Vec<Commits> = facts.iter().map(|facts| Commits::new(facts)).collect();
     let mut by_commit: BTreeMap<(bool, &str), BTreeSet<usize>> = BTreeMap::new();
     for (i, set) in sets.iter().enumerate() {
@@ -300,7 +375,7 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
     }
 
     let mut evidence: BTreeMap<(usize, usize), Vec<Evidence>> = BTreeMap::new();
-    let on = stacked_on(&sets);
+    let on = stacked_on(&facts, &sets, &declared);
     let no_bases = BTreeSet::new();
     let bases = |i: usize| on.get(&i).unwrap_or(&no_bases);
     for ((a, b), _) in pairs(&by_commit) {
@@ -347,7 +422,7 @@ pub fn duplicates(works: &[Work]) -> Vec<Duplicate> {
         }
     }
 
-    let stacked = stacked_pairs(&facts);
+    let stacked = stacked_pairs(&stacks_of(&facts, &declared));
     let mut duplicates: Vec<Duplicate> = evidence
         .into_iter()
         .map(|((a, b), evidence)| Duplicate {
@@ -463,16 +538,15 @@ fn pairs<K: Ord>(index: &BTreeMap<K, BTreeSet<usize>>) -> BTreeMap<(usize, usize
     pairs
 }
 
-/// Each change paired with every change it is stacked on, directly or
-/// through others, lower number first.
-fn stacked_pairs(facts: &[&Facts]) -> HashSet<(u64, u64)> {
-    let stacks = stacks_of(facts);
+/// Each change of `stacks` paired with every change it is stacked on,
+/// directly or through others, lower number first.
+pub fn stacked_pairs(stacks: &[Stack]) -> HashSet<(u64, u64)> {
     let bases: HashMap<u64, &[u64]> = stacks
         .iter()
         .map(|stack| (stack.number, stack.bases.as_slice()))
         .collect();
     let mut pairs = HashSet::new();
-    for stack in &stacks {
+    for stack in stacks {
         let mut todo: Vec<u64> = stack.bases.clone();
         let mut seen = HashSet::new();
         while let Some(base) = todo.pop() {
@@ -826,8 +900,101 @@ mod tests {
                 facts,
                 title,
                 closes: &[],
+                declares: &[],
             })
             .collect()
+    }
+
+    #[test]
+    fn a_change_declared_built_on_another_is_stacked_on_it() {
+        // #2 holds 3 of #1's 4 commits and has 2 of its own, so each holds
+        // most of the other: by commits alone, they only share history.
+        let base = vec![
+            commit("a1", Some("p1")),
+            commit("a2", Some("p2")),
+            commit("a3", Some("p3")),
+            commit("a4", Some("p4")),
+        ];
+        let head: Vec<CommitFacts> = base[..3]
+            .iter()
+            .cloned()
+            .chain([commit("b1", Some("q1")), commit("m", None)])
+            .collect();
+        let facts = [
+            change(1, base),
+            change(2, head),
+            // #3 holds nothing of anyone's, nor #4; #5 holds #4's commit.
+            change(3, vec![commit("c1", Some("r1"))]),
+            change(4, vec![commit("d1", Some("s1"))]),
+            change(
+                5,
+                vec![
+                    commit("d1", Some("s1")),
+                    commit("e1", Some("t1")),
+                    commit("e2", Some("t2")),
+                ],
+            ),
+        ];
+        let refs: Vec<&Facts> = facts.iter().collect();
+        assert_eq!(stacks(&facts).len(), 1);
+        let titles = ["a", "b", "c", "d", "e"];
+        assert_eq!(duplicates(&works(&facts, &titles))[0].pair, (1, 2));
+
+        // #2 declares #1; #3 declares #2, #4 and #9, which isn't compared.
+        // #4 declares itself, #3, which would close a cycle with #3's,
+        // read first, and #5, which its commits say is stacked on #4.
+        let declared = Declared::from([(2, vec![1]), (3, vec![2, 4, 9]), (4, vec![4, 3, 5])]);
+        let found = stacks_of(&refs, &declared);
+        let own = |number, bases: Vec<u64>, shas: &[&str], merges| Stack {
+            number,
+            bases,
+            new_commits: shas.len(),
+            new_merges: merges,
+            additions: 10 * shas.len() as u64,
+            deletions: shas.len() as u64,
+            files: shas
+                .iter()
+                .filter(|sha| **sha != "m")
+                .map(|sha| (format!("{sha}.rs"), 11))
+                .chain([("lib.rs".to_string(), (shas.len() - merges) as u64)])
+                .collect(),
+        };
+        assert_eq!(
+            found,
+            [
+                // Its own commits are those #1 lacks.
+                own(2, vec![1], &["b1", "m"], 1),
+                // On #2 and #4 directly, and #1 through #2.
+                own(3, vec![2, 4], &["c1"], 0),
+                own(5, vec![4], &["e1", "e2"], 0),
+            ]
+        );
+        assert_eq!(series(&found), [vec![1, 2, 3, 4, 5]]);
+
+        // #7 and #8 each hold #1's first commit, and say they are built on
+        // #6, which says it is built on #1: that commit is #1's work, not a
+        // copy, once bases' bases count as theirs.
+        let one: Vec<CommitFacts> = facts[0].commits.clone();
+        let more = [
+            facts[0].clone(),
+            change(6, vec![commit("f1", Some("u1"))]),
+            change(7, vec![one[0].clone(), commit("g1", Some("v1"))]),
+            change(8, vec![one[0].clone(), commit("h1", Some("w1"))]),
+        ];
+        let mut built = works(&more, &["a", "f", "g", "h"]);
+        let pairs = |works: &[Work]| -> Vec<(u64, u64)> {
+            duplicates(works).iter().map(|d| d.pair).collect()
+        };
+        assert_eq!(pairs(&built), [(1, 7), (1, 8), (7, 8)]);
+        built[1].declares = &[1];
+        built[2].declares = &[6];
+        built[3].declares = &[6];
+        assert!(pairs(&built).is_empty());
+
+        // Stacked, #1 and #2 are no longer the same work.
+        let mut declaring = works(&facts, &titles);
+        declaring[1].declares = &[1];
+        assert!(duplicates(&declaring).is_empty());
     }
 
     #[test]
@@ -1069,7 +1236,7 @@ mod tests {
         );
         // The same commits merge cleanly, so they overlap nothing.
         assert!(overlaps(&facts).is_empty());
-        let stacked = stacked_pairs(&facts.iter().collect::<Vec<_>>());
+        let stacked = stacked_pairs(&stacks(&facts));
         assert!(stacked.contains(&(1, 4)) && stacked.contains(&(3, 4)));
     }
 

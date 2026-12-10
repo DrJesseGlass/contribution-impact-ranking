@@ -173,6 +173,11 @@ pub const FIELDS: &[Spec] = &[
                 color: "ORANGE",
                 description: "High risk: reviewed with care",
             },
+            Choice {
+                name: "waiting",
+                color: "GRAY",
+                description: "Not ready for review: waiting on its author or another",
+            },
         ]),
     },
     Spec {
@@ -483,11 +488,18 @@ pub fn plan(board: &Board, wanted: &[Wanted]) -> Result<Plan> {
                 spec.kind.data_type()
             );
         }
+        // An option the field lacks counts only once an item needs it, so
+        // a board made before an option was added keeps working till then.
         if let Kind::Select(choices) = spec.kind {
+            let used = |name: &str| {
+                wanted.iter().any(|w| {
+                    matches!(w.values.get(spec.name), Some(Value::Choice(chosen)) if chosen == name)
+                })
+            };
             let missing: Vec<&str> = choices
                 .iter()
                 .map(|c| c.name)
-                .filter(|name| !field.options.contains_key(*name))
+                .filter(|name| !field.options.contains_key(*name) && used(name))
                 .collect();
             if !missing.is_empty() {
                 bail!(
@@ -1316,7 +1328,11 @@ mod tests {
             .unwrap()
             .options
             .remove("careful");
-        let err = plan(&board, &[]).unwrap_err().to_string();
+        // Only an item in the careful lane needs the option.
+        assert!(plan(&board, &[want(1, &[(LANE, choice("fast"))])]).is_ok());
+        let err = plan(&board, &[want(1, &[(LANE, choice("careful"))])])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("lacks the options careful"), "{err}");
     }
 

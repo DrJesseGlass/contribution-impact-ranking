@@ -137,7 +137,11 @@ and their areas; each row says how many modules that is, those a build
 may build again. Mathlib is a target: its TOML,
 [targets/leanprover-community-mathlib4.toml](targets/leanprover-community-mathlib4.toml),
 makes its areas the directories its `t-*` labels name, and its topics
-those labels.
+those labels. The sixth (step 6): a pull request not ready for review, a
+draft or one labeled as waiting on its author or another pull request,
+goes to a waiting lane apart, so the other lanes hold what can be reviewed
+now: 782 of Mathlib's 2,988 open pull requests; and a description's
+`- [ ] depends on: #123` makes a stack, as shared commits do.
 
 ## Documents
 

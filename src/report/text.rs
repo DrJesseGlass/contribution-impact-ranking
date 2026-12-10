@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use super::{BumpReport, ChangeReport, Report, TopicTag, ascii, numbered};
 use crate::checks::{self, Check, ClosedIssue, Edited};
 use crate::codegraph::Language;
+use crate::config::Waiting;
 use crate::fixes::How;
 use crate::order::Lane;
 use crate::repeats::Added;
@@ -50,6 +51,12 @@ pub fn text(report: &Report) -> String {
         },
     );
 
+    if let Some(rule) = describe_waiting(&report.rules.waiting) {
+        line(
+            &mut out,
+            &format!("waiting: {rule} isn't ready for review, and goes to the waiting lane"),
+        );
+    }
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut machine_tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut tiers: BTreeMap<Tier, usize> = BTreeMap::new();
@@ -89,10 +96,14 @@ pub fn text(report: &Report) -> String {
         line(
             &mut out,
             &format!(
-                "       lane {}, {} of {in_lane}, score {:.3}",
+                "       lane {}, {} of {in_lane}, score {:.3}{}",
                 change.lane.name(),
                 change.rank,
-                change.score
+                change.score,
+                match change.waiting.as_slice() {
+                    [] => String::new(),
+                    reasons => format!("; waiting: {}", reasons.join(", ")),
+                }
             ),
         );
         if let Some(branch) = &change.branch {
@@ -247,7 +258,8 @@ pub fn text(report: &Report) -> String {
         .map(|(tier, count)| format!("{} {count}", tier.name()))
         .collect();
     line(&mut out, &format!("risk: {}", tiers.join(", ")));
-    let lanes: Vec<String> = Lane::ALL
+    let lanes: Vec<String> = report
+        .lanes_shown()
         .iter()
         .map(|lane| format!("{} {}", lane.name(), lanes.get(lane).unwrap_or(&0)))
         .collect();
@@ -609,6 +621,19 @@ pub(super) fn describe_duplicate(evidence: &[Evidence], repo: &str) -> String {
         parts.insert(0, format!("they share {n} {commits}"));
     }
     parts.join("; ")
+}
+
+/// What makes a change wait, as `[lanes.waiting]` says: "a draft, or one
+/// labeled WIP or awaiting-author". None when nothing does.
+pub(super) fn describe_waiting(waiting: &Waiting) -> Option<String> {
+    let labels = match waiting.labels.as_slice() {
+        [] => None,
+        [one] => Some(format!("one labeled {one}")),
+        [rest @ .., last] => Some(format!("one labeled {} or {last}", rest.join(", "))),
+    };
+    let draft = waiting.drafts.then(|| "a draft".to_string());
+    let parts: Vec<String> = draft.into_iter().chain(labels).collect();
+    (!parts.is_empty()).then(|| parts.join(", or "))
 }
 
 /// The reasons a tier was set, each briefly.
