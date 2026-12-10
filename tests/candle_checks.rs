@@ -51,6 +51,8 @@ fn built_with(change: impl FnOnce(&mut [Item])) -> (Report, Views) {
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        waiting: &config.lanes.waiting,
+        stacks: &config.stacks,
         rank: &config.rank,
         items: &items.items,
         numbers: &[],

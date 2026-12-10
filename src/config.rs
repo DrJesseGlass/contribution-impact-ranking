@@ -52,6 +52,8 @@ pub struct Config {
     #[serde(default)]
     pub lanes: Lanes,
     #[serde(default)]
+    pub stacks: Stacks,
+    #[serde(default)]
     pub rank: Rank,
     #[serde(default)]
     pub repeats: Repeats,
@@ -98,7 +100,8 @@ impl Default for Repeats {
 }
 
 /// Review lanes. High risk goes to the careful lane, low risk to the fast
-/// lane, which is reviewed in batches, and the rest to the standard lane.
+/// lane, which is reviewed in batches, and the rest to the standard lane;
+/// a change not ready for review goes to the waiting lane instead.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lanes {
@@ -106,6 +109,63 @@ pub struct Lanes {
     /// performance change needs measurements of its own.
     #[serde(default)]
     pub unbatched: Vec<String>,
+    /// What says a change isn't ready for review.
+    #[serde(default)]
+    pub waiting: Waiting,
+}
+
+/// Changes not ready for review, as their state says: they wait on their
+/// author, on another change, or on a decision, and go to the waiting lane
+/// whatever their risk. Mathlib's labels say so (`awaiting-author`,
+/// `blocked-by-other-PR`, `WIP`, ...), as its review dashboard reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Waiting {
+    /// Drafts wait: their author has yet to ask for review. Otherwise
+    /// they go after the changes ready in their lane.
+    #[serde(default)]
+    pub drafts: bool,
+    /// A change with any of these labels waits.
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+impl Waiting {
+    /// Whether anything makes a change wait.
+    pub fn any(&self) -> bool {
+        self.drafts || !self.labels.is_empty()
+    }
+
+    /// Why a change with `labels`, a draft with `draft`, waits: `draft`,
+    /// then its labels here, in the config's order. Empty when it doesn't.
+    pub fn reasons(&self, draft: bool, labels: &[String]) -> Vec<String> {
+        let draft = (self.drafts && draft).then(|| "draft".to_string());
+        draft
+            .into_iter()
+            .chain(
+                self.labels
+                    .iter()
+                    .filter(|label| labels.contains(label))
+                    .cloned(),
+            )
+            .collect()
+    }
+}
+
+/// Stacks a change's description declares, beside those its commits show:
+/// Mathlib's say `- [ ] depends on: #123`. A change built on another needn't
+/// hold its commits, or may hold them as a branch merged in, which
+/// [`crate::workgraph::stacks`] can't tell from two changes built on the
+/// same commits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stacks {
+    /// Phrases a line of the description starts with, after a list mark
+    /// and a task box if any, before the changes it is built on: `depends
+    /// on`. Case is ignored. A ticked box (`- [x]`) means the change it
+    /// names is merged, and counts no more.
+    #[serde(default)]
+    pub phrases: Vec<String>,
 }
 
 /// The order within a lane: changes go by the product of
@@ -609,6 +669,19 @@ impl Config {
                 ));
             }
         }
+        for (i, label) in self.lanes.waiting.labels.iter().enumerate() {
+            if label.trim().is_empty() {
+                problems.push(problem(format!("lanes.waiting.labels[{i}]"), "is empty"));
+            }
+        }
+        for (i, phrase) in self.stacks.phrases.iter().enumerate() {
+            if !phrase.chars().any(char::is_alphanumeric) {
+                problems.push(problem(
+                    format!("stacks.phrases[{i}]"),
+                    "has no letters or digits",
+                ));
+            }
+        }
         let Rank {
             votes,
             conflicts,
@@ -1086,6 +1159,10 @@ mod tests {
             depended_on = [\"backends\"]
             [lanes]
             unbatched = [\"perf\"]
+            [lanes.waiting]
+            labels = [\"WIP\", \" \"]
+            [stacks]
+            phrases = [\"depends on\", \": \"]
             [rank]
             votes = -1
             conflicts = nan
@@ -1110,6 +1187,8 @@ mod tests {
                 "risk.low_types[1]",
                 "risk.depended_on[0]",
                 "lanes.unbatched[0]",
+                "lanes.waiting.labels[1]",
+                "stacks.phrases[1]",
                 "rank.votes",
                 "rank.conflicts",
                 "rank.replaced",
@@ -1129,6 +1208,33 @@ mod tests {
         assert_eq!(config.size.classes().count(), 0);
         assert_eq!((config.risk.wide, config.risk.small), (0.1, 50));
         assert!(config.lanes.unbatched.is_empty());
+        assert!(!config.lanes.waiting.any());
+        assert!(config.stacks.phrases.is_empty());
+    }
+
+    #[test]
+    fn a_draft_or_a_label_makes_a_change_wait() {
+        let waiting = Waiting {
+            drafts: true,
+            labels: vec!["awaiting-author".into(), "WIP".into()],
+        };
+        let labels =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(
+            waiting.reasons(true, &labels(&["t-algebra", "WIP", "awaiting-author"])),
+            ["draft", "awaiting-author", "WIP"]
+        );
+        assert!(
+            waiting
+                .reasons(false, &labels(&["t-algebra", "wip"]))
+                .is_empty()
+        );
+        let labels_only = Waiting {
+            drafts: false,
+            ..waiting
+        };
+        assert!(labels_only.reasons(true, &[]).is_empty());
+        assert!(labels_only.any() && !Waiting::default().any());
     }
 
     #[test]

@@ -194,6 +194,40 @@ paths = [
 wide = 0.1
 small = 50
 
+# Not ready for review: drafts, and the labels that say so, as Mathlib's
+# review dashboard (leanprover-community/queueboard-core) reads them. They
+# go to the waiting lane, so the other three hold what can be reviewed now.
+[lanes.waiting]
+drafts = true
+labels = [
+  # Waiting on the author: work in progress, changes asked for, conflicts
+  # with master, or merge rights delegated.
+  "WIP",
+  "awaiting-author",
+  "merge-conflict",
+  "delegated",
+  # Waiting on another pull request, here or upstream.
+  "blocked-by-other-PR",
+  "blocked-by-batt-PR",
+  "blocked-by-core-PR",
+  "blocked-by-qq-PR",
+  "blocked-by-core-release",
+  # Waiting on CI, a decision on Zulip, or the merge queue.
+  "awaiting-CI",
+  "awaiting-zulip",
+  "ready-to-merge",
+  "auto-merge-after-CI",
+  # Waiting for someone to take it over.
+  "help-wanted",
+  "please-adopt",
+]
+
+# Stacks a pull request declares, as Mathlib's template writes them: a line
+# `- [ ] depends on: #123`, ticked once #123 is merged. A bot labels such a
+# pull request blocked-by-other-PR (`dependent-issues.yml`).
+[stacks]
+phrases = ["depends on"]
+
 # The order within a lane: (1 + votes)^votes x (1 + conflicts)^conflicts
 # x (1 + replaced)^replaced / hours^hours. Votes are rare on Mathlib's pull
 # requests (131 of 2,989 had any reaction when M4 began), so conflicts and

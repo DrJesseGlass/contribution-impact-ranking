@@ -215,12 +215,13 @@ fn a_stack_head_is_sized_by_its_own_commits() {
     let scored = score_all();
     let head = &scored[&3668];
     assert!(head.own.own_commits);
-    // +293 -139 of its own: 245 lines of source and 187 of examples.
+    // +293 -139 of its own: 245 lines of source and 187 of examples, or
+    // 228 and 183 with each file at most what its diff changes.
     assert_eq!(
         head.size.classes,
-        BTreeMap::from([("examples", (187, 0.5)), (scores::SOURCE, (245, 1.0))])
+        BTreeMap::from([("examples", (183, 0.5)), (scores::SOURCE, (228, 1.0))])
     );
-    assert_eq!(head.size.effective, 245.0 + 187.0 * 0.5);
+    assert_eq!(head.size.effective, 228.0 + 183.0 * 0.5);
     // Not stacked: the whole diff, tests at a quarter.
     let base = &scored[&3667];
     assert!(!base.own.own_commits);

@@ -5,7 +5,6 @@
 use anyhow::{Result, bail};
 
 use crate::checks;
-use crate::order::Lane;
 use crate::report::Report;
 
 /// One day's counts, column by column: the day the snapshot was brought
@@ -25,7 +24,7 @@ pub fn counts(report: &Report) -> Result<Vec<(String, String)>> {
         ),
         ("issues".to_string(), report.open_issues.to_string()),
     ];
-    for lane in Lane::ALL {
+    for lane in report.lanes_shown() {
         let count = report.lanes.get(&lane).map_or(0, Vec::len);
         row.push((lane.name().to_string(), count.to_string()));
     }

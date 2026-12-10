@@ -17,8 +17,8 @@ use std::fmt::Write as _;
 use super::text::{
     describe_also, describe_classes, describe_closed, describe_duplicate, describe_edits,
     describe_fixes, describe_hours, describe_radius, describe_reach, describe_reasons,
-    describe_shared, describe_stack, describe_too_large, describe_topics, review_time,
-    why_duplicate,
+    describe_shared, describe_stack, describe_too_large, describe_topics, describe_waiting,
+    review_time, why_duplicate,
 };
 use super::{BumpReport, Bumped, ChangeReport, IssueReport, Report};
 use crate::checks::{self, Check};
@@ -45,7 +45,22 @@ fn purpose(lane: Lane) -> &'static str {
         Lane::Fast => "Low risk, reviewed in batches.",
         Lane::Standard => "Medium risk, and low-risk changes that are never batched.",
         Lane::Careful => "High risk: careful files, or many end points edited.",
+        Lane::Waiting => {
+            "Not ready for review, whatever the risk: waiting on the author, another \
+                          pull request or a decision."
+        }
     }
+}
+
+/// What makes a pull request wait, as a sentence after the others on lanes,
+/// or nothing when nothing does.
+fn waiting_rule(report: &Report) -> String {
+    describe_waiting(&report.rules.waiting).map_or_else(String::new, |rule| {
+        format!(
+            " {} isn't ready for review, and goes to the waiting lane whatever its risk.",
+            capitalized(&rule)
+        )
+    })
 }
 
 /// The page's tabs: id and name. Some have a count beside the name, of
@@ -128,9 +143,10 @@ pub fn html(report: &Report, views: &Views) -> Result<String> {
          queues, each reviewed from the top. Risk decides the lane; within a lane, pull requests \
          go by a score that votes, conflicts with other pull requests and copies of repeated code \
          replaced raise, and review time lowers, and a pull request comes after the ones it is \
-         stacked on.</p>\n<div id=\"lanes\"></div>"
+         stacked on.{}</p>\n<div id=\"lanes\"></div>",
+        waiting_rule(report)
     );
-    for lane in Lane::ALL {
+    for lane in report.lanes_shown() {
         lane_table(&mut out, report, lane);
     }
     let _ = writeln!(out, "</section>");
@@ -348,14 +364,21 @@ fn todo(out: &mut String, report: &Report) {
          <a href=\"#term-conflicts\">conflict</a> with, over their review time. Review time \
          comes from \
          <a href=\"#term-effective-lines\">effective lines</a>: lines changed, weighted by the \
-         kind of file, at {:.0} an hour. Each term is explained under \
+         kind of file, at {:.0} an hour.{} Each term is explained under \
          <a href=\"#glossary\">How to read this report</a>, after these lists.</p>\n\
          <div class=\"todo-lists\">\n<div>\n<h4>Review next</h4>",
         report.changes.len(),
         kinds(report, "or"),
-        report.lines_per_hour
+        report.lines_per_hour,
+        match report.lanes.get(&Lane::Waiting).map_or(0, Vec::len) {
+            0 => waiting_rule(report),
+            n => format!(
+                "{} Of the open pull requests, {n} wait, and the lanes below hold the rest.",
+                waiting_rule(report)
+            ),
+        }
     );
-    for lane in Lane::ALL {
+    for lane in Lane::REVIEW {
         let numbers = report.lanes.get(&lane).map_or(&[][..], Vec::as_slice);
         let name = lane.name();
         let _ = writeln!(
@@ -549,7 +572,8 @@ fn tally(report: &Report, numbers: &[u64]) -> String {
 
 fn summary(out: &mut String, report: &Report) {
     let in_lane = |lane: Lane| report.lanes.get(&lane).map_or(0, Vec::len);
-    let lanes: Vec<String> = Lane::ALL
+    let lanes: Vec<String> = report
+        .lanes_shown()
         .iter()
         .map(|&lane| {
             format!(
@@ -741,7 +765,14 @@ fn row(out: &mut String, report: &Report, change: &ChangeReport) {
     } else {
         ""
     };
-    let _ = write!(out, "<small>{draft}{}</small>", meta.join(", "));
+    // What it waits on, a draft's tag aside.
+    let waits: String = change
+        .waiting
+        .iter()
+        .filter(|reason| !(change.draft && *reason == "draft"))
+        .map(|reason| format!("<span class=\"tag\">{}</span> ", esc(reason)))
+        .collect();
+    let _ = write!(out, "<small>{draft}{waits}{}</small>", meta.join(", "));
     if !change.topics.is_empty() {
         let _ = write!(
             out,
@@ -938,12 +969,21 @@ fn why_place(report: &Report, change: &ChangeReport) -> String {
             esc(change.compared_with(&report.rev))
         ));
     }
+    if !change.waiting.is_empty() {
+        why.push(format!(
+            "waiting ({}), so in the waiting lane",
+            esc(&change.waiting.join(", "))
+        ));
+    }
     if change.draft {
         // A change stacked on it, or its cluster, can take it ahead of
         // ready ones; the reasons below say which.
         why.push(
-            if change.ahead_of_ready {
+            if change.ahead_of_ready || change.lane == Lane::Waiting && report.rules.waiting.drafts
+            {
                 "a draft"
+            } else if change.lane == Lane::Waiting {
+                "a draft, so after the others"
             } else {
                 "a draft, so after those ready"
             }
@@ -1225,14 +1265,19 @@ fn stacks(out: &mut String, report: &Report) {
 /// Which pull requests to merge together: a plan per lane and per topic,
 /// and the drawing of the one chosen.
 fn together(out: &mut String, report: &Report) {
+    let waiting = if report.lanes_shown().contains(&Lane::Waiting) {
+        " Those in the waiting lane aren't considered."
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         "<section id=\"together\" class=\"tab\">\n<h2>Merge together</h2>\n<p class=\"intro\">Of \
          each lane's first {} pull requests, and each topic's, the set worth most that merges \
          together: no two in it conflict or look like the same work, and one stacked on others \
-         comes after them. Merge it from the top. The rest are left out, each with why, and the \
-         open pull requests listed after it then need a rebase. Choose a topic above for its \
-         plan.</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
+         comes after them.{waiting} Merge it from the top. The rest are left out, each with why, \
+         and the open pull requests listed after it then need a rebase. Choose a topic above for \
+         its plan.</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
         plans::FIRST
     );
     if report.together.is_empty() {
@@ -2104,6 +2149,22 @@ fn member_with(report: &Report, number: u64, more: &str) -> String {
     }
 }
 
+/// How descriptions declare stacks, after "Stacks hold other pull
+/// requests' commits", or nothing.
+fn declared(phrases: &[String]) -> String {
+    let quoted: Vec<String> = phrases.iter().map(|p| format!("\"{p}\"")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [one] => format!(
+            ", or say in their description that they are built on them, on a line that starts with {one}, its box unticked"
+        ),
+        [rest @ .., last] => format!(
+            ", or say in their description that they are built on them, on a line that starts with {} or {last}, its box unticked",
+            rest.join(", ")
+        ),
+    }
+}
+
 /// A link to a change's row.
 fn link(number: u64) -> String {
     format!("<a href=\"#pr-{number}\">#{number}</a>")
@@ -2237,11 +2298,12 @@ fn glossary(out: &mut String, report: &Report) {
             format!(
                 "High risk goes to the careful lane. Low risk goes to the fast lane, to review in \
                  batches: several small changes read and merged at one sitting. The rest is the \
-                 standard lane{unbatched}. Within a lane, pull requests go by a score, {score}; \
-                 then the quicker review, then the older; drafts go last. Two rules then \
+                 standard lane{unbatched}.{} Within a lane, pull requests go by a score, \
+                 {score}; then the quicker review, then the older; drafts go last. Two rules then \
                  move some: a pull request comes after the ones it is stacked on, and the members \
                  of a cluster of duplicates follow the first of them in the lane, so copies of \
-                 the same work are reviewed together. Each place says why it is there."
+                 the same work are reviewed together. Each place says why it is there.",
+                waiting_rule(report)
             ),
         ),
         (
@@ -2380,11 +2442,13 @@ fn glossary(out: &mut String, report: &Report) {
         (
             "work-graph",
             "Work graph",
-            "Stacks hold other pull requests' commits. Duplicates look like the same work, by \
-             the evidence each pair gives; a cluster of duplicates is joined pair by pair, so two \
-             of its members may only be alike through a third. Overlaps change the same functions \
-             or types, so merging one may make the other conflict."
-                .to_string(),
+            format!(
+                "Stacks hold other pull requests' commits{}. Duplicates look like the same work, \
+                 by the evidence each pair gives; a cluster of duplicates is joined pair by pair, \
+                 so two of its members may only be alike through a third. Overlaps change the \
+                 same functions or types, so merging one may make the other conflict.",
+                declared(&report.rules.declared)
+            ),
         ),
     ];
     let _ = writeln!(

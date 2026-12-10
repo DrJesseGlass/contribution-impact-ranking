@@ -66,7 +66,7 @@ pub fn votes<'a>(
 }
 
 /// What a change is judged by: lines changed per path, for a stacked
-/// change in its own commits.
+/// change in its own commits, each file at most what its diff changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Own {
     pub files: BTreeMap<String, u64>,
@@ -78,8 +78,32 @@ pub struct Own {
 impl Own {
     pub fn of(item: &Item, stack: Option<&Stack>) -> Self {
         if let Some(stack) = stack {
+            // Its own commits' lines, summed, count a line changed twice
+            // twice, as a long-lived branch that reworks a file does: on
+            // Mathlib, 1.6 million lines in the stacks of 2026-12-09, where
+            // their diffs change 0.24 million of them. Its diff counts each
+            // once, but holds its bases' work too, so a file counts the
+            // less of the two. A file the diff doesn't list, its commits
+            // changed and changed back, unless the source listed only some.
+            let change = item.change.as_ref();
+            let listed: BTreeMap<&str, u64> = change
+                .into_iter()
+                .flat_map(|c| &c.files)
+                .map(|f| (f.path.as_str(), f.additions + f.deletions))
+                .collect();
+            let complete =
+                change.is_some_and(|c| !c.files.is_empty() && c.files.len() as u64 >= c.file_count);
+            let files = stack
+                .files
+                .iter()
+                .filter_map(|(path, &lines)| match listed.get(path.as_str()) {
+                    Some(&diff) => Some((path.clone(), lines.min(diff))),
+                    None if complete => None,
+                    None => Some((path.clone(), lines)),
+                })
+                .collect();
             return Self {
-                files: stack.files.clone(),
+                files,
                 own_commits: true,
                 partial: false,
             };
@@ -645,6 +669,41 @@ mod tests {
         let own = Own::of(&item, Some(&stack));
         assert!(own.own_commits);
         assert_eq!(setup().scorer.size(&own).effective, 7.0);
+    }
+
+    #[test]
+    fn a_stacked_change_counts_a_file_at_most_as_its_diff_does() {
+        // Its own commits change lib.rs 900 lines, reworking it, where its
+        // diff changes 500; and ops.rs, which its diff doesn't list.
+        let item = change(&[
+            ("core/src/lib.rs", Modified, 500),
+            ("core/src/tensor.rs", Modified, 40),
+        ]);
+        let stack = Stack {
+            number: 1,
+            bases: vec![2],
+            new_commits: 30,
+            new_merges: 0,
+            additions: 900,
+            deletions: 0,
+            files: BTreeMap::from([
+                ("core/src/lib.rs".to_string(), 900),
+                ("core/src/tensor.rs".to_string(), 10),
+                ("core/src/ops.rs".to_string(), 60),
+            ]),
+        };
+        let own = Own::of(&item, Some(&stack));
+        assert_eq!(
+            own.files,
+            BTreeMap::from([
+                ("core/src/lib.rs".to_string(), 500),
+                ("core/src/tensor.rs".to_string(), 10),
+            ])
+        );
+        // Listed only in part, a file the list lacks keeps its commits'.
+        let mut partial = item.clone();
+        partial.change.as_mut().unwrap().file_count = 3;
+        assert_eq!(Own::of(&partial, Some(&stack)).files["core/src/ops.rs"], 60);
     }
 
     #[test]

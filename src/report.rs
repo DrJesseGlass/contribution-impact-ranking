@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::checks::{Check, Checker, Subject};
 use crate::classify::{Classifier, Touch};
 use crate::codegraph::CodeGraph;
-use crate::config::Rank;
+use crate::config::{Rank, Stacks, Waiting};
 use crate::conflicts::Conflicts;
 use crate::fixes::{Finder, How};
 use crate::fixtures::to_ascii_json;
@@ -123,6 +123,16 @@ pub struct Rules {
     pub depended_on: Vec<String>,
     /// Types never reviewed in a batch, so never in the fast lane.
     pub unbatched: Vec<String>,
+    /// What makes a change wait, in the waiting lane.
+    #[serde(skip_serializing_if = "waits_for_nothing")]
+    pub waiting: Waiting,
+    /// The phrases a description declares the changes it is built on with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declared: Vec<String>,
+}
+
+fn waits_for_nothing(waiting: &Waiting) -> bool {
+    !waiting.any()
 }
 
 #[derive(Debug, Serialize)]
@@ -159,6 +169,10 @@ pub struct ChangeReport {
     pub partial: bool,
     pub risk: Risk,
     pub votes: Votes,
+    /// Why it isn't ready for review (see [`Waiting::reasons`]): it is in
+    /// the waiting lane when this is not empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
     pub lane: Lane,
     /// Its place in its lane's review order ([`Report::lanes`]), from 1.
     pub rank: usize,
@@ -319,6 +333,10 @@ pub struct Inputs<'a> {
     pub topics: &'a Topics,
     /// Types never reviewed in a batch (`[lanes] unbatched`).
     pub unbatched: &'a [String],
+    /// What makes a change wait (`[lanes.waiting]`).
+    pub waiting: &'a Waiting,
+    /// How descriptions declare stacks (`[stacks]`).
+    pub stacks: &'a Stacks,
     /// The exponents of the review order's factors (`[rank]`).
     pub rank: &'a Rank,
     /// Every stored item of the repository, changes and issues.
@@ -467,6 +485,19 @@ impl Report {
         // says it fixes the same issue, but is neither stacked on it nor
         // the same work.
         let branch = |n: u64| gathered.branch(n);
+        // The changes compared that each declares itself built on.
+        let finder = Finder::new(repo);
+        let declared: workgraph::Declared = changes
+            .values()
+            .filter_map(|item| {
+                let bases: BTreeSet<u64> = finder
+                    .declared(&item.body, &inputs.stacks.phrases)
+                    .into_iter()
+                    .filter(|base| *base != item.number && changes.contains_key(base))
+                    .collect();
+                (!bases.is_empty()).then(|| (item.number, bases.into_iter().collect()))
+            })
+            .collect();
         let mut by_branch: BTreeMap<Option<&str>, Vec<&Facts>> = BTreeMap::new();
         for facts in &gathered.facts {
             by_branch
@@ -476,7 +507,7 @@ impl Report {
         }
         let mut stacks: Vec<Stack> = by_branch
             .values()
-            .flat_map(|facts| workgraph::stacks_of(facts))
+            .flat_map(|facts| workgraph::stacks_of(facts, &declared))
             .collect();
         let at: HashMap<u64, usize> = gathered
             .facts
@@ -495,6 +526,7 @@ impl Report {
                     facts,
                     title: &item.title,
                     closes: item.change.as_ref().map_or(&[], |change| &change.closes),
+                    declares: declared.get(&facts.number).map_or(&[], Vec::as_slice),
                 })
             })
             .collect();
@@ -505,7 +537,6 @@ impl Report {
         let duplicates = workgraph::duplicates_by(&works, branch);
         let clusters = workgraph::clusters(&duplicates);
 
-        let finder = Finder::new(repo);
         let checker = Checker {
             repo,
             classifier,
@@ -533,8 +564,14 @@ impl Report {
             // Scores are judged on the revision the classification is: a
             // moved head's stack and facts describe a newer one, so they are
             // left out and the snapshot's files stand.
-            let stack = stacks.iter().find(|stack| stack.number == item.number);
-            let own = Own::of(item, stack.filter(|_| current.is_some()));
+            // A change declared built on others whose commits it doesn't
+            // hold has only its own: its diff is its size, which summing
+            // its commits would overstate where they change a line twice.
+            let stack = stacks.iter().find(|stack| {
+                stack.number == item.number
+                    && current.is_some_and(|facts| stack.new_commits < facts.commits.len())
+            });
+            let own = Own::of(item, stack);
             let risk = scorer.risk(classifier, &own, &classification, current);
             let fixes = finder.fixes(item, |number| issues.contains_key(&number));
             let votes = scores::votes(item, &fixes, |issue| {
@@ -606,12 +643,15 @@ impl Report {
                 }))
                 .collect();
             change_topics.sort_by(|a, b| a.name.cmp(&b.name));
+            let change = item.change.as_ref();
+            let draft = change.is_some_and(|c| c.draft);
+            let waiting = inputs.waiting.reasons(draft, &item.labels);
             let lane = order::lane(
+                !waiting.is_empty(),
                 risk.tier,
                 classification.types.iter().map(|t| t.name.as_str()),
                 inputs.unbatched,
             );
-            let change = item.change.as_ref();
             let (bumps, beyond_manifests) = bumps_of(current);
             let size = scorer.size(&own);
             let claims = finder.claims(item, |number| issues.contains_key(&number));
@@ -626,7 +666,7 @@ impl Report {
                 title: item.title.clone(),
                 url: item.url.clone(),
                 author: item.author.clone(),
-                draft: change.is_some_and(|c| c.draft),
+                draft,
                 created_at: item.created_at,
                 updated_at: item.updated_at,
                 additions: change.map_or(0, |c| c.additions),
@@ -644,6 +684,7 @@ impl Report {
                 partial: own.partial,
                 risk,
                 votes,
+                waiting,
                 lane,
                 rank: 0,
                 ahead_of_ready: false,
@@ -703,9 +744,10 @@ impl Report {
             })
             .collect();
         let lanes = order::review_order(&candidates, inputs.rank);
+        // A draft waiting is behind no ready change, as none is ready there.
         let ready: HashSet<u64> = candidates
             .iter()
-            .filter(|c| !c.draft)
+            .filter(|c| !c.draft && c.lane != Lane::Waiting)
             .map(|c| c.number)
             .collect();
         for numbers in lanes.values() {
@@ -842,6 +884,8 @@ impl Report {
                 low_types: scorer.low_types().map(String::from).collect(),
                 depended_on: scorer.depended_on().map(String::from).collect(),
                 unbatched: inputs.unbatched.to_vec(),
+                waiting: inputs.waiting.clone(),
+                declared: inputs.stacks.phrases.clone(),
             },
         };
         report.count_topics(topics);
@@ -894,6 +938,16 @@ impl Report {
     /// The commit's first 12 characters, or all of a shorter one.
     pub fn short_commit(&self) -> &str {
         &self.commit[..12.min(self.commit.len())]
+    }
+
+    /// The lanes the report shows: the waiting lane only when the target
+    /// says what makes a change wait, or one does.
+    pub fn lanes_shown(&self) -> Vec<Lane> {
+        let waiting = self.rules.waiting.any() || self.lanes.contains_key(&Lane::Waiting);
+        Lane::ALL
+            .into_iter()
+            .filter(|&lane| lane != Lane::Waiting || waiting)
+            .collect()
     }
 
     pub fn change(&self, number: u64) -> Option<&ChangeReport> {

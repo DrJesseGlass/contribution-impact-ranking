@@ -117,6 +117,8 @@ fn built_landing(
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        waiting: &config.lanes.waiting,
+        stacks: &config.stacks,
         rank: &config.rank,
         items: &items.items,
         numbers,
@@ -308,8 +310,9 @@ fn the_3668_stack_shows_its_bases_and_comes_after_them() {
     )));
     assert!(
         head.contains(
-            "338 lines, 51 min<small>in its own commits; source 245, examples 187 at 0.5"
-        )
+            "320 lines, 48 min<small>in its own commits; source 228, examples 183 at 0.5"
+        ),
+        "{head}"
     );
     assert!(row(&html, 3684).contains(&format!("stacked on {}:", link(3682))));
     assert!(row(&html, 3667).contains(&format!("base of {}", link(3668))));
@@ -370,7 +373,8 @@ fn the_qwen3_embedding_model_add_shows_what_else_it_changes() {
 #[test]
 fn every_format_has_the_same_order_and_is_ascii() {
     let (report, views) = views();
-    let order: Vec<(String, String, String)> = Lane::ALL
+    let order: Vec<(String, String, String)> = report
+        .lanes_shown()
         .iter()
         .flat_map(|lane| {
             report.lanes[lane]
@@ -411,7 +415,7 @@ fn every_format_has_the_same_order_and_is_ascii() {
     assert_eq!(head["risk"]["tier"], "medium");
     assert_eq!(
         head["size"]["classes"]["examples"],
-        serde_json::json!([187, 0.5])
+        serde_json::json!([183, 0.5])
     );
 
     let html = report::html(&report, &views).unwrap();
@@ -662,7 +666,7 @@ fn conflicts_raise_a_score_and_each_row_lists_them() {
     let stale = report.change(3668).unwrap();
     assert!(stale.conflicts_with_rev && stale.conflicts.is_empty());
     assert!(row(&html, 3668).contains(&format!(
-        "<small>score {:.1}: no votes, over 51 min; it conflicts with <code>upstream/main</code>, \
+        "<small>score {:.1}: no votes, over 48 min; it conflicts with <code>upstream/main</code>, \
          so its conflicts with others aren't known",
         stale.score
     )));
@@ -2165,7 +2169,7 @@ fn what_to_do_names_the_next_reviews_and_whom_to_ask() {
     assert!(glossary > todo.find("<h4>May close</h4>").unwrap());
     assert!(todo.contains(&format!(" at {:.0} an hour.", report.lines_per_hour)));
     // Each lane's next three, in its order, with their size and votes.
-    for lane in Lane::ALL {
+    for lane in Lane::REVIEW {
         let name = lane.name();
         let heading = format!("<h5>{}{} lane", name[..1].to_uppercase(), &name[1..]);
         let held = todo_list(todo, &heading);
@@ -2544,7 +2548,7 @@ fn a_days_counts_are_the_reports() {
         .count();
     assert_eq!(report.open_issues, open);
     assert!(report.issues.len() < open, "{}", report.issues.len());
-    for lane in Lane::ALL {
+    for lane in Lane::REVIEW {
         assert_eq!(value(lane.name()), report.lanes[&lane].len().to_string());
     }
     // #3582 is closed, and three open pull requests still fix it.
@@ -3381,4 +3385,171 @@ fn changes_on_another_branch_are_compared_only_with_changes_there() {
             .any(|d| d.pair == (4079, 4082))
     );
     assert_eq!(together_on.stack(3668).unwrap().bases.len(), 4);
+}
+
+#[test]
+fn changes_not_ready_wait_apart_and_descriptions_declare_stacks() {
+    let text = format!(
+        "{}\n[lanes.waiting]\ndrafts = true\nlabels = [\"awaiting-author\", \"WIP\"]\n\
+         [stacks]\nphrases = [\"depends on\"]\n",
+        candle_config()
+    );
+    let edit = |items: &mut Vec<Item>, _: &mut GitFixture| {
+        for item in items.iter_mut() {
+            match item.number {
+                // Built on the draft, #3458 comes after it.
+                3458 => {
+                    item.labels.push("awaiting-author".into());
+                    item.body = format!("{}\n- [ ] depends on: #3768", item.body);
+                }
+                // Built on #3724, #3823 is no longer the same work.
+                3823 => item.body = format!("{}\n- [ ] Depends on #3724", item.body),
+                // #4160 shares no commits with #3082, and is built on it;
+                // #3216 is merged, its box ticked.
+                4160 => {
+                    item.body = format!(
+                        "{}\n\n- [ ] depends on: #3082\n- [x] depends on: #3216",
+                        item.body
+                    )
+                }
+                _ => {}
+            }
+        }
+    };
+    let (report, views) = built_editing(&[], &text, edit);
+    let change = |n: u64| report.change(n).unwrap();
+
+    // #3768 is the fixture's one draft; ahead of #3458, it is ahead of
+    // none ready.
+    assert_eq!(report.lanes[&Lane::Waiting], [3768, 3458]);
+    assert_eq!(change(3458).waiting, ["awaiting-author"]);
+    assert_eq!(change(3768).waiting, ["draft"]);
+    assert_eq!((change(3768).lane, change(3768).rank), (Lane::Waiting, 1));
+    assert!(!change(3768).ahead_of_ready);
+    assert_eq!(report.stack(3458).unwrap().bases, [3768]);
+    assert!(report.stack(3823).unwrap().bases.contains(&3724));
+    assert!(!report.duplicates_of(3823).any(|(n, _)| n == 3724));
+    for lane in Lane::REVIEW {
+        let numbers = report.lanes.get(&lane).map_or(&[][..], Vec::as_slice);
+        assert!(!numbers.contains(&3458) && !numbers.contains(&3768));
+    }
+    assert!(
+        report
+            .changes
+            .iter()
+            .all(|c| c.waiting.is_empty() == (c.lane != Lane::Waiting))
+    );
+    assert_eq!(report.lanes_shown(), Lane::ALL);
+
+    // #4160 is stacked on #3082 alone; holding none of its commits, its
+    // size is its own diff, as before.
+    let stack = report.stack(4160).unwrap();
+    assert_eq!(stack.bases, [3082]);
+    assert!(!change(4160).own_commits);
+    assert_eq!(change(3082).base_of, [4160]);
+    assert!(report.stack(3216).is_none() && change(3216).base_of.is_empty());
+    assert!(report.series.contains(&vec![3082, 4160]));
+    if change(3082).lane == change(4160).lane {
+        assert!(change(3082).rank < change(4160).rank);
+    }
+
+    let text_report = report::text(&report);
+    assert!(text_report.contains(
+        "waiting: a draft, or one labeled awaiting-author or WIP isn't ready for review, and \
+         goes to the waiting lane"
+    ));
+    assert!(text_report.contains("lane waiting, 1 of 2, score"));
+    assert!(text_report.contains("; waiting: awaiting-author\n"));
+    let lanes_line = text_report
+        .lines()
+        .find(|l| l.starts_with("lanes: "))
+        .unwrap();
+    assert!(lanes_line.ends_with(", waiting 2"), "{lanes_line}");
+
+    let csv = report::csv(&report);
+    let header = fields(csv.lines().next().unwrap());
+    let at = |name: &str| header.iter().position(|c| c == name).unwrap();
+    let line = csv
+        .lines()
+        .find(|l| fields(l)[at("number")] == "3458")
+        .unwrap();
+    assert_eq!(fields(line)[at("lane")], "waiting");
+    assert_eq!(fields(line)[at("waiting")], "awaiting-author");
+
+    let html = report::html(&report, &views).unwrap();
+    assert!(html.contains("<section id=\"lane-waiting\" class=\"lane\">"));
+    assert!(html.contains(
+        " A draft, or one labeled awaiting-author or WIP isn&#39;t ready for review, and goes to \
+         the waiting lane whatever its risk."
+    ));
+    assert!(html.contains("Of the open pull requests, 2 wait, and the lanes below hold the rest."));
+    assert!(row(&html, 3458).contains("<span class=\"tag\">awaiting-author</span>"));
+    assert!(row(&html, 3458).contains("waiting (awaiting-author), so in the waiting lane"));
+    assert!(row(&html, 3768).contains("waiting (draft), so in the waiting lane; a draft"));
+    assert!(html.contains("on a line that starts with &quot;depends on&quot;, its box unticked"));
+    // No "review next" list for the waiting lane.
+    let todo = part(&html, "<h4>Review next</h4>");
+    assert!(!todo.contains("Waiting lane"));
+    assert_eq!(views.lanes[&Lane::Waiting], 2);
+    assert_eq!(views.prs[&3458].waiting, ["awaiting-author"]);
+
+    let counts = history::counts(&report).unwrap();
+    assert!(counts.contains(&("waiting".to_string(), "2".to_string())));
+    assert!(
+        together::lanes(&report, 5)
+            .iter()
+            .all(|scope| !matches!(scope, Scope::Lane(Lane::Waiting, _)))
+    );
+    // A topic's plan considers none that waits, as the page says; one
+    // chosen that waits is left out, with why, as a draft is.
+    let relations = Relations::new(&report);
+    let topic = Scope::Topic("model-abstraction/kv-cache".into(), 12);
+    let plan = together::plan(&report, &relations, &topic);
+    assert_eq!(plan.considered, [3236, 4113, 3684, 3665]);
+    let plan = together::plan(&report, &relations, &Scope::Chosen(vec![3236, 3458]));
+    assert_eq!(
+        why(&plan, 3458),
+        Some(Why::Waiting {
+            reasons: vec!["awaiting-author".into()]
+        })
+    );
+    assert!(html.contains("comes after them. Those in the waiting lane aren't considered."));
+    let json = report.json().unwrap();
+    assert!(json.contains("\"waiting\": [\n        \"awaiting-author\"\n      ]"));
+
+    // Without `[lanes.waiting]`, no lane waits, and none is shown.
+    let (plain, plain_views) = built_editing(&[], &candle_config(), edit);
+    assert!(plain.changes.iter().all(|c| c.waiting.is_empty()));
+    assert_eq!(plain.lanes_shown(), Lane::REVIEW);
+    assert!(!plain.lanes.contains_key(&Lane::Waiting));
+    assert!(!plain_views.lanes.contains_key(&Lane::Waiting));
+    let html = report::html(&plain, &plain_views).unwrap();
+    assert!(!html.contains("lane-waiting") && !html.contains("waiting lane"));
+    let relations = Relations::new(&plain);
+    let topic = Scope::Topic("model-abstraction/kv-cache".into(), 12);
+    let plan = together::plan(&plain, &relations, &topic);
+    assert_eq!(plan.considered, [3236, 4113, 3684, 3665, 3768]);
+    assert!(!html.contains("&quot;depends on&quot;"));
+    assert!(!report::text(&plain).contains("waiting"));
+    assert!(!plain.json().unwrap().contains("\"waiting\""));
+    assert!(
+        !history::counts(&plain)
+            .unwrap()
+            .iter()
+            .any(|(c, _)| c == "waiting")
+    );
+    assert!(plain.duplicates_of(3823).any(|(n, _)| n == 3724));
+    // Nor is #4160 stacked, with no phrase to declare it by.
+    assert!(plain.stack(4160).is_none());
+    assert_eq!(plain.change(4160).unwrap().size, change(4160).size);
+
+    // A target that says what makes a change wait shows the lane, though
+    // none waits.
+    let none_wait = format!("{}\n[lanes.waiting]\nlabels = [\"WIP\"]\n", candle_config());
+    let (quiet, quiet_views) = built_editing(&[], &none_wait, |_, _| {});
+    assert_eq!(quiet.lanes_shown(), Lane::ALL);
+    assert!(!quiet.lanes.contains_key(&Lane::Waiting));
+    assert_eq!(quiet_views.lanes[&Lane::Waiting], 0);
+    let html = report::html(&quiet, &quiet_views).unwrap();
+    assert!(html.contains("<section id=\"lane-waiting\" class=\"lane\">"));
 }

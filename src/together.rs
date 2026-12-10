@@ -69,6 +69,9 @@ pub struct LeftOut {
 pub enum Why {
     /// A draft isn't ready to merge.
     Draft,
+    /// It isn't ready for review, for these reasons (the target's
+    /// `[lanes.waiting]`), so isn't ready to merge.
+    Waiting { reasons: Vec<String> },
     /// It lands on this branch, not the revision's.
     OtherBranch { branch: String },
     /// It doesn't merge cleanly onto the revision.
@@ -93,6 +96,7 @@ impl Why {
     pub fn describe(&self, link: &dyn Fn(u64) -> String, name: &dyn Fn(&str) -> String) -> String {
         match self {
             Why::Draft => "a draft".to_string(),
+            Why::Waiting { reasons } => format!("waiting ({})", reasons.join(", ")),
             Why::OtherBranch { branch } => format!("lands on {}, not the revision", name(branch)),
             Why::ConflictsWithRev => {
                 "conflicts with the revision, so needs a rebase first".to_string()
@@ -150,8 +154,9 @@ pub struct Edge {
 pub enum Scope {
     /// A lane's first `n` changes, in its order.
     Lane(Lane, usize),
-    /// A topic's first `n` changes in review order, ready ones first. A
-    /// change with a subtopic has its topic too.
+    /// A topic's first `n` changes in review order, ready ones first, and
+    /// none in the waiting lane, as a lane's are of a review lane. A change
+    /// with a subtopic has its topic too.
     Topic(String, usize),
     /// These changes, each once.
     Chosen(Vec<u64>),
@@ -177,7 +182,7 @@ impl Scope {
                 let mut of: Vec<_> = report
                     .changes
                     .iter()
-                    .filter(|c| c.has_topic(topic))
+                    .filter(|c| c.has_topic(topic) && c.lane != Lane::Waiting)
                     .collect();
                 of.sort_by_key(|c| (c.draft, c.lane, c.rank, c.number));
                 of.iter().take(*n).map(|c| c.number).collect()
@@ -195,7 +200,7 @@ impl Scope {
 }
 
 /// The plans the report's page holds: of each lane's first [`FIRST`]
-/// changes, and of each topic's with two or more, each merged with git
+/// changes, and of each topic's with two or more to consider, each merged with git
 /// onto `rev` from the changes' `heads`.
 pub fn plans(
     report: &Report,
@@ -208,8 +213,8 @@ pub fn plans(
     let topics = report
         .topics
         .iter()
-        .filter(|t| t.changes >= 2)
-        .map(|t| Scope::Topic(t.name.clone(), FIRST));
+        .map(|t| Scope::Topic(t.name.clone(), FIRST))
+        .filter(|scope| scope.changes(report).len() >= 2);
     // Each plan's merges wait on git: they are made several at a time.
     let scopes: Vec<Scope> = lanes.into_iter().chain(topics).collect();
     parallel(&scopes, |scope| {
@@ -219,9 +224,9 @@ pub fn plans(
     })
 }
 
-/// The first `first` of each lane that holds changes.
+/// The first `first` of each lane that holds changes ready for review.
 pub fn lanes(report: &Report, first: usize) -> Vec<Scope> {
-    Lane::ALL
+    Lane::REVIEW
         .into_iter()
         .filter(|lane| report.lanes.get(lane).is_some_and(|l| !l.is_empty()))
         .map(|lane| Scope::Lane(lane, first))
@@ -275,6 +280,13 @@ fn choose(
             left_out.insert(n, why.clone());
         } else if change.draft {
             left_out.insert(n, Why::Draft);
+        } else if !change.waiting.is_empty() {
+            left_out.insert(
+                n,
+                Why::Waiting {
+                    reasons: change.waiting.clone(),
+                },
+            );
         } else if let Some(branch) = &change.branch {
             left_out.insert(
                 n,
@@ -865,6 +877,9 @@ mod tests {
         let files = |n: usize| (1..=n).map(|i| format!("f{i}")).collect::<Vec<_>>();
         let said: Vec<String> = [
             Why::Draft,
+            Why::Waiting {
+                reasons: vec!["awaiting-author".into(), "WIP".into()],
+            },
             Why::ConflictsWithRev,
             Why::SameWork { with: 2 },
             Why::Conflicts {
@@ -883,6 +898,7 @@ mod tests {
             said,
             [
                 "a draft",
+                "waiting (awaiting-author, WIP)",
                 "conflicts with the revision, so needs a rebase first",
                 "the same work as [2]",
                 "conflicts with [3] in `f1`, `f2`, `f3`",

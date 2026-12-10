@@ -5,7 +5,10 @@
 //! split work: high risk goes to the careful lane, low risk to the fast
 //! lane, which is reviewed in batches, and the rest to the standard lane.
 //! A change with a type the config marks unbatched (a performance change,
-//! which needs measurements of its own) never goes to the fast lane.
+//! which needs measurements of its own) never goes to the fast lane. A
+//! change not ready for review, waiting on its author or another change as
+//! the target's `[lanes.waiting]` reads its state, goes to the waiting lane
+//! whatever its risk, so the other three hold only what can be reviewed now.
 //!
 //! Within a lane, changes go by a score, the product of weighted factors
 //! (see [`score`]): the votes a change has and inherits, the other open
@@ -31,28 +34,36 @@ pub enum Lane {
     Fast,
     Standard,
     Careful,
+    Waiting,
 }
 
 impl Lane {
-    pub const ALL: [Lane; 3] = [Lane::Fast, Lane::Standard, Lane::Careful];
+    pub const ALL: [Lane; 4] = [Lane::Fast, Lane::Standard, Lane::Careful, Lane::Waiting];
+
+    /// The lanes changes ready for review go to.
+    pub const REVIEW: [Lane; 3] = [Lane::Fast, Lane::Standard, Lane::Careful];
 
     pub fn name(self) -> &'static str {
         match self {
             Lane::Fast => "fast",
             Lane::Standard => "standard",
             Lane::Careful => "careful",
+            Lane::Waiting => "waiting",
         }
     }
 }
 
-/// The lane for a change of this tier and these types.
+/// The lane for a change of this tier and these types, which `waits` or
+/// not.
 pub fn lane<'a>(
+    waits: bool,
     tier: Tier,
     types: impl IntoIterator<Item = &'a str>,
     unbatched: &[String],
 ) -> Lane {
     let batched = || !types.into_iter().any(|t| unbatched.iter().any(|u| u == t));
     match tier {
+        _ if waits => Lane::Waiting,
         Tier::High => Lane::Careful,
         Tier::Low if batched() => Lane::Fast,
         _ => Lane::Standard,
@@ -236,14 +247,21 @@ mod tests {
     #[test]
     fn the_tier_sets_the_lane_and_unbatched_types_leave_the_fast_one() {
         let unbatched = vec!["cpu-perf".to_string()];
-        assert_eq!(lane(Tier::High, ["docs"], &unbatched), Lane::Careful);
-        assert_eq!(lane(Tier::Medium, ["docs"], &unbatched), Lane::Standard);
-        assert_eq!(lane(Tier::Low, ["docs"], &unbatched), Lane::Fast);
-        assert_eq!(lane(Tier::Low, [], &unbatched), Lane::Fast);
+        assert_eq!(lane(false, Tier::High, ["docs"], &unbatched), Lane::Careful);
         assert_eq!(
-            lane(Tier::Low, ["op-kernel", "cpu-perf"], &unbatched),
+            lane(false, Tier::Medium, ["docs"], &unbatched),
             Lane::Standard
         );
+        assert_eq!(lane(false, Tier::Low, ["docs"], &unbatched), Lane::Fast);
+        assert_eq!(lane(false, Tier::Low, [], &unbatched), Lane::Fast);
+        assert_eq!(
+            lane(false, Tier::Low, ["op-kernel", "cpu-perf"], &unbatched),
+            Lane::Standard
+        );
+        // Waiting, any tier goes to the waiting lane.
+        for tier in [Tier::High, Tier::Medium, Tier::Low] {
+            assert_eq!(lane(true, tier, ["docs"], &unbatched), Lane::Waiting);
+        }
     }
 
     #[test]

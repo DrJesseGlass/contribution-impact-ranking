@@ -53,6 +53,8 @@ fn report() -> Report {
         scorer: &scorer,
         topics: &topics,
         unbatched: &config.lanes.unbatched,
+        waiting: &config.lanes.waiting,
+        stacks: &config.stacks,
         rank: &config.rank,
         items: &items.items,
         numbers: &[],

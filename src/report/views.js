@@ -370,7 +370,8 @@
       parts.push(h('p', { class: 'selection' },
         badge(d.tier), ' ', h('a', { href: d.url }, '#' + state.pr), ' ', d.title,
         h('small', {},
-          d.lane + ' lane, ' + d.rank + ' of ' + V.lanes[d.lane] + '; ' + d.tier + ' risk; ' +
+          d.lane + ' lane, ' + d.rank + ' of ' + V.lanes[d.lane] +
+          (d.waiting ? ', waiting: ' + d.waiting.join(', ') : '') + '; ' + d.tier + ' risk; ' +
           plural(d.votes, 'vote') + '; ' + lines(d.lines) + ', about ' + minutes(d.minutes) + ' to review',
           d.topics.length ? '; ' + d.topics.join(', ') : '', '. ',
           h('a', { href: '#pr-' + state.pr }, 'Its row in the review order'), ', or ',
@@ -928,6 +929,7 @@
     if (d.votes) meta.push(plural(d.votes, 'vote'));
     if (node.also_on.length) meta.push('also on ' + numbered(node.also_on));
     if (d.draft) meta.push('draft');
+    for (const reason of d.waiting || []) if (reason !== 'draft') meta.push(reason);
     const li = h('li', { role: 'treeitem', 'aria-selected': String(n === state.pr) },
       h('button', { type: 'button', class: 'row' + (n === state.pr ? ' selected' : ''), onclick: () => select(n) },
         badge(d.tier), h('span', { class: 'strong' }, '#' + n), h('span', { class: 'title' }, d.title),
@@ -1048,6 +1050,7 @@
   function why(w) {
     switch (w.kind) {
       case 'draft': return 'a draft';
+      case 'waiting': return 'waiting (' + w.reasons.join(', ') + ')';
       case 'other-branch': return 'lands on ' + w.branch;
       case 'conflicts-with-rev': return 'conflicts with the revision';
       case 'same-work': return 'the same work as #' + w.with;
