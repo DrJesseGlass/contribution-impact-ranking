@@ -152,9 +152,9 @@ Milestone 5 makes forks from what the report chooses: a target's revision
 with the best ready pull requests merged in, made again each day, built
 and tested, with the page as its changelog. The first (M5 step 1):
 `together --branch NAME` makes its set a branch of the clone, a merge
-commit per pull request saying which it merges and its place, made the
-same way each time, so the same set makes the same branch. It replaces a
-branch of that name only if the tool made its last commit:
+commit per pull request saying which it merges, made the same way each
+time, so the same set makes the same branch. It replaces a branch of that
+name only if the tool set it last, to where it still is:
 
 ```sh
 cargo run --release -- together --target targets/huggingface-candle.toml \

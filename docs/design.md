@@ -639,8 +639,8 @@ request chosen, since such pairs merge cleanly and there can be many. Below
 the drawing, the plan is written out, as it is without script.
 
 With `--branch NAME`, `together` makes its plan's set a branch of the
-clone, a merge commit per pull request: what a fork of the target holds
-(M5 step 1).
+clone, a merge commit per pull request, by number, each after those it
+is stacked on: what a fork of the target holds (M5 step 1).
 
 ## LLM use (optional, last)
 
@@ -742,9 +742,10 @@ Sections still to come, added by the step that first reads them:
 [hardware]       # M7: concrete machines, each mapped to a [machines] name
 "MacBook Air M1 8GB" = "aarch64"
 
-[fork]           # M4: a fork whose fix branches run each issue's example
+[fork]           # M4, M5: the target's fork
 repository = "owner/lean4"
-branches = "fix/{issue}"
+fixes = "fix/{issue}"    # M4: its fix branches, which run each issue's example
+branch = "next"          # M5: the branch the set the report chooses is merged into
 
 [issues]         # M4: issues to fix go by (1 + votes)^a x w
 votes = 1        # a, the exponent on votes
@@ -1018,8 +1019,9 @@ Plan:
 2. **Built and tested.** The target's config says how to build and test
    it; a set whose build fails is cut at the first merge that fails it,
    which is left out with why, and merged again without it.
-3. **Published.** The target's `[fork]` names the fork's repository and
-   branch; the daily workflow pushes the branch there, with a token that
+3. **Published.** The target's `[fork]` (whose `fixes` are M4's) names
+   the fork's repository and its `branch`; the daily workflow pushes the
+   branch there, with a token that
    can push to that fork alone, and the page says what the fork holds,
    what is left out, and how its build went.
 4. **A fork's set.** Of more than one lane, the first few of each, or
@@ -1032,7 +1034,7 @@ Each step is one PR.
 
 | Step | Scope | Done when |
 |---|---|---|
-| 1 | A branch from a plan. `together --branch NAME`, with a lane, a topic or pull requests, makes the plan's set a branch of the clone: the revision with each pull request merged in the plan's order, as a merge commit of the branch so far and its head, so that one stacked on another merges from it. Its commits are the tool's (`contribution-impact-ranking`), each dated as the later of its parents, so the same set on the same revision makes the same branch, and a day without change has nothing to push; each message names its pull request, links it, and gives its lane, place and score, in ASCII. The work clone makes the commits and keeps the branch as `refs/together/NAME`, which the clone fetches. Made again each time, a branch of the name is replaced only if the tool made its last commit, so never one someone works on, and git won't replace the one checked out; a name git doesn't take, a set none of which merges, and no set at all are refused | Of the 21 open pull requests of this repository's author in Candle, at 27c71477 (2026-12-03), 11 merge together as a branch in 9 s, 46 files and 6,902 lines added: 8 left out conflict with the revision, one is a draft and one the same work as one merged; made again, the branch is the same commit, and a branch of the author's own is refused |
+| 1 | A branch from a plan. `together --branch NAME`, with a lane, a topic or pull requests, makes the plan's set a branch of the clone: the revision with each pull request merged in, as a merge commit of the branch so far and its head, by number, each after those it is stacked on, so that one stacked on another merges from it. Its commits are the tool's (`contribution-impact-ranking`), each dated as the later of its parents, and each message is the pull request's number and title, in ASCII, with nothing that moves with the backlog, such as its place or score: so the same set on the same revision makes the same branch, and a day without change has nothing to push. Nor does a message link the pull request, or any issue its title names, by a URL or `#` and its number: pushed to a fork, a commit that does shows on the issue's timeline, again each day the revision moves. The work clone makes the commits, and the clone fetches them, with the tool named in the branch's reflog. Made again each time, a branch of the name is replaced only if the tool set it last, to where it still is, as its reflog says: so never one someone made, even from the tool's, nor one they moved since; and the one checked out only if it is already there, since git won't move it. A name git doesn't take as it is, a set none of which merges, and no set at all are refused, before the report is built | Of the 21 open pull requests of this repository's author in Candle, at 27c71477 (2026-12-03), 11 merge together as a branch in 9 to 13 s, 46 files and 6,902 lines added: 8 left out conflict with the revision, one is a draft and one the same work as one merged. By number, its tree is the one merging them in the plan's order makes. Made again, the branch is the same commit, checked out or not; a branch of the author's own is refused before the report is built, and one checked out isn't moved |
 
 ### M6: Hugging Face and PyTorch
 

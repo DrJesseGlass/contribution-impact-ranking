@@ -251,10 +251,11 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// Make this branch in the clone: the revision with the set
-        /// merged into it in order, a merge commit per pull request, made
-        /// by this tool. Made again each time, it replaces a branch of the
-        /// name only if this tool made its last commit. Needs a lane, a
-        /// topic or pull requests: the set it is made from.
+        /// merged into it by number, each after those it is stacked on, a
+        /// merge commit per pull request, made by this tool. Made again
+        /// each time, it replaces a branch of the name only if this tool
+        /// set it last, to where it still is. Needs a lane, a topic or pull
+        /// requests: the set it is made from.
         #[arg(long)]
         branch: Option<String>,
         /// Open pull requests to consider, instead of a lane's or topic's.
@@ -697,6 +698,10 @@ fn merge_together(
         json,
         branch,
     } = run;
+    // A branch that won't be made is said before the report is built.
+    if let Some(name) = &branch {
+        repo::branch_to_make(repo_path, name)?;
+    }
     let built = build_report(target, repo_path, rev, db, &[], None)?;
     let report = &built.report;
     // None asked for: each lane that holds pull requests.
@@ -744,8 +749,9 @@ fn merge_together(
         if plan.merge.is_empty() {
             bail!("none of the set merges, so no branch {name} is made");
         }
-        let merges: Vec<(String, String)> = (plan.merge.iter())
-            .map(|&n| (built.heads[&n].clone(), report::merge_message(report, n)))
+        let merges: Vec<(String, String)> = together::branch_order(report, &plan.merge)
+            .into_iter()
+            .map(|n| (built.heads[&n].clone(), report::merge_message(report, n)))
             .collect();
         let tip = built
             .work
