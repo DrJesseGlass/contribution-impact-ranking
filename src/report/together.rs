@@ -170,7 +170,7 @@ pub fn built_text(built: &Built, report: &Report) -> String {
         )
     };
     let printed = |out: &mut String, step: &StepRun| {
-        out.push_str(&format!("{}, of what it printed:\n", took(step)));
+        out.push_str(&format!("{}:\n", took(step)));
         for line in step.output.lines() {
             out.push_str(&format!("      | {line}\n"));
         }
@@ -181,12 +181,17 @@ pub fn built_text(built: &Built, report: &Report) -> String {
             match &broken.why {
                 Breaks::Fails { step } => {
                     out.push_str(&format!(
-                        "  {}: fails {} once merged after those before it, which pass it; the last ",
+                        "  {}: fails {}, twice, once merged after those before it, which pass \
+                         it; ",
                         place(broken.number),
                         step.name
                     ));
                     printed(&mut out, step);
                 }
+                Breaks::Conflicts => out.push_str(&format!(
+                    "  {}: its merge conflicts with those before it, without those above\n",
+                    place(broken.number)
+                )),
                 Breaks::StackedOn { on } => out.push_str(&format!(
                     "  {}: stacked on #{on}, which fails\n",
                     place(broken.number)
@@ -196,14 +201,17 @@ pub fn built_text(built: &Built, report: &Report) -> String {
     }
     match (&built.revision, built.run.failed()) {
         (Some(revision), Some(failed)) => {
-            out.push_str(&format!(
-                "The branch fails {}, and so does {} ({}) itself, so which merge fails it isn't \
-                 known, and none is left out for it; the last ",
-                failed.name,
-                report.rev,
-                report.short_commit()
-            ));
             let step = revision.failed().unwrap_or(failed);
+            let rev = format!("{} ({})", report.rev, report.short_commit());
+            let fails = match step.name == failed.name {
+                true => format!("so does {rev} itself"),
+                false => format!("{rev} itself fails {}, a step before it", step.name),
+            };
+            out.push_str(&format!(
+                "The branch fails {}, and {fails}, twice, so which merge fails the branch's \
+                 step isn't known, and none is left out for it; ",
+                failed.name
+            ));
             printed(&mut out, step);
         }
         _ => {
@@ -216,21 +224,25 @@ pub fn built_text(built: &Built, report: &Report) -> String {
     ascii(&out)
 }
 
+/// When it failed, and how much of what it printed is quoted: from the
+/// line its `quote_from` matches, or its last.
 fn took(step: &StepRun) -> String {
+    let lines = step.output.lines().count();
     format!(
-        "{} lines, after {}",
-        step.output.lines().count(),
-        describe_seconds(step.seconds)
+        "after {}, {lines} line{} of what it printed",
+        describe_seconds(step.seconds),
+        if lines == 1 { "" } else { "s" }
     )
 }
 
-/// `seconds` as seconds under two minutes, else minutes, else hours and
-/// minutes.
+/// `seconds` as seconds under two minutes, else minutes to the nearest,
+/// under two hours of them, else hours and minutes.
 fn describe_seconds(seconds: u64) -> String {
-    match seconds {
-        0..120 => format!("{seconds} s"),
-        120..7200 => format!("{} min", (seconds + 30) / 60),
-        _ => format!("{} h {} min", seconds / 3600, (seconds % 3600 + 30) / 60),
+    let minutes = (seconds + 30) / 60;
+    match (seconds, minutes) {
+        (0..120, _) => format!("{seconds} s"),
+        (_, 0..120) => format!("{minutes} min"),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
     }
 }
 

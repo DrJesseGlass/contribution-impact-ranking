@@ -766,9 +766,11 @@ fn merge_together(
         plan.merge_with(report, &relations, &merges, &report.commit, &built.heads)?;
         plans.push(plan);
     }
-    match json {
-        true => println!("{}", to_ascii_json(&plans)?),
-        false => print!("{}", report::together_text(&plans, report)),
+    // With a branch, the JSON says it too, once made.
+    match (json, &branch) {
+        (true, None) => println!("{}", to_ascii_json(&plans)?),
+        (true, Some(_)) => {}
+        (false, _) => print!("{}", report::together_text(&plans, report)),
     }
     if let Some(name) = branch {
         // One scope was asked for: the branch is its plan's.
@@ -787,7 +789,7 @@ fn merge_together(
             (built.work).make_branch(repo_path, &name, &report.commit, &merges)
         };
         let mut said = String::new();
-        let (merged, tip) = match build {
+        let (merged, tip, branch) = match build {
             true => {
                 let checkout = fork::Checkout::open(repo_path, &checks)?;
                 if let Some(keep) = &keep {
@@ -808,27 +810,65 @@ fn merge_together(
                 let run = |commit: &str| checkout.run(commit, &steps);
                 let branch = fork::build(order, &bases, &report.commit, make, run)?;
                 said.push_str(&report::built_text(&branch, report));
-                (branch.merged.len(), branch.tip)
+                (branch.merged.clone(), branch.tip.clone(), Some(branch))
             }
-            false => {
-                let commits = make(&order)?;
-                let tip = commits.last().unwrap_or(&report.commit).clone();
-                (commits.len(), tip)
-            }
+            false => match make(&order)? {
+                fork::Made::Commits(commits) => {
+                    let tip = commits.last().unwrap_or(&report.commit).clone();
+                    (order, tip, None)
+                }
+                fork::Made::Conflicts(place) => bail!(
+                    "#{} conflicts with those merged before it in the branch's order, so no \
+                     branch {name} is made",
+                    order[place]
+                ),
+            },
         };
         said.push_str(&format!(
-            "Branch {name} at {}: {merged} pull request{} merged onto {rev} ({}).",
+            "Branch {name} at {}: {} pull request{} merged onto {rev} ({}).",
             &tip[..12],
-            if merged == 1 { "" } else { "s" },
+            merged.len(),
+            if merged.len() == 1 { "" } else { "s" },
             &report.commit[..12]
         ));
         // On stdout after the text, or apart from the JSON.
         match json {
-            true => eprintln!("{said}"),
+            true => {
+                eprintln!("{said}");
+                let made = Together {
+                    plans: &plans,
+                    branch: Some(BranchMade {
+                        name: &name,
+                        revision: &report.commit,
+                        tip: &tip,
+                        merged: &merged,
+                        built: branch.as_ref(),
+                    }),
+                };
+                println!("{}", to_ascii_json(&made)?);
+            }
             false => println!("\n{said}"),
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `together --json` with a branch: the plans, and the branch made.
+#[derive(serde::Serialize)]
+struct Together<'a> {
+    plans: &'a [together::Plan],
+    branch: Option<BranchMade<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct BranchMade<'a> {
+    name: &'a str,
+    revision: &'a str,
+    tip: &'a str,
+    /// What it merges, in its order: once built, without those left out.
+    merged: &'a [u64],
+    /// What building it found, with `--build`.
+    built: Option<&'a fork::Built>,
 }
 
 fn related(

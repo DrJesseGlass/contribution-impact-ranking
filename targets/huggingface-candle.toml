@@ -581,7 +581,9 @@ min_tokens = 40
 # tests. A pull request whose merge first fails one is left out
 # (`together --branch --build`).
 # Each run keeps what the last one built, and resolves its dependencies
-# afresh, as CI does: Candle keeps no Cargo.lock.
+# afresh, as CI does: Candle keeps no Cargo.lock. What a failing step
+# printed is quoted from its first error, or its tests' failures: cargo's
+# warnings may follow them.
 [fork]
 keep = ["/target"]
 
@@ -594,18 +596,22 @@ minutes = 10
 name = "check"
 run = ["cargo", "check", "--workspace", "--all-targets"]
 minutes = 60
+quote_from = "^(error|failures:)"
 
 [[fork.steps]]
 name = "clippy"
 run = ["cargo", "clippy", "--workspace", "--tests", "--examples", "--benches", "--", "-D", "warnings"]
 minutes = 60
+quote_from = "^(error|failures:)"
 
 [[fork.steps]]
 name = "test"
 run = ["cargo", "test", "--workspace", "--lib", "--bins", "--tests"]
 minutes = 90
+quote_from = "^(error|failures:)"
 
 [[fork.steps]]
 name = "doc-test"
 run = ["cargo", "test", "--workspace", "--doc"]
 minutes = 60
+quote_from = "^(error|failures:)"

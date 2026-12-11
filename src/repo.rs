@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::fork::Made;
 use crate::items;
 use crate::leanitems;
 use crate::manifest::{self, Bump};
@@ -887,22 +888,24 @@ impl WorkClone {
     /// as [`branch_to_make`] says, so never one someone works on; and git
     /// won't replace the one checked out, unless it is already there. The
     /// branch's commits, a merge each, in order: its last is its tip, and
-    /// with no merges there are none, and the branch is at `rev`.
+    /// with no merges there are none, and the branch is at `rev`; or, with
+    /// the branch left as it was, the place of the merge that conflicts.
     pub fn make_branch(
         &self,
         clone: &Path,
         name: &str,
         rev: &str,
         merges: &[(String, String)],
-    ) -> Result<Vec<String>> {
+    ) -> Result<Made> {
         let tip = branch_to_make(clone, name)?;
         let mut at = rev.to_string();
         let mut commits = Vec::new();
-        for (head, message) in merges {
+        for (place, (head, message)) in merges.iter().enumerate() {
             // git in the work clone, writing its objects there, and
             // committing as the tool at `date`, in UTF-8 whatever the
             // config says, which would otherwise name its encoding.
-            let merged = |args: &[&str], date: &str| -> Result<String> {
+            // merge-tree says a conflict as 1, and nothing more.
+            let merged = |args: &[&str], date: &str| -> Result<Option<String>> {
                 let mut all: Vec<&str> = PINNED.to_vec();
                 all.extend_from_slice(&["-c", "i18n.commitEncoding=UTF-8"]);
                 all.extend_from_slice(args);
@@ -915,6 +918,9 @@ impl WorkClone {
                 let out = git
                     .output()
                     .context("failed to run git; is it installed and on PATH?")?;
+                if args[0] == "merge-tree" && out.status.code() == Some(1) {
+                    return Ok(None);
+                }
                 if !out.status.success() {
                     bail!(
                         "git {} failed in {}{}",
@@ -923,7 +929,7 @@ impl WorkClone {
                         detail(&out.stderr)
                     );
                 }
-                Ok(String::from_utf8(out.stdout)?.trim().to_string())
+                Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()))
             };
             let dates = git(
                 &self.path,
@@ -934,17 +940,20 @@ impl WorkClone {
                 .max()
                 .unwrap_or(0);
             let date = format!("@{date} +0000");
-            // Clean, as the plan's merges were, so just the tree; or it
-            // says so.
+            // Clean, as the plan's merges were, so just the tree; but in
+            // another order, or without some, one may conflict.
             let tree = merged(&["merge-tree", "--write-tree", &at, head], &date)
                 .with_context(|| format!("merging {head} into the branch"))?;
+            let Some(tree) = tree else {
+                return Ok(Made::Conflicts(place));
+            };
             let commit = ["commit-tree", &tree, "-p", &at, "-p", head, "-m", message];
-            at = merged(&commit, &date)?;
+            at = merged(&commit, &date)?.context("commit-tree gave no commit")?;
             commits.push(at.clone());
         }
         // Already there: nothing to set, even on the branch checked out.
         if tip.as_deref() == Some(at.as_str()) {
-            return Ok(commits);
+            return Ok(Made::Commits(commits));
         }
         // The clone fetches it, as the tool for its reflog, from a ref the
         // work clone has only meanwhile: once fetched, the clone keeps it.
@@ -969,7 +978,7 @@ impl WorkClone {
                 detail(&fetched.stderr)
             );
         }
-        Ok(commits)
+        Ok(Made::Commits(commits))
     }
 
     /// Commits in `range`, oldest first, with line counts. Merges have no
@@ -1536,8 +1545,7 @@ impl Merges<'_> {
         // `<path> NUL <attribute> NUL <value> NUL` for each.
         let out = String::from_utf8_lossy(&out);
         let fields: Vec<&str> = out.split('\0').collect();
-        Ok(fields
-            .chunks_exact(3)
+        Ok((fields.as_chunks::<3>().0.iter())
             .filter(|field| match (field[1], field[2]) {
                 (_, "unspecified") => false,
                 // git's text merge, which `merge.default` is pinned to.
@@ -2771,6 +2779,10 @@ end Nat
             .unwrap();
         assert!(later.success());
         let three = git(&root, &["rev-parse", "HEAD"]);
+        // #4 edits line 2 as #1 doesn't.
+        git(&root, &["checkout", "-q", "-b", "four", &main]);
+        write(&root, "a.txt", &lines(&[]).replacen("2\n", "2 other\n", 1));
+        let four = commit(&root, "four");
         git(&root, &["checkout", "-q", "main"]);
         let work = WorkClone::open(&dir.path().join("work.git"), &root).unwrap();
         // A config that would name another encoding in each commit.
@@ -2780,7 +2792,11 @@ end Nat
             .iter()
             .map(|(head, n)| (head.to_string(), format!("Merge #{n}\n\nWhy.\n")))
             .collect();
-        let commits = work.make_branch(&root, "next", &main, &merges).unwrap();
+        let made = |made: Result<Made>| match made.unwrap() {
+            Made::Commits(commits) => commits,
+            Made::Conflicts(place) => panic!("the merge at {place} conflicts"),
+        };
+        let commits = made(work.make_branch(&root, "next", &main, &merges));
         let tip = commits[2].clone();
         assert_eq!(git(&root, &["rev-parse", "next"]), tip);
         let object = git(&root, &["cat-file", "commit", "next"]);
@@ -2814,21 +2830,27 @@ end Nat
         );
         // Made again, it is the same; from fewer, it is replaced.
         assert_eq!(
-            work.make_branch(&root, "next", &main, &merges).unwrap(),
+            made(work.make_branch(&root, "next", &main, &merges)),
             commits
         );
-        let fewer = work
-            .make_branch(&root, "next", &main, &merges[..1])
-            .unwrap();
+        let fewer = made(work.make_branch(&root, "next", &main, &merges[..1]));
         assert_eq!(fewer.len(), 1);
         let fewer = fewer[0].clone();
         assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
-        // From none, it is the revision.
-        assert!(
-            work.make_branch(&root, "bare", &main, &[])
-                .unwrap()
-                .is_empty()
+        // With one whose merge conflicts, it is left as it was, and that
+        // one's place is said.
+        let conflicts = [
+            merges[0].clone(),
+            (four, "Merge #4".into()),
+            merges[2].clone(),
+        ];
+        assert_eq!(
+            work.make_branch(&root, "next", &main, &conflicts).unwrap(),
+            Made::Conflicts(1)
         );
+        assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
+        // From none, it is the revision.
+        assert!(made(work.make_branch(&root, "bare", &main, &[])).is_empty());
         assert_eq!(git(&root, &["rev-parse", "bare"]), main);
         assert_eq!(git(&root, &["rev-parse", "next^2"]), one);
         // Not a branch someone made, even from the tool's.
@@ -2843,8 +2865,8 @@ end Nat
         }
         // Checked out, it is made again only as it is.
         git(&root, &["checkout", "-q", "next"]);
-        let again = work.make_branch(&root, "next", &main, &merges[..1]);
-        assert_eq!(again.unwrap(), std::slice::from_ref(&fewer));
+        let again = made(work.make_branch(&root, "next", &main, &merges[..1]));
+        assert_eq!(again, std::slice::from_ref(&fewer));
         assert!(work.make_branch(&root, "next", &main, &merges).is_err());
         assert_eq!(git(&root, &["rev-parse", "next"]), fewer);
         // Nor one moved since the tool set it, by a commit that names it.

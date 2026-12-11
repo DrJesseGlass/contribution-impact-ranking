@@ -3339,7 +3339,7 @@ fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
         steps: vec![
             step("check", true, 95, ""),
             step("test", true, 3725, ""),
-            step("doc-test", true, 7530, ""),
+            step("doc-test", true, 10790, ""),
         ],
     };
     let failed = step(
@@ -3363,6 +3363,10 @@ fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
                 number: 3668,
                 why: fork::Breaks::StackedOn { on: 3666 },
             },
+            fork::Broken {
+                number: 3667,
+                why: fork::Breaks::Conflicts,
+            },
         ],
         revision: None,
     };
@@ -3375,12 +3379,14 @@ fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
     assert_eq!(
         text,
         format!(
-            "Left out once built, 2:\n  {}: fails test once merged after those before it, \
-             which pass it; the last 2 lines, after 10 min, of what it printed:\n      \
+            "Left out once built, 3:\n  {}: fails test, twice, once merged after those before \
+             it, which pass it; after 10 min, 2 lines of what it printed:\n      \
              | error[E0308]: mismatched types\n      |   -> here\n  {}: stacked on #3666, \
-             which fails\nBuilt: it passes check in 95 s, test in 62 min, doc-test in 2 h 6 min.\n",
+             which fails\n  {}: its merge conflicts with those before it, without those \
+             above\nBuilt: it passes check in 95 s, test in 62 min, doc-test in 3 h 0 min.\n",
             place(3666),
-            place(3668)
+            place(3668),
+            place(3667)
         )
     );
     // A revision that fails too.
@@ -3397,9 +3403,24 @@ fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
     assert_eq!(
         report::built_text(&built, &report),
         format!(
-            "The branch fails test, and so does {} ({}) itself, so which merge fails it isn't \
-             known, and none is left out for it; the last 1 lines, after 30 s, of what it \
-             printed:\n      | it fails\n",
+            "The branch fails test, and so does {} ({}) itself, twice, so which merge fails \
+             the branch's step isn't known, and none is left out for it; after 30 s, 1 line \
+             of what it printed:\n      | it fails\n",
+            report.rev,
+            report.short_commit()
+        )
+    );
+    // A revision that fails a step before it.
+    built.revision = Some(fork::Run {
+        steps: vec![step("check", false, 7, "it fails\nto check")],
+    });
+    assert_eq!(
+        report::built_text(&built, &report),
+        format!(
+            "The branch fails test, and {} ({}) itself fails check, a step before it, twice, \
+             so which merge fails the branch's step isn't known, and none is left out for it; \
+             after 7 s, 2 lines of what it printed:\n      | it fails\n      \
+             | to check\n",
             report.rev,
             report.short_commit()
         )

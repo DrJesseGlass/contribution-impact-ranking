@@ -93,6 +93,12 @@ pub struct Step {
     /// The minutes it may take, after which it is stopped and fails.
     #[serde(default)]
     pub minutes: Option<u64>,
+    /// A regex of the line where what it printed, when it fails, is
+    /// quoted from: the first that matches, such as a compiler's first
+    /// error, which warnings may follow. With none that matches, or none
+    /// given, the quote is of its last lines.
+    #[serde(default)]
+    pub quote_from: Option<String>,
 }
 
 /// Repeated code: items in different files that are near-copies (see
@@ -776,6 +782,9 @@ impl Config {
             if step.minutes == Some(0) {
                 problems.push(problem(format!("{at}.minutes"), "must be at least 1"));
             }
+            if let Some(Err(message)) = step.quote_from.as_deref().map(title_regex) {
+                problems.push(problem(format!("{at}.quote_from"), message));
+            }
         }
         for (i, path) in self.fork.keep.iter().flatten().enumerate() {
             if path.trim().is_empty() {
@@ -1122,7 +1131,8 @@ mod tests {
         let good = toml(
             "[fork]\nkeep = [\"/target\"]\n\
              [[fork.steps]]\nname = \"build\"\nrun = [\"cargo\", \"check\"]\n\
-             [[fork.steps]]\nname = \"test\"\nrun = [\"cargo\", \"test\"]\nminutes = 30\n",
+             [[fork.steps]]\nname = \"test\"\nrun = [\"cargo\", \"test\"]\nminutes = 30\n\
+             quote_from = \"^error\"\n",
         );
         let config = Config::parse(&good).unwrap();
         assert_eq!(config.fork.keep, Some(vec!["/target".to_string()]));
@@ -1132,6 +1142,7 @@ mod tests {
                 name: "test".into(),
                 run: vec!["cargo".into(), "test".into()],
                 minutes: Some(30),
+                quote_from: Some("^error".into()),
             }
         );
         assert!(check(&good).is_ok());
@@ -1141,7 +1152,7 @@ mod tests {
             "[fork]\nkeep = [\"/target\", \" \"]\n\
              [[fork.steps]]\nname = \"build\"\nrun = []\n\
              [[fork.steps]]\nname = \"build\"\nrun = [\"\"]\nminutes = 0\n\
-             [[fork.steps]]\nname = \" \"\nrun = [\"make\"]\n",
+             [[fork.steps]]\nname = \" \"\nrun = [\"make\"]\nquote_from = \"(\"\n",
         );
         let problems = check(&bad).unwrap_err();
         assert_eq!(
@@ -1152,6 +1163,7 @@ mod tests {
                 "fork.steps[1].run",
                 "fork.steps[1].minutes",
                 "fork.steps[2].name",
+                "fork.steps[2].quote_from",
                 "fork.keep[1]",
             ]
         );
