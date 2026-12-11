@@ -587,6 +587,15 @@ min_tokens = 40
 [fork]
 keep = ["/target"]
 
+# With --sandbox, for pull requests whose code isn't trusted, each
+# commit's steps run in a fresh container of the latest stable Rust, with
+# rustfmt and clippy added once a run, and the crates cargo fetches kept
+# in /cache between runs.
+[fork.sandbox]
+image = "rust:1"
+setup = [["rustup", "component", "add", "rustfmt", "clippy"]]
+env = { CARGO_HOME = "/cache/cargo" }
+
 [[fork.steps]]
 name = "fmt"
 run = ["cargo", "fmt", "--all", "--", "--check"]

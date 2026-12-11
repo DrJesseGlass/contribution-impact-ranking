@@ -80,6 +80,31 @@ pub struct Fork {
     /// of it is kept.
     #[serde(default)]
     pub keep: Option<Vec<String>>,
+    /// The container the steps run in with `--sandbox`, apart from the
+    /// machine running the tool: for pull requests whose code isn't
+    /// trusted.
+    #[serde(default)]
+    pub sandbox: Option<Sandbox>,
+}
+
+/// A container image the steps run in, a fresh container of it for each
+/// commit, with the checkout at `/work`, where they run, and at `/cache`
+/// a directory kept between runs, which is `HOME`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    /// As `docker run` names one, such as `rust:1`.
+    pub image: String,
+    /// Commands run in a container of the image, in order, once a run and
+    /// before any pull request's code: what the steps need that the image
+    /// lacks, such as a compiler's components. Each commit's container
+    /// starts from what they leave.
+    #[serde(default)]
+    pub setup: Vec<Vec<String>>,
+    /// Environment variables the steps run with, such as a package cache
+    /// in `/cache`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// A command a fork's branch must pass.
@@ -791,6 +816,27 @@ impl Config {
                 problems.push(problem(format!("fork.keep[{i}]"), "is empty"));
             }
         }
+        if let Some(sandbox) = &self.fork.sandbox {
+            if sandbox.image.trim().is_empty() {
+                problems.push(problem("fork.sandbox.image", "is empty"));
+            }
+            for (i, command) in sandbox.setup.iter().enumerate() {
+                if command.first().is_none_or(|program| program.is_empty()) {
+                    problems.push(problem(
+                        format!("fork.sandbox.setup[{i}]"),
+                        "names no program",
+                    ));
+                }
+            }
+            for name in sandbox.env.keys() {
+                if name.is_empty() || name.contains('=') {
+                    problems.push(problem(
+                        format!("fork.sandbox.env.{name}"),
+                        "is not a variable's name",
+                    ));
+                }
+            }
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -1123,6 +1169,44 @@ mod tests {
     }
 
     const HEADER: &str = "[repository]\nowner = \"o\"\nname = \"n\"\n";
+
+    #[test]
+    fn a_fork_s_sandbox_names_an_image_and_runs_programs() {
+        let toml = |sandbox: &str| {
+            format!("{HEADER}[fork.sandbox]\n{sandbox}[endpoints.models]\npaths = [\"models/*\"]\n")
+        };
+        let good = toml(
+            "image = \"rust:1\"\nsetup = [[\"rustup\", \"component\", \"add\", \"clippy\"]]\n\
+             env = { CARGO_HOME = \"/cache/cargo\" }\n",
+        );
+        let config = Config::parse(&good).unwrap();
+        assert_eq!(
+            config.fork.sandbox,
+            Some(Sandbox {
+                image: "rust:1".into(),
+                setup: vec![vec![
+                    "rustup".into(),
+                    "component".into(),
+                    "add".into(),
+                    "clippy".into()
+                ]],
+                env: [("CARGO_HOME".to_string(), "/cache/cargo".to_string())].into(),
+            })
+        );
+        assert!(check(&good).is_ok());
+        let bad =
+            toml("image = \" \"\nsetup = [[], [\"\"]]\nenv = { \"A=B\" = \"c\", \"\" = \"d\" }\n");
+        assert_eq!(
+            locations(&check(&bad).unwrap_err()),
+            [
+                "fork.sandbox.image",
+                "fork.sandbox.setup[0]",
+                "fork.sandbox.setup[1]",
+                "fork.sandbox.env.",
+                "fork.sandbox.env.A=B",
+            ]
+        );
+    }
 
     #[test]
     fn a_fork_s_steps_are_named_once_and_run_a_program() {
