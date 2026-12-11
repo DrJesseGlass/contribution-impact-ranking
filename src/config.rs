@@ -80,6 +80,51 @@ pub struct Fork {
     /// of it is kept.
     #[serde(default)]
     pub keep: Option<Vec<String>>,
+    /// The container the steps run in with `--sandbox`, apart from the
+    /// machine running the tool: for pull requests whose code isn't
+    /// trusted.
+    #[serde(default)]
+    pub sandbox: Option<Sandbox>,
+}
+
+/// A container image the steps run in, a fresh container of it for each
+/// commit, with the checkout at `/work`, where they run. It is made ready
+/// once a run, before any pull request's code runs, by its `setup` and then
+/// by the steps run on the revision, so that each commit's container
+/// starts with what they built and fetched outside the checkout, such as
+/// in `/cache`, which is `HOME`, and with nothing an earlier commit's
+/// steps did. The image needs `sh`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    /// As `docker run` names one, such as `rust:1`.
+    pub image: String,
+    /// Commands run in a container of the image, as its own user, in
+    /// order, once a run: what the steps need that the image lacks, such
+    /// as a compiler's components.
+    #[serde(default)]
+    pub setup: Vec<Vec<String>>,
+    /// Environment variables the steps run with, such as where a build
+    /// goes, in `/cache`, so that each commit's starts from the revision's.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Commands run for each commit, with the network, before its steps,
+    /// which run without it: what fetches the commit's dependencies
+    /// without running its code, as `cargo fetch`.
+    #[serde(default)]
+    pub fetch: Vec<Vec<String>>,
+    /// Whether the steps keep the network too: for tests that download
+    /// what they need.
+    #[serde(default)]
+    pub network: bool,
+    /// Whether the image is pulled afresh each run, so that a tag such as
+    /// `rust:1` is its latest; not, for an image built here.
+    #[serde(default = "pulled")]
+    pub pull: bool,
+}
+
+fn pulled() -> bool {
+    true
 }
 
 /// A command a fork's branch must pass.
@@ -791,6 +836,29 @@ impl Config {
                 problems.push(problem(format!("fork.keep[{i}]"), "is empty"));
             }
         }
+        if let Some(sandbox) = &self.fork.sandbox {
+            if sandbox.image.trim().is_empty() {
+                problems.push(problem("fork.sandbox.image", "is empty"));
+            }
+            for (field, commands) in [("setup", &sandbox.setup), ("fetch", &sandbox.fetch)] {
+                for (i, command) in commands.iter().enumerate() {
+                    if command.first().is_none_or(|program| program.is_empty()) {
+                        problems.push(problem(
+                            format!("fork.sandbox.{field}[{i}]"),
+                            "names no program",
+                        ));
+                    }
+                }
+            }
+            for name in sandbox.env.keys() {
+                if name.is_empty() || name.contains('=') {
+                    problems.push(problem(
+                        format!("fork.sandbox.env.{name}"),
+                        "is not a variable's name",
+                    ));
+                }
+            }
+        }
 
         if problems.is_empty() {
             Ok(endpoints)
@@ -1123,6 +1191,52 @@ mod tests {
     }
 
     const HEADER: &str = "[repository]\nowner = \"o\"\nname = \"n\"\n";
+
+    #[test]
+    fn a_fork_s_sandbox_names_an_image_and_runs_programs() {
+        let toml = |sandbox: &str| {
+            format!("{HEADER}[fork.sandbox]\n{sandbox}[endpoints.models]\npaths = [\"models/*\"]\n")
+        };
+        let good = toml(
+            "image = \"rust:1\"\nsetup = [[\"rustup\", \"component\", \"add\", \"clippy\"]]\n\
+             env = { CARGO_HOME = \"/cache/cargo\" }\nfetch = [[\"cargo\", \"fetch\"]]\n",
+        );
+        let config = Config::parse(&good).unwrap();
+        assert_eq!(
+            config.fork.sandbox,
+            Some(Sandbox {
+                image: "rust:1".into(),
+                setup: vec![vec![
+                    "rustup".into(),
+                    "component".into(),
+                    "add".into(),
+                    "clippy".into()
+                ]],
+                env: [("CARGO_HOME".to_string(), "/cache/cargo".to_string())].into(),
+                fetch: vec![vec!["cargo".into(), "fetch".into()]],
+                network: false,
+                pull: true,
+            })
+        );
+        assert!(check(&good).is_ok());
+        let built_here = Config::parse(&toml("image = \"mine\"\npull = false\nnetwork = true\n"));
+        let built_here = built_here.unwrap().fork.sandbox.unwrap();
+        assert!(!built_here.pull && built_here.network);
+        let bad = toml(
+            "image = \" \"\nsetup = [[], [\"\"]]\nenv = { \"A=B\" = \"c\", \"\" = \"d\" }\nfetch = [[]]\n",
+        );
+        assert_eq!(
+            locations(&check(&bad).unwrap_err()),
+            [
+                "fork.sandbox.image",
+                "fork.sandbox.setup[0]",
+                "fork.sandbox.setup[1]",
+                "fork.sandbox.fetch[0]",
+                "fork.sandbox.env.",
+                "fork.sandbox.env.A=B",
+            ]
+        );
+    }
 
     #[test]
     fn a_fork_s_steps_are_named_once_and_run_a_program() {

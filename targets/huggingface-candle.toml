@@ -587,6 +587,17 @@ min_tokens = 40
 [fork]
 keep = ["/target"]
 
+# With --sandbox, for pull requests whose code isn't trusted, each
+# commit's steps run in a fresh container of the latest stable Rust, with
+# rustfmt and clippy added, starting with what the steps fetched and built
+# on the revision: cargo's home and its target, in /cache. The steps keep
+# the network, as candle-datasets' tests download from the Hub.
+[fork.sandbox]
+image = "rust:1"
+setup = [["rustup", "component", "add", "rustfmt", "clippy"]]
+env = { CARGO_HOME = "/cache/cargo", CARGO_TARGET_DIR = "/cache/target" }
+network = true
+
 [[fork.steps]]
 name = "fmt"
 run = ["cargo", "fmt", "--all", "--", "--check"]

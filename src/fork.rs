@@ -8,9 +8,11 @@
 //! and built again.
 //!
 //! The steps run the pull requests' code, their build scripts and tests:
-//! a set of pull requests is built only where running them is safe.
+//! a set of pull requests is built only where running them is safe, or
+//! sandboxed, each commit's steps in a container of an image the target
+//! names (see [`Checkout::sandbox`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Serialize;
 
-use crate::config::Step;
+use crate::config::{Sandbox, Step};
 use crate::repo::{MADE_BY, git};
 
 /// How many of its last lines a failed step's output is kept by.
@@ -256,12 +258,22 @@ fn stacked_on(number: u64, merge: &[u64], bases: &HashMap<u64, Vec<u64>>) -> BTr
 /// A checkout of the clone's commits that the steps run in: a worktree of
 /// the clone, detached, kept between runs so that a build reuses what the
 /// last one built, which git ignores.
+///
+/// What a step writes there may be a pull request's doing, `.git` too,
+/// which git would read config from, and so run what it names: git is
+/// run on the checkout only with the worktree's own git directory in the
+/// clone, never through what `.git` there says.
 pub struct Checkout {
     dir: PathBuf,
+    /// The worktree's git directory, in the clone's.
+    admin: PathBuf,
     /// Where a step's output goes while it runs.
     log: PathBuf,
     /// How long a step's minute is: a minute, but in tests.
     minute: Duration,
+    /// The container image each commit's steps run in, if sandboxed, and
+    /// whether the steps keep the network.
+    sandbox: Option<(Container, bool)>,
 }
 
 impl Checkout {
@@ -275,55 +287,138 @@ impl Checkout {
         // run where this is.
         let dir = std::path::absolute(dir)
             .with_context(|| format!("finding where {} is", dir.display()))?;
-        let common = |repo: &Path| -> Result<PathBuf> {
-            let at = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-            let at = String::from_utf8(git(repo, &at)?)?;
-            Ok(PathBuf::from(at.trim()).canonicalize()?)
-        };
-        let mark = |dir: &Path| -> Result<PathBuf> {
-            let at = String::from_utf8(git(dir, &["rev-parse", "--absolute-git-dir"])?)?;
-            Ok(PathBuf::from(at.trim()).join(MADE_BY))
-        };
-        let theirs = common(clone)?;
-        if dir.exists() {
+        let at = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let common = PathBuf::from(String::from_utf8(git(clone, &at)?)?.trim());
+        let admin = match dir.exists() {
             // Anything else there, such as a worktree someone added, a
-            // checkout of a clone since removed, or one half made, is in
-            // the way.
-            let ours = dir.join(".git").exists()
-                && common(&dir).ok() == Some(theirs)
-                && mark(&dir).is_ok_and(|mark| mark.exists());
-            if !ours {
-                bail!(
-                    "{} is not a checkout the tool added to {}; remove it, and it is made again",
-                    dir.display(),
-                    clone.display()
-                );
+            // checkout of another clone or of one since removed, or one half
+            // made, is in the way.
+            true => admin_of(&common, &dir)?
+                .filter(|admin| admin.join(MADE_BY).exists())
+                .with_context(|| {
+                    format!(
+                        "{} is not a checkout the tool added to {}; remove it, and it is made again",
+                        dir.display(),
+                        clone.display()
+                    )
+                })?,
+            false => {
+                let path = dir.to_str().context("the checkout's path is not UTF-8")?;
+                // One removed by hand is a worktree still, until pruned.
+                git(clone, &["worktree", "prune"])?;
+                git(
+                    clone,
+                    &["worktree", "add", "--quiet", "--detach", path, "HEAD"],
+                )?;
+                let admin = admin_of(&common, &dir)?
+                    .with_context(|| format!("git added no worktree at {}", dir.display()))?;
+                let mark = admin.join(MADE_BY);
+                std::fs::write(
+                    &mark,
+                    "Added by the tool to build branches in, cleaned each run.\n",
+                )
+                .with_context(|| format!("writing {}", mark.display()))?;
+                admin
             }
-        } else {
-            let path = dir.to_str().context("the checkout's path is not UTF-8")?;
-            // One removed by hand is a worktree still, until pruned.
-            git(clone, &["worktree", "prune"])?;
-            git(
-                clone,
-                &["worktree", "add", "--quiet", "--detach", path, "HEAD"],
-            )?;
-            let mark = mark(&dir)?;
-            std::fs::write(
-                &mark,
-                "Added by the tool to build branches in, cleaned each run.\n",
-            )
-            .with_context(|| format!("writing {}", mark.display()))?;
-        }
-        Ok(Checkout {
+        };
+        let checkout = Checkout {
             log: PathBuf::from(format!("{}.log", dir.display())),
             dir,
+            admin,
             minute: Duration::from_secs(60),
-        })
+            sandbox: None,
+        };
+        checkout.relink()?;
+        Ok(checkout)
     }
 
     /// Where it is.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Runs each commit's steps in a container of `sandbox`'s image, made
+    /// ready now, before any pull request's code has run: by its setup,
+    /// and by `steps` run on `revision`, whose results are kept, so that
+    /// each commit's container starts with what they built and fetched
+    /// outside the checkout (as `/cache`), and with nothing else. What one
+    /// commit's steps do there is gone before the next commit's run, and
+    /// the checkout is clean of all git ignores.
+    pub fn sandbox(&mut self, sandbox: &Sandbox, revision: &str, steps: &[Step]) -> Result<()> {
+        let out = PathBuf::from(format!("{}.out", self.dir.display()));
+        if out.exists() {
+            writable(&out);
+            std::fs::remove_dir_all(&out).with_context(|| format!("emptying {}", out.display()))?;
+        }
+        std::fs::create_dir_all(&out).with_context(|| format!("making {}", out.display()))?;
+        let user = owner(&self.dir)?;
+        let (ready, warm) = tags(&self.dir);
+        // Last run's, whatever this one makes.
+        for image in [&warm, &ready] {
+            let _ = docker(&["rmi", image]);
+        }
+        let mut container = Container {
+            image: prepare(sandbox, &user, &ready)?,
+            env: sandbox.env.clone(),
+            fetch: sandbox.fetch.clone(),
+            out,
+            user,
+        };
+        self.checkout(revision, true)?;
+        let name = container.start(&self.dir)?;
+        let warmed = (|| -> Result<()> {
+            let fetch = fetches(&container.fetch);
+            for step in fetch.iter().chain(steps) {
+                // What fails here fails in each commit's run too, alone.
+                self.step(step, Some((&container, &name)))?;
+            }
+            docker(&["commit", &name, &warm])?;
+            Ok(())
+        })();
+        remove(&name);
+        self.relink()?;
+        warmed.context("running the steps on the revision, to build in")?;
+        container.image = warm;
+        self.sandbox = Some((container, sandbox.network));
+        Ok(())
+    }
+
+    /// git, on the checkout, by its git directory in the clone.
+    fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let git_dir = format!("--git-dir={}", self.admin.display());
+        let work_tree = format!("--work-tree={}", self.dir.display());
+        let mut all = vec![git_dir.as_str(), work_tree.as_str()];
+        all.extend_from_slice(args);
+        git(&self.dir, &all)
+    }
+
+    /// git on the checkout, and if that fails, once more after making all
+    /// in it its owner's to change: a step may have taken that away, as
+    /// `chmod 000`, which keeps git from cleaning.
+    fn git_mended(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.git(args).or_else(|_| {
+            writable(&self.dir);
+            self.git(args)
+        })
+    }
+
+    /// Sets the checkout's `.git` to its git directory again, whatever a
+    /// step left there, for anyone who runs git in it.
+    fn relink(&self) -> Result<()> {
+        let link = self.dir.join(".git");
+        let removed = || -> std::io::Result<()> {
+            match std::fs::symlink_metadata(&link) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&link),
+                Ok(_) => std::fs::remove_file(&link),
+                Err(_) => Ok(()),
+            }
+        };
+        if removed().is_err() {
+            writable(&self.dir);
+            removed().with_context(|| format!("removing {}", link.display()))?;
+        }
+        std::fs::write(&link, format!("gitdir: {}\n", self.admin.display()))
+            .with_context(|| format!("writing {}", link.display()))
     }
 
     /// Starts a run: removes all git ignores but `keep`, what a build makes
@@ -333,22 +428,77 @@ impl Checkout {
         for path in keep {
             clean.extend(["-e", path]);
         }
-        git(&self.dir, &clean)?;
+        self.git_mended(&clean)?;
+        Ok(())
+    }
+
+    /// Checks out `commit`, removing what a step left that git doesn't
+    /// ignore, and with `all`, what it ignores too.
+    fn checkout(&self, commit: &str, all: bool) -> Result<()> {
+        self.git_mended(&["checkout", "--quiet", "--force", "--detach", commit])?;
+        self.git_mended(&["clean", if all { "-ffdxq" } else { "-ffdq" }])?;
         Ok(())
     }
 
     /// Runs `steps` on `commit`, in order, up to the first that fails.
     pub fn run(&self, commit: &str, steps: &[Step]) -> Result<Run> {
-        git(
-            &self.dir,
-            &["checkout", "--quiet", "--force", "--detach", commit],
-        )?;
-        // What a step left that git doesn't ignore, but not what it built.
-        git(&self.dir, &["clean", "-ffdq"])?;
+        // A commit's container has what was built; its checkout, only git's.
+        self.checkout(commit, self.sandbox.is_some())?;
+        let ran = match &self.sandbox {
+            Some((sandbox, network)) => {
+                let name = sandbox.start(&self.dir)?;
+                let ran = self.contained(sandbox, &name, *network, steps);
+                remove(&name);
+                ran
+            }
+            None => self.steps(steps, None),
+        };
+        self.relink()?;
+        ran
+    }
+
+    /// A commit's steps in the container `name`: its fetch first, with the
+    /// network, then the steps, with it only if `network`.
+    fn contained(
+        &self,
+        sandbox: &Container,
+        name: &str,
+        network: bool,
+        steps: &[Step],
+    ) -> Result<Run> {
+        // A program that isn't there is no failure of the commit's, as it
+        // isn't one unsandboxed.
+        let runs = (sandbox.fetch.iter()).chain(steps.iter().map(|step| &step.run));
+        for program in runs.filter_map(|run| run.first()) {
+            let found = [
+                "exec",
+                name,
+                "sh",
+                "-c",
+                "command -v \"$1\" >/dev/null",
+                "sh",
+            ];
+            if docker(&[&found[..], &[program.as_str()]].concat()).is_err() {
+                bail!("{program} isn't in the sandbox's image, {}", sandbox.image);
+            }
+        }
+        let mut run = self.steps(&fetches(&sandbox.fetch), Some((sandbox, name)))?;
+        if run.failed().is_some() {
+            return Ok(run);
+        }
+        if !network {
+            disconnect(name)?;
+        }
+        let rest = self.steps(steps, Some((sandbox, name)))?;
+        run.steps.extend(rest.steps);
+        Ok(run)
+    }
+
+    fn steps(&self, steps: &[Step], container: Option<(&Container, &str)>) -> Result<Run> {
         let mut run = Run::default();
         for step in steps {
             let started = Instant::now();
-            let passed = self.step(step)?;
+            let passed = self.step(step, container)?;
             run.steps.push(StepRun {
                 name: step.name.clone(),
                 passed,
@@ -365,16 +515,30 @@ impl Checkout {
         Ok(run)
     }
 
-    /// Runs `step`, its output to the log: whether it passed, or, stopped
-    /// at its `minutes`, failed.
-    fn step(&self, step: &Step) -> Result<bool> {
+    /// Runs `step`, its output to the log, here or in `container`: whether
+    /// it passed, or, stopped at its `minutes`, failed. Docker failing, or
+    /// the container stopping, is an error, not a failure of the commit's.
+    fn step(&self, step: &Step, container: Option<(&Container, &str)>) -> Result<bool> {
         let log =
             File::create(&self.log).with_context(|| format!("creating {}", self.log.display()))?;
         let (program, args) = step.run.split_first().context("a step runs a program")?;
-        let mut command = Command::new(program);
+        let mut command = match container {
+            // Its output to a file, not docker's, which would keep the step
+            // from ending while anything it started holds it.
+            Some((_, name)) => {
+                let mut docker = Command::new("docker");
+                docker.args(["exec", name, "sh", "-c", "exec \"$@\" >/out/log 2>&1", "sh"]);
+                docker.arg(program);
+                docker
+            }
+            None => {
+                let mut here = Command::new(program);
+                here.current_dir(&self.dir);
+                here
+            }
+        };
         command
             .args(args)
-            .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -392,10 +556,26 @@ impl Checkout {
             if let Some(status) = child.try_wait()? {
                 // What it left running stops with it, before the next step.
                 stop_group(&child);
+                if let Some((sandbox, name)) = container {
+                    stop_all(name);
+                    self.gather(sandbox)?;
+                    // Docker's failing is no failure of the commit's.
+                    if status.code() == Some(125) || !running(name) {
+                        bail!(
+                            "the sandbox's container {name} stopped in the step {}: {}",
+                            step.name,
+                            quote(&self.log, None, 5)?
+                        );
+                    }
+                }
                 return Ok(status.success());
             }
             if limit.is_some_and(|limit| started.elapsed() >= limit) {
                 stop(&mut child)?;
+                if let Some((sandbox, name)) = container {
+                    stop_all(name);
+                    self.gather(sandbox)?;
+                }
                 let mut log = OpenOptions::new().append(true).open(&self.log)?;
                 let minutes = step.minutes.unwrap_or_default();
                 let s = if minutes == 1 { "" } else { "s" };
@@ -405,6 +585,241 @@ impl Checkout {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+
+    /// Puts what a step printed in the container before what docker said
+    /// of it, in the log.
+    fn gather(&self, sandbox: &Container) -> Result<()> {
+        let mut all = std::fs::read(sandbox.out.join("log")).unwrap_or_default();
+        all.extend(std::fs::read(&self.log)?);
+        std::fs::write(&self.log, all)?;
+        Ok(())
+    }
+}
+
+/// The minutes a sandbox's fetch may take.
+const FETCH_MINUTES: u64 = 30;
+
+/// A sandbox's fetch commands, as steps.
+fn fetches(fetch: &[Vec<String>]) -> Vec<Step> {
+    (fetch.iter())
+        .map(|run| Step {
+            name: "fetch".into(),
+            run: run.clone(),
+            minutes: Some(FETCH_MINUTES),
+            quote_from: None,
+        })
+        .collect()
+}
+
+/// The worktree of the clone whose git directory is `common` that is at
+/// `dir`, by the git directories the clone keeps for its worktrees: its
+/// own, which `dir/.git` names, though a step may change what that says.
+fn admin_of(common: &Path, dir: &Path) -> Result<Option<PathBuf>> {
+    let Ok(worktrees) = std::fs::read_dir(common.join("worktrees")) else {
+        return Ok(None);
+    };
+    let dir = dir.canonicalize()?;
+    for worktree in worktrees {
+        let admin = worktree?.path();
+        let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else {
+            continue;
+        };
+        // `<dir>/.git`, as git added it: absolute, or from the worktree's
+        // git directory, as git may write it.
+        let at = admin.join(gitdir.trim());
+        let at = at.parent().map(Path::canonicalize);
+        if at.is_some_and(|at| at.is_ok_and(|at| at == dir)) {
+            return Ok(Some(admin));
+        }
+    }
+    Ok(None)
+}
+
+/// Makes all at `path` its owner's to change, as far as the owner may.
+fn writable(path: &Path) {
+    let _ = Command::new("chmod")
+        .arg("-R")
+        .arg("u+rwX")
+        .arg(path)
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The owner of `path`, as `uid:gid`.
+fn owner(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!("{}:{}", meta.uid(), meta.gid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        bail!("a sandbox runs steps as the checkout's owner, which is known on Unix")
+    }
+}
+
+/// The tags of the images a checkout's sandbox is made ready as, by its
+/// setup and then by the revision's steps: by where the checkout is, so
+/// that two never share one, and named as docker takes.
+fn tags(dir: &Path) -> (String, String) {
+    // FNV-1a, the same in every run.
+    let hash = (dir.as_os_str().as_encoded_bytes().iter())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let ready = format!("{MADE_BY}-sandbox:h{hash:016x}");
+    let warm = format!("{ready}-warm");
+    (ready, warm)
+}
+
+/// A container image made ready, and what a container of it is run with.
+struct Container {
+    image: String,
+    env: BTreeMap<String, String>,
+    fetch: Vec<Vec<String>>,
+    /// Where a step's output goes, at `/out`.
+    out: PathBuf,
+    /// The owner of the checkout, which the steps run as, so that what
+    /// they write is the owner's.
+    user: String,
+}
+
+impl Container {
+    /// Starts a container for a commit's steps: its name.
+    fn start(&self, dir: &Path) -> Result<String> {
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{MADE_BY}-{}-{n}", std::process::id());
+        let args = self.args(&name, dir);
+        docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(name)
+    }
+
+    /// How a container is run: as the checkout's owner, with no more than
+    /// an owner's due (no capabilities, nothing setuid, a limit on its
+    /// processes), and of the machine only the checkout and where its
+    /// output goes; with the network, until its fetch is done.
+    fn args(&self, name: &str, dir: &Path) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            name,
+            "--user",
+            &self.user,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "4096",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (source, target) in [(dir, "/work"), (&self.out, "/out")] {
+            args.extend(["--mount".to_string(), bind(source, target)]);
+        }
+        args.extend(["--workdir", "/work", "--env", "HOME=/cache"].map(String::from));
+        for (key, value) in &self.env {
+            args.extend(["--env".to_string(), format!("{key}={value}")]);
+        }
+        args.extend(["--entrypoint", "tail", &self.image, "-f", "/dev/null"].map(String::from));
+        args
+    }
+}
+
+/// A `--mount` of `source` at `target`: its fields comma separated, so the
+/// source quoted, as a CSV field, for a path with a comma or a colon.
+fn bind(source: &Path, target: &str) -> String {
+    let source = source.display().to_string().replace('"', "\"\"");
+    format!("type=bind,\"source={source}\",target={target}")
+}
+
+/// Makes the sandbox's image ready: pulls it, if asked, runs its setup in
+/// a container of it, makes `/cache` for `user`, and saves what that leaves
+/// as `tag`.
+fn prepare(sandbox: &Sandbox, user: &str, tag: &str) -> Result<String> {
+    let image = sandbox.image.as_str();
+    if sandbox.pull {
+        docker(&["pull", "--quiet", image])?;
+    }
+    let name = format!("{MADE_BY}-setup-{}", std::process::id());
+    docker(&[
+        "run",
+        "--detach",
+        "--name",
+        &name,
+        "--entrypoint",
+        "tail",
+        image,
+        "-f",
+        "/dev/null",
+    ])?;
+    let ready = (|| -> Result<()> {
+        let home = [
+            ["mkdir", "-p", "/cache"].map(String::from).to_vec(),
+            ["chown", user, "/cache"].map(String::from).to_vec(),
+        ];
+        for command in sandbox.setup.iter().chain(&home) {
+            let mut args = vec!["exec", name.as_str()];
+            args.extend(command.iter().map(String::as_str));
+            docker(&args).with_context(|| format!("setting up {image}"))?;
+        }
+        docker(&["commit", &name, tag])?;
+        Ok(())
+    })();
+    remove(&name);
+    ready?;
+    Ok(tag.to_string())
+}
+
+/// Whether the container `name` is running.
+fn running(name: &str) -> bool {
+    docker(&["inspect", "--format", "{{.State.Running}}", name]).is_ok_and(|on| on == "true")
+}
+
+/// Takes a container off each network it is on.
+fn disconnect(name: &str) -> Result<()> {
+    let on = "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}";
+    for network in docker(&["inspect", "--format", on, name])?.split_whitespace() {
+        docker(&["network", "disconnect", "--force", network, name])?;
+    }
+    Ok(())
+}
+
+/// Runs docker, failing with what it said if it fails: what it printed.
+fn docker(args: &[&str]) -> Result<String> {
+    let out = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("running docker; is it installed and on PATH?")?;
+    if !out.status.success() {
+        bail!(
+            "docker {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Stops all a container's steps started, but the container.
+fn stop_all(name: &str) {
+    // Its first process, which keeps it running, signal -1 spares.
+    let _ = Command::new("docker")
+        .args(["exec", name, "sh", "-c", "kill -KILL -1"])
+        .output();
+}
+
+/// Removes a container, with all in it.
+fn remove(name: &str) {
+    let _ = Command::new("docker")
+        .args(["rm", "--force", name])
+        .output();
 }
 
 /// Stops `child`, and on Unix its process group: what it started too.
@@ -790,6 +1205,16 @@ mod tests {
         assert_eq!(git(&checks, &["status", "--porcelain"]), "?? stray");
         checkout.run(&good, &steps[2..]).unwrap();
         assert_eq!(git(&checks, &["status", "--porcelain"]), "");
+        // Nor what a step made its owner unable to change, nor the
+        // checkout itself.
+        for also in ["", " && chmod u-w ."] {
+            let script = format!("mkdir -p locked/in && chmod 000 locked/in locked{also}");
+            let locks = step("locks", &["sh", "-c", &script], None);
+            assert!(checkout.run(&good, &[locks]).unwrap().failed().is_none());
+            checkout.run(&good, &[]).unwrap();
+            assert!(!checks.join("locked").exists(), "{script}");
+            assert_eq!(git(&checks, &["status", "--porcelain"]), "");
+        }
         // A run starts with what it keeps alone of what git ignores.
         let resolved = std::fs::read_to_string(checks.join("resolved")).unwrap();
         assert_eq!(resolved, "r\nr\n");
@@ -887,5 +1312,267 @@ mod tests {
         );
         assert!(mine.join("new.txt").exists());
         assert_eq!(git(&mine, &["branch", "--show-current"]), "mine");
+    }
+
+    #[test]
+    fn git_runs_nothing_a_checkout_s_dot_git_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", "fine\n");
+        let good = commit(&root, "good");
+        let checks = dir.path().join("checks");
+        let checkout = Checkout::open(&root, &checks).unwrap();
+        let link = std::fs::read_to_string(checks.join(".git")).unwrap();
+        // What a step could leave: `.git` a repository with the commits,
+        // whose hooks run what it likes as git checks out.
+        let pwned = dir.path().join("pwned");
+        let hooks = dir.path().join("hooks");
+        write(
+            &hooks,
+            "post-checkout",
+            &format!("#!/bin/sh\ntouch {}\n", pwned.display()),
+        );
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(hooks.join("post-checkout"))
+            .status()
+            .unwrap();
+        let tamper = || {
+            std::fs::remove_file(checks.join(".git")).unwrap();
+            git(&checks, &["init", "-q"]);
+            git(&checks, &["fetch", "-q", root.to_str().unwrap(), "main"]);
+            git(
+                &checks,
+                &["config", "core.hooksPath", hooks.to_str().unwrap()],
+            );
+        };
+        tamper();
+        let run = checkout.run(&good, &[step("ok", &["true"], None)]).unwrap();
+        assert!(run.failed().is_none());
+        assert!(!pwned.exists());
+        // Its `.git` names its own git directory again.
+        assert_eq!(std::fs::read_to_string(checks.join(".git")).unwrap(), link);
+        // Opened with one there, it is the tool's still, and set right.
+        tamper();
+        let checkout = Checkout::open(&root, &checks).unwrap();
+        assert_eq!(std::fs::read_to_string(checks.join(".git")).unwrap(), link);
+        tamper();
+        checkout.start(&[]).unwrap();
+        checkout.run(&good, &[]).unwrap();
+        assert!(!pwned.exists());
+        assert_eq!(std::fs::read_to_string(checks.join(".git")).unwrap(), link);
+        // One its owner can't change is set right too.
+        tamper();
+        let locked = checks.join(".git");
+        std::process::Command::new("chmod")
+            .arg("000")
+            .arg(&locked)
+            .status()
+            .unwrap();
+        checkout.run(&good, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(checks.join(".git")).unwrap(), link);
+        // The clone may say where it is from its own git directory.
+        let admin = PathBuf::from(link.trim().trim_start_matches("gitdir: "));
+        std::fs::write(admin.join("gitdir"), "../../../../checks/.git\n").unwrap();
+        Checkout::open(&root, &checks).unwrap();
+    }
+
+    #[test]
+    fn a_container_reaches_no_more_than_it_must() {
+        let container = Container {
+            image: "image:1".into(),
+            env: [("A".to_string(), "b".to_string())].into(),
+            fetch: Vec::new(),
+            out: "/c/x.out".into(),
+            user: "501:20".into(),
+        };
+        let args = container.args("n", Path::new("/c/a,b:\"c\""));
+        let has = |pair: &[&str]| args.windows(pair.len()).any(|w| w == pair);
+        for pair in [
+            &["--user", "501:20"][..],
+            &["--cap-drop", "ALL"],
+            &["--security-opt", "no-new-privileges"],
+            &["--pids-limit", "4096"],
+            &[
+                "--mount",
+                "type=bind,\"source=/c/a,b:\"\"c\"\"\",target=/work",
+            ],
+            &["--mount", "type=bind,\"source=/c/x.out\",target=/out"],
+            &["--env", "HOME=/cache"],
+            &["--env", "A=b"],
+            &["image:1", "-f", "/dev/null"],
+        ] {
+            assert!(has(pair), "{pair:?} in {args:?}");
+        }
+        assert_eq!(args.iter().filter(|a| *a == "--mount").count(), 2);
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--privileged" || a.contains("docker.sock"))
+        );
+        // Its images' tags are docker's kind, their own for each checkout.
+        let (a, b) = (
+            tags(Path::new("/a/.x.checks")),
+            tags(Path::new("/b/.x.checks")),
+        );
+        let form = Regex::new("^contribution-impact-ranking-sandbox:h[0-9a-f]{16}(-warm)?$");
+        let form = form.unwrap();
+        assert!(
+            [&a.0, &a.1, &b.0, &b.1].iter().all(|t| form.is_match(t)),
+            "{a:?} {b:?}"
+        );
+        assert_ne!(a.0, b.0);
+        assert_ne!(a.0, a.1);
+        assert_eq!(a, tags(Path::new("/a/.x.checks")));
+    }
+
+    /// A directory docker can mount, and an image with `sh`, to run the
+    /// sandbox's tests in: `CIR_SANDBOX_TMP` and `CIR_SANDBOX_IMAGE`.
+    fn sandboxed() -> (tempfile::TempDir, String) {
+        let at = std::env::var("CIR_SANDBOX_TMP").expect("CIR_SANDBOX_TMP");
+        let image = std::env::var("CIR_SANDBOX_IMAGE").expect("CIR_SANDBOX_IMAGE");
+        (tempfile::tempdir_in(at).unwrap(), image)
+    }
+
+    #[test]
+    #[ignore = "needs docker; set CIR_SANDBOX_TMP and CIR_SANDBOX_IMAGE"]
+    fn sandboxed_steps_run_in_a_container_of_the_image_made_ready() {
+        let (dir, image) = sandboxed();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, ".gitignore", "/built\n");
+        write(&root, "a.txt", "fine\n");
+        let good = commit(&root, "good");
+        write(&root, "a.txt", "changed\n");
+        let changed = commit(&root, "changed");
+        let checks = dir.path().join("checks");
+        let mut checkout = Checkout::open(&root, &checks).unwrap();
+        checkout.minute = Duration::from_millis(500);
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&checks).unwrap().uid()
+        };
+        let sh = |script: &str| vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        let sandbox = Sandbox {
+            image,
+            setup: vec![sh("echo ready > /ready")],
+            env: [("UID_IS".to_string(), uid.to_string())].into(),
+            // With the network, as the steps are without it.
+            fetch: vec![sh(
+                "test -e /sys/class/net/eth0 && touch \"$HOME/fetched-$(cat a.txt)\"",
+            )],
+            network: false,
+            pull: false,
+        };
+        // What the revision's steps make outside the checkout, each
+        // commit's container starts with; nothing a commit's steps make.
+        let warm = step(
+            "warm",
+            &[
+                "sh",
+                "-c",
+                "touch \"$HOME/warm-$(cat a.txt)\"; touch \"$HOME/left-$(cat a.txt)\"",
+            ],
+            None,
+        );
+        // One stopped there stops with all it started.
+        let late = step(
+            "late",
+            &["sh", "-c", "sleep 3; touch \"$HOME/late\""],
+            Some(1),
+        );
+        let wait = step("wait", &["sleep", "4"], None);
+        let (ready, warmed) = tags(&checks);
+        /// The images made, removed however the test ends.
+        struct Made<'a>(&'a str, &'a str);
+        impl Drop for Made<'_> {
+            fn drop(&mut self) {
+                let _ = docker(&["rmi", self.0, self.1]);
+            }
+        }
+        let _made = Made(&warmed, &ready);
+        checkout
+            .sandbox(&sandbox, &good, &[warm, late, wait])
+            .unwrap();
+        let steps = [
+            step(
+                "inside",
+                &[
+                    "sh",
+                    "-c",
+                    "test -f /ready && test \"$HOME\" = /cache && test \"$(id -u)\" = \"$UID_IS\" \
+                     && test -f /cache/warm-fine && test -f /cache/fetched-changed \
+                     && test ! -f /cache/left-changed && test ! -f built && test ! -f /cache/late \
+                     && test \"$(ls /sys/class/net)\" = lo \
+                     && echo built > built && touch /cache/left-changed",
+                ],
+                None,
+            ),
+            // What a step left running stops before the next, though it
+            // holds what the step printed to.
+            step(
+                "leaves",
+                &["sh", "-c", "(sleep 2; touch left) & exit 0"],
+                None,
+            ),
+            step("after", &["sh", "-c", "sleep 3; test ! -f left"], None),
+        ];
+        let run = checkout.run(&changed, &steps).unwrap();
+        assert!(run.failed().is_none(), "{run:?}");
+        assert_eq!(run.steps.len(), 4);
+        // What the steps wrote is the checkout's owner's.
+        let owner = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).unwrap().uid()
+        };
+        assert_eq!(owner(&checks.join("built")), owner(&checks));
+        assert!(!checks.join("left").exists());
+        // The next commit's starts afresh, its checkout and its container.
+        let run = checkout.run(&changed, &steps[..1]).unwrap();
+        assert!(run.failed().is_none(), "{run:?}");
+        // What a step printed is quoted, should it fail.
+        let says = step("says", &["sh", "-c", "echo inside; exit 1"], None);
+        let run = checkout.run(&good, &[says]).unwrap();
+        assert_eq!(run.failed().unwrap().output, "inside");
+        // One that takes too long is stopped, container and all.
+        let slow = step("slow", &["sleep", "600"], Some(1));
+        let started = Instant::now();
+        let run = checkout.run(&good, &[slow]).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(run.failed().unwrap().output, "\nStopped after 1 minute.");
+        // A program the image lacks, or a container that stops, is an
+        // error, not a failure of the commit's.
+        let none = step("none", &["no-such-program-anywhere"], None);
+        let error = checkout.run(&good, &[none]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("isn't in the sandbox's image"),
+            "{error:#}"
+        );
+        let ours = format!("name={MADE_BY}-{}-", std::process::id());
+        let ps = move |all: &str| docker(&["ps", all, "--quiet", "--filter", &ours]).unwrap();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            for id in ps("--no-trunc").split_whitespace() {
+                remove(id);
+            }
+            ps
+        });
+        let stopped = step("stopped", &["sleep", "20"], None);
+        let error = checkout.run(&good, &[stopped]).unwrap_err();
+        let ps = stopper.join().unwrap();
+        assert!(
+            format!("{error:#}").contains("stopped in the step stopped"),
+            "{error:#}"
+        );
+        // No container is left, and a run replaces the last run's images.
+        assert_eq!(ps("--all"), "");
+        let id = |image: &str| docker(&["image", "inspect", "--format", "{{.Id}}", image]);
+        let last = (id(&ready).unwrap(), id(&warmed).unwrap());
+        checkout.sandbox(&sandbox, &good, &[]).unwrap();
+        assert!(id(&last.0).is_err() && id(&last.1).is_err());
+        docker(&["rmi", &warmed, &ready]).unwrap();
     }
 }

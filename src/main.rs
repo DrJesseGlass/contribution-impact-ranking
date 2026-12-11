@@ -267,6 +267,12 @@ enum Command {
         /// that is safe.
         #[arg(long, requires = "branch")]
         build: bool,
+        /// Run each commit's steps in a fresh container, as the target's
+        /// [fork.sandbox] says, with docker: with no access to this machine
+        /// but the checkout, nor to what an earlier commit's steps did, for
+        /// pull requests whose code isn't trusted.
+        #[arg(long, requires = "build")]
+        sandbox: bool,
         /// Open pull requests to consider, instead of a lane's or topic's.
         numbers: Vec<u64>,
     },
@@ -432,6 +438,7 @@ fn main() -> Result<ExitCode> {
             json,
             branch,
             build,
+            sandbox,
             numbers,
         } => {
             let scopes = match (lane, topic) {
@@ -455,6 +462,7 @@ fn main() -> Result<ExitCode> {
                 json,
                 branch,
                 build,
+                sandbox,
             };
             merge_together(&target, &repo, &rev, db, run)
         }
@@ -696,6 +704,8 @@ struct TogetherRun {
     branch: Option<String>,
     /// Whether to build the branch, with the target's [fork] steps.
     build: bool,
+    /// Whether the steps run in the target's [fork.sandbox].
+    sandbox: bool,
 }
 
 fn merge_together(
@@ -711,13 +721,14 @@ fn merge_together(
         json,
         branch,
         build,
+        sandbox,
     } = run;
     // A branch that won't be made, or built, is said before the report is
     // built. One is built beside the snapshot.
     if let Some(name) = &branch {
         repo::branch_to_make(repo_path, name)?;
     }
-    let (steps, keep, checks) = match build {
+    let (steps, keep, contained, checks) = match build {
         true => {
             let config = Config::load(target)?;
             if config.fork.steps.is_empty() {
@@ -726,11 +737,24 @@ fn merge_together(
                     target.display()
                 );
             }
+            let contained = match (sandbox, config.fork.sandbox.clone()) {
+                (true, None) => bail!(
+                    "{} has no [fork.sandbox] to run the steps in",
+                    target.display()
+                ),
+                (true, contained) => contained,
+                (false, _) => None,
+            };
             let db = (db.clone()).unwrap_or_else(|| default_db(&config.repository));
             let fork = config.fork;
-            (fork.steps, fork.keep, db.with_extension("checks"))
+            (
+                fork.steps,
+                fork.keep,
+                contained,
+                db.with_extension("checks"),
+            )
         }
-        false => (Vec::new(), None, PathBuf::new()),
+        false => (Vec::new(), None, None, PathBuf::new()),
     };
     let built = build_report(target, repo_path, rev, db, &[], None)?;
     let report = &built.report;
@@ -791,13 +815,24 @@ fn merge_together(
         let mut said = String::new();
         let (merged, tip, branch) = match build {
             true => {
-                let checkout = fork::Checkout::open(repo_path, &checks)?;
+                let mut checkout = fork::Checkout::open(repo_path, &checks)?;
                 if let Some(keep) = &keep {
                     checkout.start(keep)?;
                 }
+                if let Some(contained) = &contained {
+                    eprintln!(
+                        "Setting up {} to build in, and building the revision in it.",
+                        contained.image
+                    );
+                    checkout.sandbox(contained, &report.commit, &steps)?;
+                }
                 eprintln!(
-                    "Building the branch {name} in {}, with {}.",
+                    "Building the branch {name} in {}{}, with {}.",
                     checkout.dir().display(),
+                    match &contained {
+                        Some(contained) => format!(", in containers of {}", contained.image),
+                        None => String::new(),
+                    },
                     steps
                         .iter()
                         .map(|s| s.name.as_str())
