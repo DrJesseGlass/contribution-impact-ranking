@@ -261,6 +261,25 @@ pub fn put_in(report: &mut Report, work: &WorkClone, heads: &HashMap<u64, String
     }
 }
 
+/// Puts plans' sets built (`report --built`) in the report, each to be
+/// shown with its plan: one whose plan the report hasn't is warned of.
+pub fn put_built(report: &mut Report, built: Vec<crate::fork::Picked>) {
+    for picked in &built {
+        if !report
+            .together
+            .iter()
+            .any(|plan| plan.scope == picked.scope)
+        {
+            report.warnings.push(format!(
+                "the set built as {} is of the plan \"{}\", which the report hasn't, so it \
+                 isn't shown",
+                picked.branch, picked.scope
+            ));
+        }
+    }
+    report.built = built;
+}
+
 /// The plan for `scope`, from what the report knows of each pair: not yet
 /// merged with git (see [`Plan::merge_with`]).
 pub fn plan(report: &Report, relations: &Relations, scope: &Scope) -> Plan {

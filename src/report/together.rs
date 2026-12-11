@@ -214,19 +214,43 @@ pub fn built_text(built: &Built, report: &Report) -> String {
             ));
             printed(&mut out, step);
         }
-        _ => {
+        // Stopped before the merge that fails it was found.
+        (None, Some(failed)) => {
+            out.push_str(&format!("The branch fails {}; ", failed.name));
+            printed(&mut out, failed);
+        }
+        // Stopped before it was run.
+        (_, None) if built.run.steps.is_empty() => {}
+        (_, None) => {
             let steps: Vec<String> = (built.run.steps.iter())
                 .map(|step| format!("{} in {}", step.name, describe_seconds(step.seconds)))
                 .collect();
             out.push_str(&format!("Built: it passes {}.\n", steps.join(", ")));
         }
     }
+    if built.stopped {
+        out.push_str(&format!("{}\n", stopped(built)));
+    }
     ascii(&out)
+}
+
+/// What a build stopped at the time it was given hadn't done.
+pub(super) fn stopped(built: &Built) -> &'static str {
+    match built.run.steps.is_empty() {
+        true => {
+            "The build was stopped at the time it was given, before the branch as it stands passed or \
+             failed its steps."
+        }
+        false => {
+            "The build was stopped at the time it was given, before the merge that fails it was \
+             found."
+        }
+    }
 }
 
 /// When it failed, and how much of what it printed is quoted: from the
 /// line its `quote_from` matches, or its last.
-fn took(step: &StepRun) -> String {
+pub(super) fn took(step: &StepRun) -> String {
     let lines = step.output.lines().count();
     format!(
         "after {}, {lines} line{} of what it printed",
@@ -237,7 +261,7 @@ fn took(step: &StepRun) -> String {
 
 /// `seconds` as seconds under two minutes, else minutes to the nearest,
 /// under two hours of them, else hours and minutes.
-fn describe_seconds(seconds: u64) -> String {
+pub(super) fn describe_seconds(seconds: u64) -> String {
     let minutes = (seconds + 30) / 60;
     match (seconds, minutes) {
         (0..120, _) => format!("{seconds} s"),

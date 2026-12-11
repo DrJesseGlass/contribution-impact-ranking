@@ -23,6 +23,16 @@
 # this schedule, which it does after 60 days without any in a public
 # repository.
 #
+# A target with [fork] steps and a [fork.sandbox] has each lane's plan
+# built (M5 step 4): a picks job per lane merges the plan's set as a
+# branch, at the day's revision from the day's snapshot, and runs the
+# steps on it, leaving out a pull request whose merge fails one. That runs
+# the pull requests' code, anyone's, so it runs in containers, in jobs
+# with no secrets and a token that can only read, and what they find is
+# only data: the page job, apart from them, makes the target's report
+# again with it, each lane's plan showing how its set built, in place of
+# the report job's page.
+#
 # A change to this file or to a target runs it on its pull request, without
 # deploying or committing.
 
@@ -74,6 +84,8 @@ jobs:
     timeout-minutes: 30
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
+      picks: ${{ steps.targets.outputs.picks }}
+      built: ${{ steps.targets.outputs.built }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,14 +102,20 @@ jobs:
         run: cargo build --release --locked
 
       # Each target's TOML, slug (owner-name), repository, branch and board,
-      # as JSON: the jobs run once per target take them from it. Fails on a
-      # TOML that doesn't parse, or two targets of one repository.
+      # and the lanes whose plans it builds, as JSON: the jobs run once per
+      # target take them from it. Fails on a TOML that doesn't parse, or two
+      # targets of one repository. The picks jobs run once per lane of each
+      # target that builds them, and the page jobs once per such target.
       - name: List the targets
         id: targets
         run: |
           targets=$(./target/release/contribution-impact-ranking targets targets/*.toml)
           echo "$targets"
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          picks=$(jq -c '[.[] | . as $t | .lanes[] | ($t | del(.lanes)) + {lane: .}]' <<<"$targets")
+          echo "picks=$picks" >> "$GITHUB_OUTPUT"
+          built=$(jq -c '[.[] | select(.lanes != [])]' <<<"$targets")
+          echo "built=$built" >> "$GITHUB_OUTPUT"
 
       - name: Keep the tool
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -302,6 +320,268 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Builds a lane's plan, for a target that builds them: its set merged as
+  # the branch picks-<lane> of a clone, at the revision the day's report
+  # compared with, from the day's snapshot, and the target's [fork] steps
+  # run on it, each commit's in a fresh container (`--sandbox`). The steps
+  # run the pull requests' code, anyone's: so the job holds no secrets, its
+  # token can only read, and it saves no cache; and what it found, JSON, is
+  # kept only as data for the page job. The pull requests' output goes to
+  # the log alone, where it can issue no workflow commands, and not to the
+  # job's summary, where it would be read as Markdown. A lane whose plan
+  # merges none has nothing to build.
+  picks:
+    name: picks ${{ matrix.pick.slug }} ${{ matrix.pick.lane }}
+    needs: [build, report]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.picks != '[]' }}
+    runs-on: ubuntu-latest
+    # The revision built from nothing, about half an hour for Candle on a
+    # runner; the lane's branch; and, if it fails a step the revision
+    # passes, the merge that first does, by halves, each commit tested.
+    # Under GitHub's six hours: the tool runs no step past BUILD_MINUTES,
+    # stopping one still running then, and says what it found by then; the
+    # rest is for saying it, and for the image and container to go.
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pick: ${{ fromJSON(needs.build.outputs.picks) }}
+    env:
+      TARGET: ${{ matrix.pick.target }}
+      SLUG: ${{ matrix.pick.slug }}
+      LANE: ${{ matrix.pick.lane }}
+      REV: origin/${{ matrix.pick.branch }}
+      # As the report job names them, for the cache's entry.
+      STATE: |
+        data/${{ matrix.pick.slug }}.sqlite
+        data/${{ matrix.pick.slug }}.git
+        data/${{ matrix.pick.slug }}.full
+      PICKED: picks/${{ matrix.pick.slug }}-${{ matrix.pick.lane }}.json
+      BUILD_MINUTES: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Clone ${{ matrix.pick.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.pick.repository }}
+          path: clone
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get the tool
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tool
+          path: tool
+
+      - name: Make the tool runnable
+        run: chmod +x "$TOOL"
+
+      # The revision the day's report compared with, which the branch may
+      # have moved past since: the lane's plan is the page's.
+      - name: Get the day's report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: report-${{ matrix.pick.slug }}
+          path: report
+
+      - name: Go back to the report's revision
+        run: git -C clone update-ref "refs/remotes/$REV" "$(jq -r .commit "report/$SLUG/report.json")"
+
+      # The report's plan of the lane is the one built: if it merges none,
+      # or wasn't merged with git, `together --branch` makes no branch.
+      - name: See whether the lane's plan merges any
+        id: plan
+        run: |
+          merges=$(jq --arg scope "$LANE lane" \
+            '[.together[]? | select(.scope == $scope and .merged) | .merge | length] | add // 0' \
+            "report/$SLUG/report.json")
+          echo "merges=$merges" >> "$GITHUB_OUTPUT"
+          if [ "$merges" = 0 ]; then
+            echo "::notice::The $LANE lane's plan merges none, so there is nothing to build"
+          fi
+
+      # The snapshot the report job saved this run, and no other.
+      - name: Restore the snapshot
+        if: ${{ steps.plan.outputs.merges != '0' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE }}
+          key: snapshot-${{ matrix.pick.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: snapshot-${{ matrix.pick.slug }}-${{ github.run_id }}-
+          fail-on-cache-miss: true
+
+      # The build, its image and a commit's container at once take more
+      # than a runner has free.
+      - name: Make room
+        if: ${{ steps.plan.outputs.merges != '0' }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the lane's plan
+        if: ${{ steps.plan.outputs.merges != '0' }}
+        timeout-minutes: 320
+        run: |
+          mkdir -p picks
+          stop=$(openssl rand -hex 16)
+          echo "::stop-commands::$stop"
+          ./"$TOOL" together --target "$TARGET" --repo clone --rev "$REV" --lane "$LANE" \
+            --branch "picks-$LANE" --build --sandbox --minutes "$BUILD_MINUTES" --json \
+            > "$PICKED.part"
+          echo "::$stop::"
+          mv "$PICKED.part" "$PICKED"
+
+      # Of the tool's own words only: numbers and the target's step names,
+      # none of what the pull requests' code printed.
+      - name: Say what it found
+        if: ${{ hashFiles(env.PICKED) != '' }}
+        run: |
+          jq -r '.branch as $b | $b.built as $u
+            | "Built \($b.name) at \($b.tip[:12]) on \($b.revision[:12]): \($u.merged | length) merged"
+            + (if ($u.left_out | length) > 0
+               then "; left out once built: " + ([$u.left_out[] | "#\(.number) (\(.why.kind))"] | join(", "))
+               else "" end)
+            + (if $u.stopped then "; stopped at \(env.BUILD_MINUTES) minutes, before it was done"
+               elif ([$u.run.steps[] | select(.passed | not)] | length) > 0
+               then "; the branch fails " + ([$u.run.steps[] | select(.passed | not) | .name] | first)
+               else "; it passes " + ([$u.run.steps[].name] | join(", ")) end)
+            + "."' "$PICKED" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep what it found
+        if: ${{ !cancelled() && hashFiles(env.PICKED) != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: picks-${{ matrix.pick.slug }}-${{ matrix.pick.lane }}
+          path: ${{ env.PICKED }}
+          retention-days: 14
+
+  # Makes a target's report again, at the day's revision from the day's
+  # snapshot, with what its lanes' picks jobs found: each lane's plan says
+  # how its set built. It replaces the report job's page; a target none of
+  # whose lanes was built keeps that one. It runs none of the pull
+  # requests' code, and reads what the picks jobs found only as data.
+  page:
+    name: page ${{ matrix.target.slug }}
+    needs: [build, report, picks]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.built != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.built) }}
+    env:
+      TARGET: ${{ matrix.target.target }}
+      SLUG: ${{ matrix.target.slug }}
+      REV: origin/${{ matrix.target.branch }}
+      STATE: |
+        data/${{ matrix.target.slug }}.sqlite
+        data/${{ matrix.target.slug }}.git
+        data/${{ matrix.target.slug }}.full
+      OUT: data/site/${{ matrix.target.slug }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Each artifact into a folder of its name, picks/picks-<slug>-<lane>/;
+      # none, if none was built. The pattern may match another target's,
+      # one whose slug starts with this one's, so only this target's lanes
+      # are read, by name.
+      - name: Get the lanes' picks
+        id: picks
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: picks-${{ matrix.target.slug }}-*
+          path: picks
+
+      - name: See which lanes were built
+        id: built
+        env:
+          LANES: ${{ toJSON(matrix.target.lanes) }}
+        run: |
+          : > built.list
+          for lane in $(jq -r '.[]' <<<"$LANES"); do
+            file="picks/picks-$SLUG-$lane/$SLUG-$lane.json"
+            if [ -f "$file" ]; then
+              echo "$file" >> built.list
+            fi
+          done
+          count=$(wc -l < built.list | tr -d ' ')
+          if [ "$count" = 0 ]; then
+            echo "::warning::$SLUG has no lane's plan built this run; its page stays as the report job made it"
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Clone ${{ matrix.target.repository }}
+        if: ${{ steps.built.outputs.count != '0' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.target.repository }}
+          path: clone
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get the tool
+        if: ${{ steps.built.outputs.count != '0' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tool
+          path: tool
+
+      - name: Make the tool runnable
+        if: ${{ steps.built.outputs.count != '0' }}
+        run: chmod +x "$TOOL"
+
+      - name: Get the day's report
+        if: ${{ steps.built.outputs.count != '0' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: report-${{ matrix.target.slug }}
+          path: report
+
+      - name: Go back to the report's revision
+        if: ${{ steps.built.outputs.count != '0' }}
+        run: git -C clone update-ref "refs/remotes/$REV" "$(jq -r .commit "report/$SLUG/report.json")"
+
+      - name: Restore the snapshot
+        if: ${{ steps.built.outputs.count != '0' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE }}
+          key: snapshot-${{ matrix.target.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: snapshot-${{ matrix.target.slug }}-${{ github.run_id }}-
+          fail-on-cache-miss: true
+
+      - name: Report with the picks
+        if: ${{ steps.built.outputs.count != '0' }}
+        run: |
+          {
+            echo '```'
+            mapfile -t built < built.list
+            ./"$TOOL" report --target "$TARGET" --repo clone --rev "$REV" --out "$OUT" \
+              --built "${built[@]}"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        if: ${{ steps.built.outputs.count != '0' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-${{ matrix.target.slug }}
+          path: data/site
+          retention-days: 14
+          overwrite: true
+
   # Puts the reports together as the site: a folder per target and a page
   # listing them. A target without a report this run keeps the page the
   # site has for it, so that no page goes missing and one target's failure
@@ -309,7 +589,7 @@ jobs:
   # new target whose first run failed, is left out. Off main, the site is
   # only kept, for a look.
   site:
-    needs: [build, report]
+    needs: [build, report, page]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

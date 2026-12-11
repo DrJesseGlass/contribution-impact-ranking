@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -170,6 +170,10 @@ enum Command {
         /// to. Defaults to data/<owner>-<name>-report.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// What `together --json --branch NAME --build` printed, a file
+        /// each: the page shows each plan's set built with its plan.
+        #[arg(long, num_args = 1..)]
+        built: Vec<PathBuf>,
     },
     /// Say what open work a branch, or an open pull request, relates to:
     /// those it is stacked on or under, duplicates, conflicts with, fixes
@@ -273,6 +277,11 @@ enum Command {
         /// pull requests whose code isn't trusted.
         #[arg(long, requires = "build")]
         sandbox: bool,
+        /// The minutes building may take, from when this starts: a step
+        /// still running then is stopped, none starts after, and the build
+        /// stops with what it found by then, saying so.
+        #[arg(long, requires = "build")]
+        minutes: Option<u64>,
         /// Open pull requests to consider, instead of a lane's or topic's.
         numbers: Vec<u64>,
     },
@@ -345,7 +354,8 @@ enum Command {
         allow_archive: bool,
     },
     /// Lists targets as JSON, for the daily workflow's matrix: each one's
-    /// TOML, slug (`owner-name`), repository, branch and board.
+    /// TOML, slug (`owner-name`), repository, branch and board, and the
+    /// lanes whose plans it builds.
     Targets {
         /// The targets' TOML files.
         #[arg(required = true)]
@@ -406,7 +416,8 @@ fn main() -> Result<ExitCode> {
             rev,
             db,
             out,
-        } => write_report(&target, &repo, &rev, db, out),
+            built,
+        } => write_report(&target, &repo, &rev, db, out, &built),
         Command::Related {
             target,
             repo,
@@ -439,6 +450,7 @@ fn main() -> Result<ExitCode> {
             branch,
             build,
             sandbox,
+            minutes,
             numbers,
         } => {
             let scopes = match (lane, topic) {
@@ -463,6 +475,7 @@ fn main() -> Result<ExitCode> {
                 branch,
                 build,
                 sandbox,
+                minutes,
             };
             merge_together(&target, &repo, &rev, db, run)
         }
@@ -706,6 +719,8 @@ struct TogetherRun {
     build: bool,
     /// Whether the steps run in the target's [fork.sandbox].
     sandbox: bool,
+    /// The minutes building may take.
+    minutes: Option<u64>,
 }
 
 fn merge_together(
@@ -722,7 +737,10 @@ fn merge_together(
         branch,
         build,
         sandbox,
+        minutes,
     } = run;
+    let until =
+        minutes.and_then(|m| Instant::now().checked_add(Duration::from_secs(m.saturating_mul(60))));
     // A branch that won't be made, or built, is said before the report is
     // built. One is built beside the snapshot.
     if let Some(name) = &branch {
@@ -816,6 +834,7 @@ fn merge_together(
         let (merged, tip, branch) = match build {
             true => {
                 let mut checkout = fork::Checkout::open(repo_path, &checks)?;
+                checkout.until(until);
                 if let Some(keep) = &keep {
                     checkout.start(keep)?;
                 }
@@ -870,9 +889,9 @@ fn merge_together(
         match json {
             true => {
                 eprintln!("{said}");
-                let made = Together {
+                let made = fork::Together {
                     plans: &plans,
-                    branch: Some(BranchMade {
+                    branch: Some(fork::BranchMade {
                         name: &name,
                         revision: &report.commit,
                         tip: &tip,
@@ -886,24 +905,6 @@ fn merge_together(
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// `together --json` with a branch: the plans, and the branch made.
-#[derive(serde::Serialize)]
-struct Together<'a> {
-    plans: &'a [together::Plan],
-    branch: Option<BranchMade<'a>>,
-}
-
-#[derive(serde::Serialize)]
-struct BranchMade<'a> {
-    name: &'a str,
-    revision: &'a str,
-    tip: &'a str,
-    /// What it merges, in its order: once built, without those left out.
-    merged: &'a [u64],
-    /// What building it found, with `--build`.
-    built: Option<&'a fork::Built>,
 }
 
 fn related(
@@ -953,7 +954,12 @@ fn write_report(
     rev: &str,
     db: Option<PathBuf>,
     out: Option<PathBuf>,
+    built: &[PathBuf],
 ) -> Result<ExitCode> {
+    // What was built is read before the report is.
+    let picked = (built.iter())
+        .map(|path| fork::Picked::read(path))
+        .collect::<Result<Vec<_>>>()?;
     let Built {
         mut report,
         items,
@@ -964,6 +970,7 @@ fn write_report(
     } = build_report(target, repo_path, rev, db, &[], None)?;
     let warned = report.warnings.len();
     together::put_in(&mut report, &work, &heads);
+    together::put_built(&mut report, picked);
     for warning in &report.warnings[warned..] {
         eprintln!("warning: {warning}");
     }

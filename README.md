@@ -185,6 +185,23 @@ request writes there, `.git` included, makes git run what it says. That is what 
 picks, anyone's code, be built each day, as a test of the ranking: a pick
 that fails to build is one it got wrong.
 
+The fourth (step 4) builds them each day. For a target with a sandbox,
+the daily workflow builds each lane's plan in a job of its own, with no
+secrets: the set merged as a branch at the day's revision, the steps run
+on it, and a pull request whose merge fails one left out, with what it
+printed. A job apart then makes the report again with what they found
+(`report --built`), so on the page each lane's plan in "Merge together"
+says how its set built. `--minutes` gives a build a time, at which it
+stops a step still running, starts no other, and says what it found:
+
+```sh
+cargo run --release -- together --target targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main --lane fast --branch picks-fast \
+    --build --sandbox --minutes 300 --json > picks-fast.json
+cargo run --release -- report --target targets/huggingface-candle.toml \
+    --repo ../candle --rev upstream/main --built picks-fast.json
+```
+
 ## Documents
 
 | Document | Contents |

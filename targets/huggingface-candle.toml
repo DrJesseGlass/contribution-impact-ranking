@@ -589,14 +589,26 @@ keep = ["/target"]
 
 # With --sandbox, for pull requests whose code isn't trusted, each
 # commit's steps run in a fresh container of the latest stable Rust, with
-# rustfmt and clippy added, starting with what the steps fetched and built
-# on the revision: cargo's home and its target, in /cache. The steps keep
+# rustfmt, clippy and lld added, starting with what the steps fetched and
+# built on the revision: cargo's home and its target, in /cache. As in
+# Candle's CI, nothing is built incrementally and the tests link with lld;
+# and with no debug info, the build fits a runner's disk. The steps keep
 # the network, as candle-datasets' tests download from the Hub.
 [fork.sandbox]
 image = "rust:1"
-setup = [["rustup", "component", "add", "rustfmt", "clippy"]]
-env = { CARGO_HOME = "/cache/cargo", CARGO_TARGET_DIR = "/cache/target" }
+setup = [
+    ["rustup", "component", "add", "rustfmt", "clippy"],
+    ["sh", "-c", "apt-get update && apt-get install -y --no-install-recommends lld"],
+]
 network = true
+
+[fork.sandbox.env]
+CARGO_HOME = "/cache/cargo"
+CARGO_TARGET_DIR = "/cache/target"
+CARGO_INCREMENTAL = "0"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_TEST_DEBUG = "0"
+RUSTFLAGS = "-C link-arg=-fuse-ld=lld"
 
 [[fork.steps]]
 name = "fmt"

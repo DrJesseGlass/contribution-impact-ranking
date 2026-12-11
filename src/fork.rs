@@ -12,16 +12,16 @@
 //! sandboxed, each commit's steps in a container of an image the target
 //! names (see [`Checkout::sandbox`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Sandbox, Step};
 use crate::repo::{MADE_BY, git};
@@ -29,21 +29,28 @@ use crate::repo::{MADE_BY, git};
 /// How many of its last lines a failed step's output is kept by.
 pub const LINES: usize = 40;
 
+/// How many bytes of a line of a failed step's output are kept.
+pub const WIDE: usize = 500;
+
+/// How many bytes of what a step printed in a container are kept, at most:
+/// the first half of them and the last.
+pub const PRINTED: u64 = 64 << 20;
+
 /// How a commit did: each step run, in order, up to the first that
 /// failed.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub steps: Vec<StepRun>,
 }
 
 /// How a commit did on one step.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepRun {
     pub name: String,
     pub passed: bool,
     pub seconds: u64,
     /// The last [`LINES`] lines it printed, when it failed.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
 }
 
@@ -60,7 +67,7 @@ impl Run {
 }
 
 /// What building a branch made from a plan came to.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Built {
     /// The pull requests merged, in order.
     pub merged: Vec<u64>,
@@ -73,18 +80,114 @@ pub struct Built {
     /// How the revision did, when it fails the step the branch fails, or
     /// one before it, twice: then which merge fails the branch's step
     /// isn't known, and none is left out for it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Run>,
+    /// Stopped at the time it was given, before it was done: those left
+    /// out so far were found, and the branch as it stands fails the step
+    /// its last commit's run says, or, with no steps run, wasn't run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+/// What running a commit says once the time the build was given is up
+/// (see [`Checkout::until`]), for [`build`] to stop with what it found.
+#[derive(Debug)]
+pub struct OutOfTime;
+
+impl std::fmt::Display for OutOfTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the build is out of the time it was given")
+    }
+}
+
+impl std::error::Error for OutOfTime {}
+
+/// `together --json` with a branch: the plans, and the branch made.
+#[derive(Serialize)]
+pub struct Together<'a> {
+    pub plans: &'a [crate::together::Plan],
+    pub branch: Option<BranchMade<'a>>,
+}
+
+/// A branch made of a plan's set, as `together --json` says it.
+#[derive(Serialize)]
+pub struct BranchMade<'a> {
+    pub name: &'a str,
+    pub revision: &'a str,
+    pub tip: &'a str,
+    /// What it merges, in its order: once built, without those left out.
+    pub merged: &'a [u64],
+    /// What building it found, with `--build`.
+    pub built: Option<&'a Built>,
+}
+
+/// A plan's set built, as `together --json --branch NAME --build` says it:
+/// the plan's scope, such as `fast lane`, and the branch made of it, on
+/// what revision, with what building it found. The report's page shows it
+/// with the plan of that scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Picked {
+    pub scope: String,
+    pub branch: String,
+    pub revision: String,
+    pub tip: String,
+    pub merged: Vec<u64>,
+    pub built: Built,
+}
+
+impl Picked {
+    /// What `together` printed to `path`, as JSON with a branch built.
+    pub fn read(path: &Path) -> Result<Picked> {
+        #[derive(Deserialize)]
+        struct Said {
+            plans: Vec<Scoped>,
+            branch: Option<Branch>,
+        }
+        #[derive(Deserialize)]
+        struct Scoped {
+            scope: String,
+        }
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+            revision: String,
+            tip: String,
+            merged: Vec<u64>,
+            built: Option<Built>,
+        }
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let said: Said = serde_json::from_str(&text)
+            .with_context(|| format!("{} isn't what together --json says", path.display()))?;
+        let (Some(plan), Some(branch)) = (said.plans.into_iter().next(), said.branch) else {
+            bail!("{} has no plan made a branch", path.display());
+        };
+        let Some(built) = branch.built else {
+            bail!(
+                "{}: the branch {} wasn't built",
+                path.display(),
+                branch.name
+            );
+        };
+        Ok(Picked {
+            scope: plan.scope,
+            branch: branch.name,
+            revision: branch.revision,
+            tip: branch.tip,
+            merged: branch.merged,
+            built,
+        })
+    }
 }
 
 /// A pull request left out of a branch once it was built.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Broken {
     pub number: u64,
     pub why: Breaks,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Breaks {
     /// Merged after those before it, it fails `step`, which they pass,
@@ -112,14 +215,42 @@ pub enum Made {
 /// a commit. A commit's run is kept: the commits before a merge left out
 /// are the same commits when the branch is made again, so they don't run
 /// again. A failure counts only if it happens again, so a failure of a
-/// flaky test isn't put down to a merge.
+/// flaky test isn't put down to a merge. If `run` says [`OutOfTime`], the
+/// build stops with what it found.
 pub fn build(
-    mut merge: Vec<u64>,
+    merge: Vec<u64>,
+    bases: &HashMap<u64, Vec<u64>>,
+    rev: &str,
+    make: impl FnMut(&[u64]) -> Result<Made>,
+    run: impl FnMut(&str) -> Result<Run>,
+) -> Result<Built> {
+    let mut so_far = Built {
+        merged: merge,
+        tip: rev.to_string(),
+        run: Run::default(),
+        left_out: Vec::new(),
+        revision: None,
+        stopped: false,
+    };
+    match building(&mut so_far, bases, rev, make, run) {
+        Ok(()) => Ok(so_far),
+        Err(error) if error.is::<OutOfTime>() => Ok(Built {
+            stopped: true,
+            ..so_far
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`build`], keeping in `so_far` what it has found at each point: the
+/// set merged, the branch's last commit and its run, and those left out.
+fn building(
+    so_far: &mut Built,
     bases: &HashMap<u64, Vec<u64>>,
     rev: &str,
     mut make: impl FnMut(&[u64]) -> Result<Made>,
     mut run: impl FnMut(&str) -> Result<Run>,
-) -> Result<Built> {
+) -> Result<()> {
     let mut runs: HashMap<String, Run> = HashMap::new();
     // A commit's run, the one kept unless `again`.
     let mut ran = |commit: &str, again: bool| -> Result<Run> {
@@ -130,29 +261,24 @@ pub fn build(
         runs.insert(commit.to_string(), done.clone());
         Ok(done)
     };
-    let mut left_out = Vec::new();
     let mut revision: Option<Run> = None;
     loop {
-        let commits = match make(&merge)? {
+        let commits = match make(&so_far.merged)? {
             Made::Commits(commits) => commits,
             Made::Conflicts(place) => {
-                let number = *merge
+                let number = *(so_far.merged)
                     .get(place)
                     .context("a merge past the set's conflicts")?;
-                leave_out(&mut merge, &mut left_out, number, Breaks::Conflicts, bases);
+                let why = Breaks::Conflicts;
+                leave_out(&mut so_far.merged, &mut so_far.left_out, number, why, bases);
                 continue;
             }
         };
-        let tip = commits.last().map_or(rev, String::as_str).to_string();
-        let last = ran(&tip, false)?;
-        let Some(failing) = last.failed_at() else {
-            return Ok(Built {
-                merged: merge,
-                tip,
-                run: last,
-                left_out,
-                revision: None,
-            });
+        so_far.tip = commits.last().map_or(rev, String::as_str).to_string();
+        so_far.run = Run::default();
+        so_far.run = ran(&so_far.tip, false)?;
+        let Some(failing) = so_far.run.failed_at() else {
+            return Ok(());
         };
         // The steps before the first the revision fails, twice, can tell
         // which merge fails them; the rest can't.
@@ -169,13 +295,8 @@ pub fn build(
         };
         let passes = revision.failed_at().unwrap_or(usize::MAX);
         if passes <= failing {
-            return Ok(Built {
-                merged: merge,
-                tip,
-                run: last,
-                left_out,
-                revision: Some(revision),
-            });
+            so_far.revision = Some(revision);
+            return Ok(());
         }
         let fails = |run: &Run| run.failed_at().is_some_and(|at| at < passes);
         // The revision passes them, and the branch's last commit fails one:
@@ -188,14 +309,9 @@ pub fn build(
         }
         let step = again.failed().cloned();
         let step = step.context("a run that failed has a step that failed")?;
-        let number = merge[first - 1];
-        leave_out(
-            &mut merge,
-            &mut left_out,
-            number,
-            Breaks::Fails { step },
-            bases,
-        );
+        let number = so_far.merged[first - 1];
+        let why = Breaks::Fails { step };
+        leave_out(&mut so_far.merged, &mut so_far.left_out, number, why, bases);
     }
 }
 
@@ -274,6 +390,8 @@ pub struct Checkout {
     /// The container image each commit's steps run in, if sandboxed, and
     /// whether the steps keep the network.
     sandbox: Option<(Container, bool)>,
+    /// When the time the build was given is up.
+    until: Option<Instant>,
 }
 
 impl Checkout {
@@ -327,6 +445,7 @@ impl Checkout {
             admin,
             minute: Duration::from_secs(60),
             sandbox: None,
+            until: None,
         };
         checkout.relink()?;
         Ok(checkout)
@@ -440,8 +559,22 @@ impl Checkout {
         Ok(())
     }
 
+    /// Runs no step past `until`: one still running then is stopped, with
+    /// all it started, and the run, unfinished, says [`OutOfTime`], as one
+    /// that would start after it does.
+    pub fn until(&mut self, until: Option<Instant>) {
+        self.until = until;
+    }
+
+    fn out_of_time(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
     /// Runs `steps` on `commit`, in order, up to the first that fails.
     pub fn run(&self, commit: &str, steps: &[Step]) -> Result<Run> {
+        if self.out_of_time() {
+            return Err(OutOfTime.into());
+        }
         // A commit's container has what was built; its checkout, only git's.
         self.checkout(commit, self.sandbox.is_some())?;
         let ran = match &self.sandbox {
@@ -522,16 +655,23 @@ impl Checkout {
         let log =
             File::create(&self.log).with_context(|| format!("creating {}", self.log.display()))?;
         let (program, args) = step.run.split_first().context("a step runs a program")?;
-        let mut command = match container {
-            // Its output to a file, not docker's, which would keep the step
-            // from ending while anything it started holds it.
-            Some((_, name)) => {
+        // In a container, its output goes to a file, not docker's, which
+        // would keep the step from ending while anything it started holds it:
+        // one of its own, so nothing an earlier step left there is read.
+        let printed = match container {
+            Some((sandbox, _)) => Some(emptied(&sandbox.out)?),
+            None => None,
+        };
+        let mut command = match (container, &printed) {
+            (Some((_, name)), Some(printed)) => {
+                let file = printed.file_name().unwrap_or_default().to_string_lossy();
+                let to = format!("exec \"$@\" >/out/{file} 2>&1");
                 let mut docker = Command::new("docker");
-                docker.args(["exec", name, "sh", "-c", "exec \"$@\" >/out/log 2>&1", "sh"]);
+                docker.args(["exec", name, "sh", "-c", &to, "sh"]);
                 docker.arg(program);
                 docker
             }
-            None => {
+            _ => {
                 let mut here = Command::new(program);
                 here.current_dir(&self.dir);
                 here
@@ -556,9 +696,9 @@ impl Checkout {
             if let Some(status) = child.try_wait()? {
                 // What it left running stops with it, before the next step.
                 stop_group(&child);
-                if let Some((sandbox, name)) = container {
+                if let (Some((_, name)), Some(printed)) = (container, &printed) {
                     stop_all(name);
-                    self.gather(sandbox)?;
+                    self.gather(printed)?;
                     // Docker's failing is no failure of the commit's.
                     if status.code() == Some(125) || !running(name) {
                         bail!(
@@ -572,28 +712,105 @@ impl Checkout {
             }
             if limit.is_some_and(|limit| started.elapsed() >= limit) {
                 stop(&mut child)?;
-                if let Some((sandbox, name)) = container {
+                if let (Some((_, name)), Some(printed)) = (container, &printed) {
                     stop_all(name);
-                    self.gather(sandbox)?;
+                    self.gather(printed)?;
                 }
                 let mut log = OpenOptions::new().append(true).open(&self.log)?;
                 let minutes = step.minutes.unwrap_or_default();
+                // Stopped at its own limit, it fails.
                 let s = if minutes == 1 { "" } else { "s" };
                 writeln!(log, "\nStopped after {minutes} minute{s}.")?;
                 return Ok(false);
+            }
+            // Stopped at the build's, the commit's run is unfinished.
+            if self.out_of_time() {
+                stop(&mut child)?;
+                if let Some((_, name)) = container {
+                    stop_all(name);
+                }
+                return Err(OutOfTime.into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
     /// Puts what a step printed in the container before what docker said
-    /// of it, in the log.
-    fn gather(&self, sandbox: &Container) -> Result<()> {
-        let mut all = std::fs::read(sandbox.out.join("log")).unwrap_or_default();
-        all.extend(std::fs::read(&self.log)?);
-        std::fs::write(&self.log, all)?;
+    /// of it, in the log (see [`gathered`]).
+    fn gather(&self, printed: &Path) -> Result<()> {
+        // A step may have locked where it printed to, as `chmod 000`.
+        if let Some(out) = printed.parent() {
+            writable(out);
+        }
+        let said = std::fs::read(&self.log)?;
+        let mut log = File::create(&self.log)?;
+        gathered(printed, &mut log)?;
+        log.write_all(&said)?;
         Ok(())
     }
+}
+
+/// Writes to `log` what a step printed in a container to `printed`, a file
+/// in a directory the container can write: only a file is read, not a link
+/// the step put there instead, to a file of this machine's, nor a pipe,
+/// which would never end, and of it no more than [`PRINTED`] bytes, so no
+/// amount printed fills this machine's disk.
+fn gathered(printed: &Path, log: &mut impl Write) -> Result<()> {
+    match regular(printed) {
+        Ok(Some(file)) => ends(file, PRINTED, log)?,
+        Ok(None) => writeln!(
+            log,
+            "What the step printed went to what isn't a file, unread."
+        )?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // Such as a socket, which isn't opened: the step's doing, so no
+        // error of the build's.
+        Err(error) => writeln!(log, "What the step printed couldn't be read: {error}.")?,
+    }
+    Ok(())
+}
+
+/// The file at `path`, opened to read, if it is a file: else none, as for
+/// a link, which isn't followed, or a pipe, which isn't waited on. What is
+/// opened is what is checked, so nothing put there in between is read.
+fn regular(path: &Path) -> std::io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Copies `file` to `to`: all of it, or, if it is longer than `most` bytes,
+/// the first half of them and the last, with a line between saying how
+/// many are left out. So the line a quote starts from, often an early
+/// one, and the last lines are kept, however much was printed.
+fn ends(mut file: File, most: u64, to: &mut impl Write) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    if len <= most {
+        // It may have grown since.
+        std::io::copy(&mut file.take(most), to)?;
+        return Ok(());
+    }
+    let half = most / 2;
+    std::io::copy(&mut (&mut file).take(half), to)?;
+    writeln!(
+        to,
+        "\n[{} bytes of what it printed left out]",
+        len - 2 * half
+    )?;
+    file.seek(SeekFrom::Start(len - half))?;
+    std::io::copy(&mut file.take(half), to)?;
+    Ok(())
 }
 
 /// The minutes a sandbox's fetch may take.
@@ -633,6 +850,30 @@ fn admin_of(common: &Path, dir: &Path) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+/// Empties the directory a sandbox's steps print to, of whatever an
+/// earlier step left there, but for an empty file the next is to print to,
+/// named afresh: the file's path.
+fn emptied(out: &Path) -> Result<PathBuf> {
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for entry in std::fs::read_dir(out).with_context(|| format!("reading {}", out.display()))? {
+        let path = entry?.path();
+        match std::fs::symlink_metadata(&path)?.is_dir() {
+            true => std::fs::remove_dir_all(&path),
+            false => std::fs::remove_file(&path),
+        }
+        .with_context(|| format!("removing {}", path.display()))?;
+    }
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let printed = out.join(format!("{n}.log"));
+    // Made new, so not through a link put there since it was emptied.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&printed)
+        .with_context(|| format!("making {}", printed.display()))?;
+    Ok(printed)
 }
 
 /// Makes all at `path` its owner's to change, as far as the owner may.
@@ -845,14 +1086,65 @@ fn stop_group(child: &Child) {
 /// `lines` lines of the file at `path`: from the first that `from`
 /// matches, or else its last.
 fn quote(path: &Path, from: Option<&str>, lines: usize) -> Result<String> {
-    let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let text = String::from_utf8_lossy(&text);
-    let all: Vec<&str> = text.lines().collect();
+    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let from = from.map(Regex::new).transpose()?;
-    let start = from
-        .and_then(|from| all.iter().position(|line| from.is_match(line)))
-        .unwrap_or(all.len().saturating_sub(lines));
-    Ok(all[start..all.len().min(start + lines)].join("\n"))
+    // The last lines, until one matches `from`; then it and those after.
+    let mut last = VecDeque::new();
+    let mut found = None::<Vec<String>>;
+    each_line(file, WIDE, |line| {
+        let line = String::from_utf8_lossy(line).into_owned();
+        match &mut found {
+            Some(quoted) => quoted.push(line),
+            None if from.as_ref().is_some_and(|from| from.is_match(&line)) => {
+                found = Some(vec![line]);
+            }
+            None => {
+                last.push_back(line);
+                if last.len() > lines {
+                    last.pop_front();
+                }
+                return true;
+            }
+        }
+        found.as_ref().is_some_and(|quoted| quoted.len() < lines)
+    })
+    .with_context(|| format!("reading {}", path.display()))?;
+    let quoted = found.unwrap_or_else(|| last.into());
+    Ok(quoted.join("\n"))
+}
+
+/// Calls `each` with each line `read` gives, without its end (`\n` or
+/// `\r\n`) and cut at `wide` bytes, until it says to stop: however long
+/// what it reads, or a line of it.
+fn each_line(
+    read: impl Read,
+    wide: usize,
+    mut each: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<()> {
+    let mut read = BufReader::new(read);
+    let mut line = Vec::new();
+    let ended = |line: &[u8]| line.strip_suffix(b"\r").unwrap_or(line).to_vec();
+    loop {
+        let buf = read.fill_buf()?;
+        if buf.is_empty() {
+            if !line.is_empty() {
+                each(&ended(&line));
+            }
+            return Ok(());
+        }
+        let end = buf.iter().position(|&b| b == b'\n');
+        let part = &buf[..end.unwrap_or(buf.len())];
+        let room = wide.saturating_sub(line.len());
+        line.extend_from_slice(&part[..part.len().min(room)]);
+        let used = end.map_or(buf.len(), |end| end + 1);
+        read.consume(used);
+        if end.is_some() {
+            if !each(&ended(&line)) {
+                return Ok(());
+            }
+            line.clear();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1127,6 +1419,58 @@ mod tests {
     }
 
     #[test]
+    fn a_build_out_of_time_stops_with_what_it_found() {
+        // #2 fails. Built in full, the commits run are: the branch's last,
+        // the revision, two by halves, the one found again, and the branch
+        // made again without #2.
+        let build_for = |runs: usize| {
+            let mut ran = 0;
+            let mut run = fake(&[2]);
+            build(
+                vec![1, 2, 3],
+                &HashMap::new(),
+                "rev",
+                made("rev"),
+                |commit| {
+                    ran += 1;
+                    match ran > runs {
+                        true => Err(OutOfTime.into()),
+                        false => run(commit),
+                    }
+                },
+            )
+            .unwrap()
+        };
+        let done = build_for(6);
+        assert!(!done.stopped);
+        assert_eq!(done.merged, [1, 3]);
+        assert!(done.run.failed().is_none());
+        // Before the branch is run: none of it known.
+        let none = build_for(0);
+        assert!(none.stopped);
+        assert_eq!((none.merged, none.tip), (vec![1, 2, 3], "rev,1,2,3".into()));
+        assert!(none.run.steps.is_empty() && none.left_out.is_empty());
+        // While finding which merge fails: the branch fails, none left out.
+        let finding = build_for(3);
+        assert!(finding.stopped);
+        assert_eq!(finding.merged, [1, 2, 3]);
+        assert_eq!(finding.run.failed().unwrap().output, "rev,1,2,3 fails");
+        assert!(finding.left_out.is_empty());
+        assert_eq!(finding.revision, None);
+        // Once #2 is left out, before the branch without it is run.
+        let found = build_for(5);
+        assert!(found.stopped);
+        assert_eq!(why(&found), [(2, "rev,1,2 fails".to_string())]);
+        assert!(found.run.steps.is_empty());
+        assert_eq!((found.merged, found.tip), (vec![1, 3], "rev,1,3".into()));
+        // Any other error is one.
+        let failed = build(vec![1], &HashMap::new(), "rev", made("rev"), |_| {
+            bail!("docker failed")
+        });
+        assert!(failed.is_err());
+    }
+
+    #[test]
     fn a_revision_that_fails_leaves_none_out() {
         let built = build(
             vec![1, 2],
@@ -1149,6 +1493,51 @@ mod tests {
         });
         assert_eq!(built.unwrap().revision, None);
         assert_eq!(ran, ["rev,1,2"]);
+    }
+
+    #[test]
+    fn no_step_runs_past_the_time_the_build_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", "a\n");
+        let only = commit(&root, "only");
+        write(&root, "a.txt", "b\n");
+        let other = commit(&root, "other");
+        let checks = dir.path().join("checks");
+        let mut checkout = Checkout::open(&root, &checks).unwrap();
+        let left = dir.path().join("left");
+        let script = format!("(sleep 3; touch '{}') & sleep 20", left.display());
+        let slow = [
+            step("quick", &["true"], None),
+            step("slow", &["sh", "-c", &script], Some(60)),
+        ];
+        // One running at that time is stopped, with what it started, though
+        // its own limit is far off; the run says it is out of time.
+        checkout.until(Instant::now().checked_add(Duration::from_secs(1)));
+        let started = Instant::now();
+        let error = checkout.run(&only, &slow).unwrap_err();
+        assert!(error.is::<OutOfTime>(), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!left.exists());
+        // Past it, none starts, nor is the commit checked out.
+        let ran = dir.path().join("ran");
+        let touch = format!("touch '{}'", ran.display());
+        let error = checkout
+            .run(&other, &[step("touch", &["sh", "-c", &touch], None)])
+            .unwrap_err();
+        assert!(error.is::<OutOfTime>(), "{error:#}");
+        assert!(!ran.exists());
+        assert_eq!(
+            std::fs::read_to_string(checks.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        // Without a time, it runs.
+        checkout.until(None);
+        let run = checkout.run(&only, &slow[..1]).unwrap();
+        assert!(run.failed().is_none(), "{run:?}");
     }
 
     #[test]
@@ -1380,6 +1769,199 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_built_is_read_as_together_prints_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = crate::together::Plan {
+            scope: "fast lane".into(),
+            considered: vec![1, 2, 3],
+            merge: vec![1, 2],
+            left_out: Vec::new(),
+            rebase: Vec::new(),
+            edges: Vec::new(),
+            merged: true,
+        };
+        let passed = StepRun {
+            name: "check".into(),
+            passed: true,
+            seconds: 3,
+            output: String::new(),
+        };
+        let failed = StepRun {
+            name: "test".into(),
+            passed: false,
+            seconds: 4,
+            output: "error: \u{2192} <b>".into(),
+        };
+        let built = Built {
+            merged: vec![1],
+            tip: "b".repeat(40),
+            run: Run {
+                steps: vec![passed.clone()],
+            },
+            left_out: vec![Broken {
+                number: 2,
+                why: Breaks::Fails { step: failed },
+            }],
+            revision: Some(Run {
+                steps: vec![passed],
+            }),
+            stopped: true,
+        };
+        let revision = "a".repeat(40);
+        let said = |built: Option<&Built>, plans: &[crate::together::Plan]| {
+            let branch = BranchMade {
+                name: "picks-fast",
+                revision: &revision,
+                tip: &built.map_or(String::new(), |b| b.tip.clone()),
+                merged: &[1],
+                built,
+            };
+            let together = Together {
+                plans,
+                branch: Some(branch),
+            };
+            crate::fixtures::to_ascii_json(&together).unwrap()
+        };
+        let path = dir.path().join("fast.json");
+        let plans = std::slice::from_ref(&plan);
+        std::fs::write(&path, said(Some(&built), plans)).unwrap();
+        assert_eq!(
+            Picked::read(&path).unwrap(),
+            Picked {
+                scope: "fast lane".into(),
+                branch: "picks-fast".into(),
+                revision: revision.clone(),
+                tip: "b".repeat(40),
+                merged: vec![1],
+                built: built.clone(),
+            }
+        );
+        // Not built, of no plan, with no branch, or not JSON: none read.
+        let read = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            format!("{:#}", Picked::read(&path).unwrap_err())
+        };
+        assert!(read(said(None, plans)).contains("wasn't built"));
+        assert!(read(said(Some(&built), &[])).contains("has no plan made a branch"));
+        let unmade = Together {
+            plans,
+            branch: None,
+        };
+        let unmade = crate::fixtures::to_ascii_json(&unmade).unwrap();
+        assert!(read(unmade).contains("has no plan made a branch"));
+        assert!(read("not json".into()).contains("isn't what together --json says"));
+    }
+
+    #[test]
+    fn only_a_file_of_what_a_step_printed_is_read_and_no_more_than_its_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let gather = |name: &str| {
+            let printed = dir.path().join(name);
+            // On a thread, so that a pipe waited on fails the test, not
+            // hangs it.
+            let (send, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut log = Vec::new();
+                let done = gathered(&printed, &mut log).map(|()| log);
+                let _ = send.send(done);
+            });
+            let log = got.recv_timeout(Duration::from_secs(10)).expect("waited");
+            String::from_utf8(log.unwrap()).unwrap()
+        };
+        std::fs::write(dir.path().join("file"), "error: no\n").unwrap();
+        assert_eq!(gather("file"), "error: no\n");
+        assert_eq!(gather("none"), "");
+        // A link to a file of this machine's isn't followed.
+        std::fs::write(dir.path().join("secret"), "the machine's own\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("link")).unwrap();
+        let link = gather("link");
+        assert!(
+            link.contains("isn't a file") && !link.contains("machine"),
+            "{link}"
+        );
+        // A pipe isn't waited on, nor a socket opened.
+        let made = Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(gather("pipe").contains("isn't a file"));
+        #[cfg(unix)]
+        {
+            let _socket =
+                std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+            assert!(gather("socket").contains("couldn't be read"));
+        }
+        // However much a step printed, no more than its ends are kept.
+        let huge = File::create(dir.path().join("huge")).unwrap();
+        huge.set_len(1 << 40).unwrap();
+        let mut log = Vec::new();
+        gathered(&dir.path().join("huge"), &mut log).unwrap();
+        assert!(log.len() < PRINTED as usize + 100, "{}", log.len());
+        let left_out = format!(
+            "\n[{} bytes of what it printed left out]\n",
+            (1u64 << 40) - PRINTED
+        );
+        assert!(
+            log.windows(left_out.len())
+                .any(|w| w == left_out.as_bytes())
+        );
+        // Its first half and its last, with how much is left out between.
+        let text = dir.path().join("text");
+        std::fs::write(&text, "aaaa\nbbbb\ncccc\n").unwrap();
+        let mut ended = Vec::new();
+        ends(File::open(&text).unwrap(), 8, &mut ended).unwrap();
+        assert_eq!(
+            String::from_utf8(ended).unwrap(),
+            "aaaa\n[7 bytes of what it printed left out]\nccc\n"
+        );
+        let mut all = Vec::new();
+        ends(File::open(&text).unwrap(), 15, &mut all).unwrap();
+        assert_eq!(all, b"aaaa\nbbbb\ncccc\n");
+    }
+
+    #[test]
+    fn a_quote_cuts_long_lines_and_reads_no_further_than_it_needs() {
+        /// Fails, if read: what is past what each line asked for.
+        struct Past;
+        impl Read for Past {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read past what was needed"))
+            }
+        }
+        let mut lines = Vec::new();
+        let read = b"one\r\ntwo\n".as_slice().chain(Past);
+        each_line(read, 500, |line| {
+            lines.push(String::from_utf8(line.to_vec()).unwrap());
+            line != b"two"
+        })
+        .unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        // A line past `wide` is cut, and one without an end is a line.
+        let mut lines = Vec::new();
+        let text = format!("{}\nlast", "x".repeat(10));
+        each_line(text.as_bytes(), 4, |line| {
+            lines.push(String::from_utf8(line.to_vec()).unwrap());
+            true
+        })
+        .unwrap();
+        assert_eq!(lines, ["xxxx", "last"]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let long = "y".repeat(WIDE * 3);
+        std::fs::write(&path, format!("a\n{long}\nerror: b\nc\n")).unwrap();
+        assert_eq!(quote(&path, None, 2).unwrap(), "error: b\nc");
+        let cut = &long[..WIDE];
+        assert_eq!(
+            quote(&path, None, 3).unwrap(),
+            format!("{cut}\nerror: b\nc")
+        );
+        assert_eq!(quote(&path, Some("^error"), 1).unwrap(), "error: b");
+        assert_eq!(quote(&path, Some("^error"), 9).unwrap(), "error: b\nc");
+    }
+
+    #[test]
     fn a_container_reaches_no_more_than_it_must() {
         let container = Container {
             image: "image:1".into(),
@@ -1537,6 +2119,31 @@ mod tests {
         let says = step("says", &["sh", "-c", "echo inside; exit 1"], None);
         let run = checkout.run(&good, &[says]).unwrap();
         assert_eq!(run.failed().unwrap().output, "inside");
+        // But not a file of this machine's it linked to, nor a pipe, which
+        // would never end.
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "the machine's own\n").unwrap();
+        let link = format!(
+            "for f in /out/*; do ln -sf '{}' \"$f\"; done",
+            secret.display()
+        );
+        let stuck = "for f in /out/*; do rm \"$f\" && mkfifo \"$f\"; done; mkdir -p /out/d/e \
+                     && chmod 000 /out/d /out";
+        for swap in [link.as_str(), stuck] {
+            let script = format!("echo inside; {swap}; exit 1");
+            let swaps = step("swaps", &["sh", "-c", &script], None);
+            let run = checkout.run(&good, &[swaps]).unwrap();
+            let output = &run.failed().unwrap().output;
+            assert!(
+                output.contains("isn't a file") && !output.contains("the machine's own"),
+                "{swap}: {output}"
+            );
+        }
+        // And what they left there is gone before the next step.
+        let run = checkout.run(&changed, &steps[..1]).unwrap();
+        assert!(run.failed().is_none(), "{run:?}");
+        let out = dir.path().join("checks.out");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
         // One that takes too long is stopped, container and all.
         let slow = step("slow", &["sleep", "600"], Some(1));
         let started = Instant::now();
