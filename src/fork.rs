@@ -22,7 +22,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::config::Step;
-use crate::repo::git;
+use crate::repo::{MADE_BY, git};
 
 /// How many of its last lines a failed step's output is kept by.
 pub const LINES: usize = 40;
@@ -266,7 +266,10 @@ pub struct Checkout {
 
 impl Checkout {
     /// The checkout at `dir`, a worktree of the clone at `clone`, added if
-    /// it isn't there.
+    /// it isn't there. One the tool didn't add, even of the clone, may hold
+    /// someone's work, which a run's cleaning would remove: it is in the
+    /// way. The tool's say so in their own git directory, which neither
+    /// cleaning nor checking out touches.
     pub fn open(clone: &Path, dir: &Path) -> Result<Self> {
         // Absolute: git would put a relative one in the clone, and the steps
         // run where this is.
@@ -277,14 +280,21 @@ impl Checkout {
             let at = String::from_utf8(git(repo, &at)?)?;
             Ok(PathBuf::from(at.trim()).canonicalize()?)
         };
+        let mark = |dir: &Path| -> Result<PathBuf> {
+            let at = String::from_utf8(git(dir, &["rev-parse", "--absolute-git-dir"])?)?;
+            Ok(PathBuf::from(at.trim()).join(MADE_BY))
+        };
         let theirs = common(clone)?;
         if dir.exists() {
-            // Anything else there, such as a checkout of a clone since
-            // removed, or one half made, is in the way.
-            let ours = dir.join(".git").exists() && common(&dir).ok() == Some(theirs);
+            // Anything else there, such as a worktree someone added, a
+            // checkout of a clone since removed, or one half made, is in
+            // the way.
+            let ours = dir.join(".git").exists()
+                && common(&dir).ok() == Some(theirs)
+                && mark(&dir).is_ok_and(|mark| mark.exists());
             if !ours {
                 bail!(
-                    "{} is not a checkout of {}; remove it, and it is made again",
+                    "{} is not a checkout the tool added to {}; remove it, and it is made again",
                     dir.display(),
                     clone.display()
                 );
@@ -297,6 +307,12 @@ impl Checkout {
                 clone,
                 &["worktree", "add", "--quiet", "--detach", path, "HEAD"],
             )?;
+            let mark = mark(&dir)?;
+            std::fs::write(
+                &mark,
+                "Added by the tool to build branches in, cleaned each run.\n",
+            )
+            .with_context(|| format!("writing {}", mark.display()))?;
         }
         Ok(Checkout {
             log: PathBuf::from(format!("{}.log", dir.display())),
@@ -834,7 +850,7 @@ mod tests {
         git(&other, &["init", "-q", "-b", "main"]);
         let error = Checkout::open(&other, &checks).err().unwrap();
         assert!(
-            format!("{error:#}").contains("is not a checkout of"),
+            format!("{error:#}").contains("is not a checkout the tool added to"),
             "{error:#}"
         );
         // Nor one of a clone since removed, or anything else in its place.
@@ -855,9 +871,21 @@ mod tests {
         let half = root.join("half");
         std::fs::create_dir_all(&half).unwrap();
         write(&half, "left.txt", "left\n");
-        for place in [&theirs, &half] {
+        // Nor a worktree of the clone someone added, with their work in it.
+        let mine = dir.path().join("mine");
+        let path = mine.to_str().unwrap();
+        git(&root, &["worktree", "add", "-q", "-b", "mine", path, &good]);
+        write(&mine, "a.txt", "my work\n");
+        write(&mine, "new.txt", "mine too\n");
+        for place in [&theirs, &half, &mine] {
             let error = Checkout::open(&root, place).err().unwrap();
             assert!(format!("{error:#}").contains("remove it"), "{error:#}");
         }
+        assert_eq!(
+            std::fs::read_to_string(mine.join("a.txt")).unwrap(),
+            "my work\n"
+        );
+        assert!(mine.join("new.txt").exists());
+        assert_eq!(git(&mine, &["branch", "--show-current"]), "mine");
     }
 }
