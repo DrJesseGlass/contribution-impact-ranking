@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,6 +31,10 @@ pub const LINES: usize = 40;
 
 /// How many bytes of a line of a failed step's output are kept.
 pub const WIDE: usize = 500;
+
+/// How many bytes of what a step printed in a container are kept, at most:
+/// the first half of them and the last.
+pub const PRINTED: u64 = 64 << 20;
 
 /// How a commit did: each step run, in order, up to the first that
 /// failed.
@@ -78,7 +82,25 @@ pub struct Built {
     /// isn't known, and none is left out for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Run>,
+    /// Stopped at the time it was given, before it was done: those left
+    /// out so far were found, and the branch as it stands fails the step
+    /// its last commit's run says, or, with no steps run, wasn't run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
+
+/// What `run` says, given a commit to run once the time the build was
+/// given is up, for [`build`] to stop with what it found.
+#[derive(Debug)]
+pub struct OutOfTime;
+
+impl std::fmt::Display for OutOfTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the build is out of the time it was given")
+    }
+}
+
+impl std::error::Error for OutOfTime {}
 
 /// `together --json` with a branch: the plans, and the branch made.
 #[derive(Serialize)]
@@ -193,14 +215,42 @@ pub enum Made {
 /// a commit. A commit's run is kept: the commits before a merge left out
 /// are the same commits when the branch is made again, so they don't run
 /// again. A failure counts only if it happens again, so a failure of a
-/// flaky test isn't put down to a merge.
+/// flaky test isn't put down to a merge. If `run` says [`OutOfTime`], the
+/// build stops with what it found.
 pub fn build(
-    mut merge: Vec<u64>,
+    merge: Vec<u64>,
+    bases: &HashMap<u64, Vec<u64>>,
+    rev: &str,
+    make: impl FnMut(&[u64]) -> Result<Made>,
+    run: impl FnMut(&str) -> Result<Run>,
+) -> Result<Built> {
+    let mut so_far = Built {
+        merged: merge,
+        tip: rev.to_string(),
+        run: Run::default(),
+        left_out: Vec::new(),
+        revision: None,
+        stopped: false,
+    };
+    match building(&mut so_far, bases, rev, make, run) {
+        Ok(()) => Ok(so_far),
+        Err(error) if error.is::<OutOfTime>() => Ok(Built {
+            stopped: true,
+            ..so_far
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`build`], keeping in `so_far` what it has found at each point: the
+/// set merged, the branch's last commit and its run, and those left out.
+fn building(
+    so_far: &mut Built,
     bases: &HashMap<u64, Vec<u64>>,
     rev: &str,
     mut make: impl FnMut(&[u64]) -> Result<Made>,
     mut run: impl FnMut(&str) -> Result<Run>,
-) -> Result<Built> {
+) -> Result<()> {
     let mut runs: HashMap<String, Run> = HashMap::new();
     // A commit's run, the one kept unless `again`.
     let mut ran = |commit: &str, again: bool| -> Result<Run> {
@@ -211,29 +261,24 @@ pub fn build(
         runs.insert(commit.to_string(), done.clone());
         Ok(done)
     };
-    let mut left_out = Vec::new();
     let mut revision: Option<Run> = None;
     loop {
-        let commits = match make(&merge)? {
+        let commits = match make(&so_far.merged)? {
             Made::Commits(commits) => commits,
             Made::Conflicts(place) => {
-                let number = *merge
+                let number = *(so_far.merged)
                     .get(place)
                     .context("a merge past the set's conflicts")?;
-                leave_out(&mut merge, &mut left_out, number, Breaks::Conflicts, bases);
+                let why = Breaks::Conflicts;
+                leave_out(&mut so_far.merged, &mut so_far.left_out, number, why, bases);
                 continue;
             }
         };
-        let tip = commits.last().map_or(rev, String::as_str).to_string();
-        let last = ran(&tip, false)?;
-        let Some(failing) = last.failed_at() else {
-            return Ok(Built {
-                merged: merge,
-                tip,
-                run: last,
-                left_out,
-                revision: None,
-            });
+        so_far.tip = commits.last().map_or(rev, String::as_str).to_string();
+        so_far.run = Run::default();
+        so_far.run = ran(&so_far.tip, false)?;
+        let Some(failing) = so_far.run.failed_at() else {
+            return Ok(());
         };
         // The steps before the first the revision fails, twice, can tell
         // which merge fails them; the rest can't.
@@ -250,13 +295,8 @@ pub fn build(
         };
         let passes = revision.failed_at().unwrap_or(usize::MAX);
         if passes <= failing {
-            return Ok(Built {
-                merged: merge,
-                tip,
-                run: last,
-                left_out,
-                revision: Some(revision),
-            });
+            so_far.revision = Some(revision);
+            return Ok(());
         }
         let fails = |run: &Run| run.failed_at().is_some_and(|at| at < passes);
         // The revision passes them, and the branch's last commit fails one:
@@ -269,14 +309,9 @@ pub fn build(
         }
         let step = again.failed().cloned();
         let step = step.context("a run that failed has a step that failed")?;
-        let number = merge[first - 1];
-        leave_out(
-            &mut merge,
-            &mut left_out,
-            number,
-            Breaks::Fails { step },
-            bases,
-        );
+        let number = so_far.merged[first - 1];
+        let why = Breaks::Fails { step };
+        leave_out(&mut so_far.merged, &mut so_far.left_out, number, why, bases);
     }
 }
 
@@ -675,8 +710,7 @@ impl Checkout {
     }
 
     /// Puts what a step printed in the container before what docker said
-    /// of it, in the log. Only a file is read: the step may have put a link
-    /// there instead, to a file of this machine's, or a pipe.
+    /// of it, in the log (see [`gathered`]).
     fn gather(&self, printed: &Path) -> Result<()> {
         // A step may have locked where it printed to, as `chmod 000`.
         if let Some(out) = printed.parent() {
@@ -684,19 +718,73 @@ impl Checkout {
         }
         let said = std::fs::read(&self.log)?;
         let mut log = File::create(&self.log)?;
-        match std::fs::symlink_metadata(printed) {
-            Ok(meta) if meta.file_type().is_file() => {
-                std::io::copy(&mut File::open(printed)?, &mut log)?;
-            }
-            Ok(_) => writeln!(
-                log,
-                "What the step printed went to what isn't a file, unread."
-            )?,
-            Err(_) => {}
-        }
+        gathered(printed, &mut log)?;
         log.write_all(&said)?;
         Ok(())
     }
+}
+
+/// Writes to `log` what a step printed in a container to `printed`, a file
+/// in a directory the container can write: only a file is read, not a link
+/// the step put there instead, to a file of this machine's, nor a pipe,
+/// which would never end, and of it no more than [`PRINTED`] bytes, so no
+/// amount printed fills this machine's disk.
+fn gathered(printed: &Path, log: &mut impl Write) -> Result<()> {
+    match regular(printed) {
+        Ok(Some(file)) => ends(file, PRINTED, log)?,
+        Ok(None) => writeln!(
+            log,
+            "What the step printed went to what isn't a file, unread."
+        )?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // Such as a socket, which isn't opened: the step's doing, so no
+        // error of the build's.
+        Err(error) => writeln!(log, "What the step printed couldn't be read: {error}.")?,
+    }
+    Ok(())
+}
+
+/// The file at `path`, opened to read, if it is a file: else none, as for
+/// a link, which isn't followed, or a pipe, which isn't waited on. What is
+/// opened is what is checked, so nothing put there in between is read.
+fn regular(path: &Path) -> std::io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Copies `file` to `to`: all of it, or, if it is longer than `most` bytes,
+/// the first half of them and the last, with a line between saying how
+/// many are left out. So the line a quote starts from, often an early
+/// one, and the last lines are kept, however much was printed.
+fn ends(mut file: File, most: u64, to: &mut impl Write) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    if len <= most {
+        // It may have grown since.
+        std::io::copy(&mut file.take(most), to)?;
+        return Ok(());
+    }
+    let half = most / 2;
+    std::io::copy(&mut (&mut file).take(half), to)?;
+    writeln!(
+        to,
+        "\n[{} bytes of what it printed left out]",
+        len - 2 * half
+    )?;
+    file.seek(SeekFrom::Start(len - half))?;
+    std::io::copy(&mut file.take(half), to)?;
+    Ok(())
 }
 
 /// The minutes a sandbox's fetch may take.
@@ -753,7 +841,12 @@ fn emptied(out: &Path) -> Result<PathBuf> {
     }
     let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let printed = out.join(format!("{n}.log"));
-    File::create(&printed)?;
+    // Made new, so not through a link put there since it was emptied.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&printed)
+        .with_context(|| format!("making {}", printed.display()))?;
     Ok(printed)
 }
 
@@ -1300,6 +1393,58 @@ mod tests {
     }
 
     #[test]
+    fn a_build_out_of_time_stops_with_what_it_found() {
+        // #2 fails. Built in full, the commits run are: the branch's last,
+        // the revision, two by halves, the one found again, and the branch
+        // made again without #2.
+        let build_for = |runs: usize| {
+            let mut ran = 0;
+            let mut run = fake(&[2]);
+            build(
+                vec![1, 2, 3],
+                &HashMap::new(),
+                "rev",
+                made("rev"),
+                |commit| {
+                    ran += 1;
+                    match ran > runs {
+                        true => Err(OutOfTime.into()),
+                        false => run(commit),
+                    }
+                },
+            )
+            .unwrap()
+        };
+        let done = build_for(6);
+        assert!(!done.stopped);
+        assert_eq!(done.merged, [1, 3]);
+        assert!(done.run.failed().is_none());
+        // Before the branch is run: none of it known.
+        let none = build_for(0);
+        assert!(none.stopped);
+        assert_eq!((none.merged, none.tip), (vec![1, 2, 3], "rev,1,2,3".into()));
+        assert!(none.run.steps.is_empty() && none.left_out.is_empty());
+        // While finding which merge fails: the branch fails, none left out.
+        let finding = build_for(3);
+        assert!(finding.stopped);
+        assert_eq!(finding.merged, [1, 2, 3]);
+        assert_eq!(finding.run.failed().unwrap().output, "rev,1,2,3 fails");
+        assert!(finding.left_out.is_empty());
+        assert_eq!(finding.revision, None);
+        // Once #2 is left out, before the branch without it is run.
+        let found = build_for(5);
+        assert!(found.stopped);
+        assert_eq!(why(&found), [(2, "rev,1,2 fails".to_string())]);
+        assert!(found.run.steps.is_empty());
+        assert_eq!((found.merged, found.tip), (vec![1, 3], "rev,1,3".into()));
+        // Any other error is one.
+        let failed = build(vec![1], &HashMap::new(), "rev", made("rev"), |_| {
+            bail!("docker failed")
+        });
+        assert!(failed.is_err());
+    }
+
+    #[test]
     fn a_revision_that_fails_leaves_none_out() {
         let built = build(
             vec![1, 2],
@@ -1589,6 +1734,7 @@ mod tests {
             revision: Some(Run {
                 steps: vec![passed],
             }),
+            stopped: true,
         };
         let revision = "a".repeat(40);
         let said = |built: Option<&Built>, plans: &[crate::together::Plan]| {
@@ -1633,6 +1779,75 @@ mod tests {
         let unmade = crate::fixtures::to_ascii_json(&unmade).unwrap();
         assert!(read(unmade).contains("has no plan made a branch"));
         assert!(read("not json".into()).contains("isn't what together --json says"));
+    }
+
+    #[test]
+    fn only_a_file_of_what_a_step_printed_is_read_and_no_more_than_its_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let gather = |name: &str| {
+            let printed = dir.path().join(name);
+            // On a thread, so that a pipe waited on fails the test, not
+            // hangs it.
+            let (send, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut log = Vec::new();
+                let done = gathered(&printed, &mut log).map(|()| log);
+                let _ = send.send(done);
+            });
+            let log = got.recv_timeout(Duration::from_secs(10)).expect("waited");
+            String::from_utf8(log.unwrap()).unwrap()
+        };
+        std::fs::write(dir.path().join("file"), "error: no\n").unwrap();
+        assert_eq!(gather("file"), "error: no\n");
+        assert_eq!(gather("none"), "");
+        // A link to a file of this machine's isn't followed.
+        std::fs::write(dir.path().join("secret"), "the machine's own\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("link")).unwrap();
+        let link = gather("link");
+        assert!(
+            link.contains("isn't a file") && !link.contains("machine"),
+            "{link}"
+        );
+        // A pipe isn't waited on, nor a socket opened.
+        let made = Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(gather("pipe").contains("isn't a file"));
+        #[cfg(unix)]
+        {
+            let _socket =
+                std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+            assert!(gather("socket").contains("couldn't be read"));
+        }
+        // However much a step printed, no more than its ends are kept.
+        let huge = File::create(dir.path().join("huge")).unwrap();
+        huge.set_len(1 << 40).unwrap();
+        let mut log = Vec::new();
+        gathered(&dir.path().join("huge"), &mut log).unwrap();
+        assert!(log.len() < PRINTED as usize + 100, "{}", log.len());
+        let left_out = format!(
+            "\n[{} bytes of what it printed left out]\n",
+            (1u64 << 40) - PRINTED
+        );
+        assert!(
+            log.windows(left_out.len())
+                .any(|w| w == left_out.as_bytes())
+        );
+        // Its first half and its last, with how much is left out between.
+        let text = dir.path().join("text");
+        std::fs::write(&text, "aaaa\nbbbb\ncccc\n").unwrap();
+        let mut ended = Vec::new();
+        ends(File::open(&text).unwrap(), 8, &mut ended).unwrap();
+        assert_eq!(
+            String::from_utf8(ended).unwrap(),
+            "aaaa\n[7 bytes of what it printed left out]\nccc\n"
+        );
+        let mut all = Vec::new();
+        ends(File::open(&text).unwrap(), 15, &mut all).unwrap();
+        assert_eq!(all, b"aaaa\nbbbb\ncccc\n");
     }
 
     #[test]

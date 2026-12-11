@@ -1298,14 +1298,7 @@ fn together(out: &mut String, report: &Report) {
          and the open pull requests listed after it then need a rebase. Choose a topic above for \
          its plan.{built}</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
         plans::FIRST,
-        built = match report.built.is_empty() {
-            true => "",
-            false => {
-                " Each lane's set is built and tested too, sandboxed, with the target's steps: a \
-                 pull request whose merge fails one, when those before it pass, is left out, with \
-                 what it printed."
-            }
-        }
+        built = built_intro(report)
     );
     if report.together.is_empty() {
         let _ = writeln!(
@@ -1384,6 +1377,24 @@ fn plan_html(out: &mut String, report: &Report, plan: &Plan) {
         built_html(out, report, picked);
     }
     let _ = writeln!(out, "</div>");
+}
+
+/// Which plans' sets were built, of those shown: none, if none was.
+fn built_intro(report: &Report) -> String {
+    let scopes: Vec<String> = (report.together.iter())
+        .filter(|plan| report.built.iter().any(|b| b.scope == plan.scope))
+        .map(|plan| format!("the {}", esc(&plan.scope)))
+        .collect();
+    let (sets, are) = match scopes.as_slice() {
+        [] => return String::new(),
+        [one] => (format!("set of {one}"), "is"),
+        [rest @ .., last] => (format!("sets of {} and {last}", rest.join(", ")), "are"),
+    };
+    format!(
+        " The {sets} {are} built and tested too, sandboxed, with the target's steps: a pull \
+         request whose merge fails one, when those before it pass, is left out, with what it \
+         printed."
+    )
 }
 
 /// How a plan's set did, built and tested: each pull request left out once
@@ -1467,12 +1478,16 @@ fn built_html(out: &mut String, report: &Report, picked: &Picked) {
                 printed(failed)
             );
         }
+        (_, None) if built.run.steps.is_empty() => {}
         (_, None) => {
             let steps: Vec<String> = (built.run.steps.iter())
                 .map(|step| format!("{} in {}", esc(&step.name), describe_seconds(step.seconds)))
                 .collect();
             let _ = writeln!(out, "<p>It passes {}.</p>", steps.join(", "));
         }
+    }
+    if built.stopped {
+        let _ = writeln!(out, "<p>{}</p>", super::together::stopped(built));
     }
 }
 

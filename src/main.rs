@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -277,6 +277,11 @@ enum Command {
         /// pull requests whose code isn't trusted.
         #[arg(long, requires = "build")]
         sandbox: bool,
+        /// The minutes building may take, from when this starts: no
+        /// commit's steps start after them, and the build stops with what
+        /// it found by then, saying so.
+        #[arg(long, requires = "build")]
+        minutes: Option<u64>,
         /// Open pull requests to consider, instead of a lane's or topic's.
         numbers: Vec<u64>,
     },
@@ -445,6 +450,7 @@ fn main() -> Result<ExitCode> {
             branch,
             build,
             sandbox,
+            minutes,
             numbers,
         } => {
             let scopes = match (lane, topic) {
@@ -469,6 +475,7 @@ fn main() -> Result<ExitCode> {
                 branch,
                 build,
                 sandbox,
+                minutes,
             };
             merge_together(&target, &repo, &rev, db, run)
         }
@@ -712,6 +719,8 @@ struct TogetherRun {
     build: bool,
     /// Whether the steps run in the target's [fork.sandbox].
     sandbox: bool,
+    /// The minutes building may take.
+    minutes: Option<u64>,
 }
 
 fn merge_together(
@@ -728,7 +737,10 @@ fn merge_together(
         branch,
         build,
         sandbox,
+        minutes,
     } = run;
+    let until =
+        minutes.and_then(|m| Instant::now().checked_add(Duration::from_secs(m.saturating_mul(60))));
     // A branch that won't be made, or built, is said before the report is
     // built. One is built beside the snapshot.
     if let Some(name) = &branch {
@@ -848,7 +860,10 @@ fn merge_together(
                 let bases: HashMap<u64, Vec<u64>> = (report.stacks.iter())
                     .map(|s| (s.number, s.bases.clone()))
                     .collect();
-                let run = |commit: &str| checkout.run(commit, &steps);
+                let run = |commit: &str| match until.is_some_and(|until| Instant::now() >= until) {
+                    true => Err(fork::OutOfTime.into()),
+                    false => checkout.run(commit, &steps),
+                };
                 let branch = fork::build(order, &bases, &report.commit, make, run)?;
                 said.push_str(&report::built_text(&branch, report));
                 (branch.merged.clone(), branch.tip.clone(), Some(branch))
@@ -957,7 +972,7 @@ fn write_report(
     } = build_report(target, repo_path, rev, db, &[], None)?;
     let warned = report.warnings.len();
     together::put_in(&mut report, &work, &heads);
-    report.built = picked;
+    together::put_built(&mut report, picked);
     for warning in &report.warnings[warned..] {
         eprintln!("warning: {warning}");
     }

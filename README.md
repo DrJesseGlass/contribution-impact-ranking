@@ -191,12 +191,13 @@ secrets: the set merged as a branch at the day's revision, the steps run
 on it, and a pull request whose merge fails one left out, with what it
 printed. A job apart then makes the report again with what they found
 (`report --built`), so on the page each lane's plan in "Merge together"
-says how its set built:
+says how its set built. `--minutes` gives a build a time, after which it
+starts no commit's steps and stops with what it found:
 
 ```sh
 cargo run --release -- together --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main --lane fast --branch picks-fast \
-    --build --sandbox --json > picks-fast.json
+    --build --sandbox --minutes 240 --json > picks-fast.json
 cargo run --release -- report --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main --built picks-fast.json
 ```

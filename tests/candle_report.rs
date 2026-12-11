@@ -3256,14 +3256,12 @@ fn the_merge_together_tab_lists_each_plan() {
 fn a_lane_s_set_built_shows_with_its_plan() {
     let (mut report, _) = views();
     let relations = Relations::new(&report);
-    report.together = vec![together::plan(
-        &report,
-        &relations,
-        &Scope::Lane(Lane::Standard, 12),
-    )];
+    report.together = [Lane::Fast, Lane::Standard]
+        .map(|lane| together::plan(&report, &relations, &Scope::Lane(lane, 12)))
+        .to_vec();
     let plain = report::html(&report, &views_of(&report)).unwrap();
     assert!(!plain.contains("<h4>Built</h4>"));
-    assert!(!plain.contains("Each lane's set is built"));
+    assert!(!plain.contains("built and tested too"));
     let step = |name: &str, passed: bool, seconds: u64, output: &str| fork::StepRun {
         name: name.into(),
         passed,
@@ -3301,6 +3299,7 @@ fn a_lane_s_set_built_shows_with_its_plan() {
                 },
             ],
             revision: None,
+            stopped: false,
         },
     };
     // The plan's own block, which the page's script shows alone.
@@ -3315,7 +3314,8 @@ fn a_lane_s_set_built_shows_with_its_plan() {
     report.built = vec![picked.clone()];
     let (plan, html) = plan_of(&report);
     assert!(html.is_ascii());
-    assert!(html.contains("Each lane's set is built and tested too, sandboxed"));
+    // Only the lanes built are said to be.
+    assert!(html.contains(" The set of the standard lane is built and tested too, sandboxed"));
     assert!(plan.contains(
         "<h4>Built</h4>\n<p>As the branch <code>picks-standard</code>, merging 2 of them: \
          <a href=\"#pr-3082\">#3082</a>, <a href=\"#pr-3724\">#3724</a>.</p>"
@@ -3349,11 +3349,61 @@ fn a_lane_s_set_built_shows_with_its_plan() {
          fails</pre>",
         report.rev
     )));
-    // Of another plan's scope, it isn't shown with this one.
-    picked.scope = "fast lane".into();
-    report.built = vec![picked];
+    // Stopped at the time it was given: finding which merge fails, or
+    // before the branch as it stands was run.
+    picked.revision = report.commit.clone();
+    picked.built.revision = None;
+    picked.built.stopped = true;
+    report.built = vec![picked.clone()];
+    let (plan, _) = plan_of(&report);
+    assert!(plan.contains(
+        "<p>The branch fails test; after 10 min, 2 lines of what it printed:</p>\n\
+         <pre class=\"printed\">error: &lt;b&gt;no&lt;/b&gt;\n  &#x2192; here</pre>\n\
+         <p>The build was stopped at the time it was given, before the merge that fails it was \
+         found.</p>"
+    ));
+    let text = report::built_text(&picked.built, &report);
+    assert!(
+        text.starts_with("The branch fails test; after 10 min, 2 lines"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("before the merge that fails it was found.\n"),
+        "{text}"
+    );
+    picked.built.run = fork::Run::default();
+    report.built = vec![picked.clone()];
+    let (plan, _) = plan_of(&report);
+    assert!(plan.contains(
+        "merging 2 of them: <a href=\"#pr-3082\">#3082</a>, <a href=\"#pr-3724\">#3724</a>.</p>\n\
+         <p>The build was stopped at the time it was given, before the branch as it stands was \
+         run.</p>"
+    ));
+    assert!(!plan.contains("It passes"));
+    assert_eq!(
+        report::built_text(&picked.built, &report),
+        "The build was stopped at the time it was given, before the branch as it stands was run.\n"
+    );
+    // Of another plan's scope, it isn't shown with this one; of both, the
+    // intro names both.
+    let mut fast = picked.clone();
+    fast.scope = "fast lane".into();
+    report.built = vec![fast.clone()];
     let (plan, _) = plan_of(&report);
     assert!(!plan.contains("<h4>Built</h4>"));
+    report.built = vec![picked.clone(), fast];
+    let (_, html) = plan_of(&report);
+    assert!(html.contains(" The sets of the fast lane and the standard lane are built and tested"));
+    // One whose plan the report hasn't is warned of, and shown nowhere.
+    let mut careful = picked;
+    careful.scope = "careful lane".into();
+    careful.branch = "picks-careful".into();
+    together::put_built(&mut report, vec![careful]);
+    assert!(report.warnings.iter().any(|w| w
+        == "the set built as picks-careful is of the plan \"careful lane\", which the report \
+            hasn't, so it isn't shown"));
+    let html = report::html(&report, &views_of(&report)).unwrap();
+    assert!(!html.contains("<h4>Built</h4>") && !html.contains("built and tested too"));
 }
 
 #[test]
@@ -3473,6 +3523,7 @@ fn a_branch_built_says_what_it_passes_and_what_was_left_out() {
             },
         ],
         revision: None,
+        stopped: false,
     };
     let place = |n: u64| {
         let c = report.change(n).unwrap();

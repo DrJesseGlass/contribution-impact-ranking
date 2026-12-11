@@ -326,8 +326,10 @@ jobs:
   # run on it, each commit's in a fresh container (`--sandbox`). The steps
   # run the pull requests' code, anyone's: so the job holds no secrets, its
   # token can only read, and it saves no cache; and what it found, JSON, is
-  # kept only as data for the page job. The pull requests' output, echoed
-  # to the log, can issue no workflow commands.
+  # kept only as data for the page job. The pull requests' output goes to
+  # the log alone, where it can issue no workflow commands, and not to the
+  # job's summary, where it would be read as Markdown. A lane whose plan
+  # merges none has nothing to build.
   picks:
     name: picks ${{ matrix.pick.slug }} ${{ matrix.pick.lane }}
     needs: [build, report]
@@ -336,6 +338,9 @@ jobs:
     # The revision built from nothing, about half an hour for Candle on a
     # runner; the lane's branch; and, if it fails a step the revision
     # passes, the merge that first does, by halves, each commit tested.
+    # Under GitHub's six hours: the tool starts no commit's steps after
+    # BUILD_MINUTES, and says what it found by then, so that the commit it
+    # is on has the rest to finish in.
     timeout-minutes: 330
     permissions:
       contents: read
@@ -354,6 +359,7 @@ jobs:
         data/${{ matrix.pick.slug }}.git
         data/${{ matrix.pick.slug }}.full
       PICKED: picks/${{ matrix.pick.slug }}-${{ matrix.pick.lane }}.json
+      BUILD_MINUTES: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -387,8 +393,22 @@ jobs:
       - name: Go back to the report's revision
         run: git -C clone update-ref "refs/remotes/$REV" "$(jq -r .commit "report/$SLUG/report.json")"
 
+      # The report's plan of the lane is the one built: if it merges none,
+      # or wasn't merged with git, `together --branch` makes no branch.
+      - name: See whether the lane's plan merges any
+        id: plan
+        run: |
+          merges=$(jq --arg scope "$LANE lane" \
+            '[.together[]? | select(.scope == $scope and .merged) | .merge | length] | add // 0' \
+            "report/$SLUG/report.json")
+          echo "merges=$merges" >> "$GITHUB_OUTPUT"
+          if [ "$merges" = 0 ]; then
+            echo "::notice::The $LANE lane's plan merges none, so there is nothing to build"
+          fi
+
       # The snapshot the report job saved this run, and no other.
       - name: Restore the snapshot
+        if: ${{ steps.plan.outputs.merges != '0' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.STATE }}
@@ -399,24 +419,39 @@ jobs:
       # The build, its image and a commit's container at once take more
       # than a runner has free.
       - name: Make room
+        if: ${{ steps.plan.outputs.merges != '0' }}
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
       - name: Build the lane's plan
+        if: ${{ steps.plan.outputs.merges != '0' }}
         timeout-minutes: 320
         run: |
           mkdir -p picks
           stop=$(openssl rand -hex 16)
           echo "::stop-commands::$stop"
-          {
-            echo '```'
-            ./"$TOOL" together --target "$TARGET" --repo clone --rev "$REV" --lane "$LANE" \
-              --branch "picks-$LANE" --build --sandbox --json 2>&1 > "$PICKED.part"
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          ./"$TOOL" together --target "$TARGET" --repo clone --rev "$REV" --lane "$LANE" \
+            --branch "picks-$LANE" --build --sandbox --minutes "$BUILD_MINUTES" --json \
+            > "$PICKED.part"
           echo "::$stop::"
           mv "$PICKED.part" "$PICKED"
+
+      # Of the tool's own words only: numbers and the target's step names,
+      # none of what the pull requests' code printed.
+      - name: Say what it found
+        if: ${{ hashFiles(env.PICKED) != '' }}
+        run: |
+          jq -r '.branch as $b | $b.built as $u
+            | "Built \($b.name) at \($b.tip[:12]) on \($b.revision[:12]): \($u.merged | length) merged"
+            + (if ($u.left_out | length) > 0
+               then "; left out once built: " + ([$u.left_out[] | "#\(.number) (\(.why.kind))"] | join(", "))
+               else "" end)
+            + (if $u.stopped then "; stopped at \(env.BUILD_MINUTES) minutes, before it was done"
+               elif ([$u.run.steps[] | select(.passed | not)] | length) > 0
+               then "; the branch fails " + ([$u.run.steps[] | select(.passed | not) | .name] | first)
+               else "; it passes " + ([$u.run.steps[].name] | join(", ")) end)
+            + "."' "$PICKED" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep what it found
         if: ${{ !cancelled() && hashFiles(env.PICKED) != '' }}
@@ -457,25 +492,35 @@ jobs:
         with:
           persist-credentials: false
 
-      # Each lane's, into picks/<slug>-<lane>.json; none, if none was built.
+      # Each artifact into a folder of its name, picks/picks-<slug>-<lane>/;
+      # none, if none was built. The pattern may match another target's,
+      # one whose slug starts with this one's, so only this target's lanes
+      # are read, by name.
       - name: Get the lanes' picks
         id: picks
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: picks-${{ matrix.target.slug }}-*
-          merge-multiple: true
           path: picks
 
       - name: See which lanes were built
         id: built
+        env:
+          LANES: ${{ toJSON(matrix.target.lanes) }}
         run: |
-          shopt -s nullglob
-          files=(picks/"$SLUG"-*.json)
-          if [ ${#files[@]} -eq 0 ]; then
+          : > built.list
+          for lane in $(jq -r '.[]' <<<"$LANES"); do
+            file="picks/picks-$SLUG-$lane/$SLUG-$lane.json"
+            if [ -f "$file" ]; then
+              echo "$file" >> built.list
+            fi
+          done
+          count=$(wc -l < built.list | tr -d ' ')
+          if [ "$count" = 0 ]; then
             echo "::warning::$SLUG has no lane's plan built this run; its page stays as the report job made it"
           fi
-          echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Clone ${{ matrix.target.repository }}
         if: ${{ steps.built.outputs.count != '0' }}
@@ -522,8 +567,9 @@ jobs:
         run: |
           {
             echo '```'
+            mapfile -t built < built.list
             ./"$TOOL" report --target "$TARGET" --repo clone --rev "$REV" --out "$OUT" \
-              --built picks/"$SLUG"-*.json
+              --built "${built[@]}"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

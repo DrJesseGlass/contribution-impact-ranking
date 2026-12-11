@@ -214,14 +214,37 @@ pub fn built_text(built: &Built, report: &Report) -> String {
             ));
             printed(&mut out, step);
         }
-        _ => {
+        // Stopped before the merge that fails it was found.
+        (None, Some(failed)) => {
+            out.push_str(&format!("The branch fails {}; ", failed.name));
+            printed(&mut out, failed);
+        }
+        // Stopped before it was run.
+        (_, None) if built.run.steps.is_empty() => {}
+        (_, None) => {
             let steps: Vec<String> = (built.run.steps.iter())
                 .map(|step| format!("{} in {}", step.name, describe_seconds(step.seconds)))
                 .collect();
             out.push_str(&format!("Built: it passes {}.\n", steps.join(", ")));
         }
     }
+    if built.stopped {
+        out.push_str(&format!("{}\n", stopped(built)));
+    }
     ascii(&out)
+}
+
+/// What a build stopped at the time it was given hadn't done.
+pub(super) fn stopped(built: &Built) -> &'static str {
+    match built.run.steps.is_empty() {
+        true => {
+            "The build was stopped at the time it was given, before the branch as it stands was run."
+        }
+        false => {
+            "The build was stopped at the time it was given, before the merge that fails it was \
+             found."
+        }
+    }
 }
 
 /// When it failed, and how much of what it printed is quoted: from the
