@@ -277,9 +277,9 @@ enum Command {
         /// pull requests whose code isn't trusted.
         #[arg(long, requires = "build")]
         sandbox: bool,
-        /// The minutes building may take, from when this starts: no
-        /// commit's steps start after them, and the build stops with what
-        /// it found by then, saying so.
+        /// The minutes building may take, from when this starts: a step
+        /// still running then is stopped, none starts after, and the build
+        /// stops with what it found by then, saying so.
         #[arg(long, requires = "build")]
         minutes: Option<u64>,
         /// Open pull requests to consider, instead of a lane's or topic's.
@@ -834,6 +834,7 @@ fn merge_together(
         let (merged, tip, branch) = match build {
             true => {
                 let mut checkout = fork::Checkout::open(repo_path, &checks)?;
+                checkout.until(until);
                 if let Some(keep) = &keep {
                     checkout.start(keep)?;
                 }
@@ -860,10 +861,7 @@ fn merge_together(
                 let bases: HashMap<u64, Vec<u64>> = (report.stacks.iter())
                     .map(|s| (s.number, s.bases.clone()))
                     .collect();
-                let run = |commit: &str| match until.is_some_and(|until| Instant::now() >= until) {
-                    true => Err(fork::OutOfTime.into()),
-                    false => checkout.run(commit, &steps),
-                };
+                let run = |commit: &str| checkout.run(commit, &steps);
                 let branch = fork::build(order, &bases, &report.commit, make, run)?;
                 said.push_str(&report::built_text(&branch, report));
                 (branch.merged.clone(), branch.tip.clone(), Some(branch))

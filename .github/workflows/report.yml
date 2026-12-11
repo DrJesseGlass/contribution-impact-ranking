@@ -338,9 +338,9 @@ jobs:
     # The revision built from nothing, about half an hour for Candle on a
     # runner; the lane's branch; and, if it fails a step the revision
     # passes, the merge that first does, by halves, each commit tested.
-    # Under GitHub's six hours: the tool starts no commit's steps after
-    # BUILD_MINUTES, and says what it found by then, so that the commit it
-    # is on has the rest to finish in.
+    # Under GitHub's six hours: the tool runs no step past BUILD_MINUTES,
+    # stopping one still running then, and says what it found by then; the
+    # rest is for saying it, and for the image and container to go.
     timeout-minutes: 330
     permissions:
       contents: read
@@ -359,7 +359,7 @@ jobs:
         data/${{ matrix.pick.slug }}.git
         data/${{ matrix.pick.slug }}.full
       PICKED: picks/${{ matrix.pick.slug }}-${{ matrix.pick.lane }}.json
-      BUILD_MINUTES: 240
+      BUILD_MINUTES: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

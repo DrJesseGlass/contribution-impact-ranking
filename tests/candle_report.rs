@@ -3376,13 +3376,14 @@ fn a_lane_s_set_built_shows_with_its_plan() {
     let (plan, _) = plan_of(&report);
     assert!(plan.contains(
         "merging 2 of them: <a href=\"#pr-3082\">#3082</a>, <a href=\"#pr-3724\">#3724</a>.</p>\n\
-         <p>The build was stopped at the time it was given, before the branch as it stands was \
-         run.</p>"
+         <p>The build was stopped at the time it was given, before the branch as it stands passed \
+         or failed its steps.</p>"
     ));
     assert!(!plan.contains("It passes"));
     assert_eq!(
         report::built_text(&picked.built, &report),
-        "The build was stopped at the time it was given, before the branch as it stands was run.\n"
+        "The build was stopped at the time it was given, before the branch as it stands passed or \
+         failed its steps.\n"
     );
     // Of another plan's scope, it isn't shown with this one; of both, the
     // intro names both.

@@ -238,7 +238,8 @@ pub fn built_text(built: &Built, report: &Report) -> String {
 pub(super) fn stopped(built: &Built) -> &'static str {
     match built.run.steps.is_empty() {
         true => {
-            "The build was stopped at the time it was given, before the branch as it stands was run."
+            "The build was stopped at the time it was given, before the branch as it stands passed or \
+             failed its steps."
         }
         false => {
             "The build was stopped at the time it was given, before the merge that fails it was \

@@ -89,8 +89,8 @@ pub struct Built {
     pub stopped: bool,
 }
 
-/// What `run` says, given a commit to run once the time the build was
-/// given is up, for [`build`] to stop with what it found.
+/// What running a commit says once the time the build was given is up
+/// (see [`Checkout::until`]), for [`build`] to stop with what it found.
 #[derive(Debug)]
 pub struct OutOfTime;
 
@@ -390,6 +390,8 @@ pub struct Checkout {
     /// The container image each commit's steps run in, if sandboxed, and
     /// whether the steps keep the network.
     sandbox: Option<(Container, bool)>,
+    /// When the time the build was given is up.
+    until: Option<Instant>,
 }
 
 impl Checkout {
@@ -443,6 +445,7 @@ impl Checkout {
             admin,
             minute: Duration::from_secs(60),
             sandbox: None,
+            until: None,
         };
         checkout.relink()?;
         Ok(checkout)
@@ -556,8 +559,22 @@ impl Checkout {
         Ok(())
     }
 
+    /// Runs no step past `until`: one still running then is stopped, with
+    /// all it started, and the run, unfinished, says [`OutOfTime`], as one
+    /// that would start after it does.
+    pub fn until(&mut self, until: Option<Instant>) {
+        self.until = until;
+    }
+
+    fn out_of_time(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
     /// Runs `steps` on `commit`, in order, up to the first that fails.
     pub fn run(&self, commit: &str, steps: &[Step]) -> Result<Run> {
+        if self.out_of_time() {
+            return Err(OutOfTime.into());
+        }
         // A commit's container has what was built; its checkout, only git's.
         self.checkout(commit, self.sandbox.is_some())?;
         let ran = match &self.sandbox {
@@ -701,9 +718,18 @@ impl Checkout {
                 }
                 let mut log = OpenOptions::new().append(true).open(&self.log)?;
                 let minutes = step.minutes.unwrap_or_default();
+                // Stopped at its own limit, it fails.
                 let s = if minutes == 1 { "" } else { "s" };
                 writeln!(log, "\nStopped after {minutes} minute{s}.")?;
                 return Ok(false);
+            }
+            // Stopped at the build's, the commit's run is unfinished.
+            if self.out_of_time() {
+                stop(&mut child)?;
+                if let Some((_, name)) = container {
+                    stop_all(name);
+                }
+                return Err(OutOfTime.into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1467,6 +1493,51 @@ mod tests {
         });
         assert_eq!(built.unwrap().revision, None);
         assert_eq!(ran, ["rev,1,2"]);
+    }
+
+    #[test]
+    fn no_step_runs_past_the_time_the_build_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "a.txt", "a\n");
+        let only = commit(&root, "only");
+        write(&root, "a.txt", "b\n");
+        let other = commit(&root, "other");
+        let checks = dir.path().join("checks");
+        let mut checkout = Checkout::open(&root, &checks).unwrap();
+        let left = dir.path().join("left");
+        let script = format!("(sleep 3; touch '{}') & sleep 20", left.display());
+        let slow = [
+            step("quick", &["true"], None),
+            step("slow", &["sh", "-c", &script], Some(60)),
+        ];
+        // One running at that time is stopped, with what it started, though
+        // its own limit is far off; the run says it is out of time.
+        checkout.until(Instant::now().checked_add(Duration::from_secs(1)));
+        let started = Instant::now();
+        let error = checkout.run(&only, &slow).unwrap_err();
+        assert!(error.is::<OutOfTime>(), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!left.exists());
+        // Past it, none starts, nor is the commit checked out.
+        let ran = dir.path().join("ran");
+        let touch = format!("touch '{}'", ran.display());
+        let error = checkout
+            .run(&other, &[step("touch", &["sh", "-c", &touch], None)])
+            .unwrap_err();
+        assert!(error.is::<OutOfTime>(), "{error:#}");
+        assert!(!ran.exists());
+        assert_eq!(
+            std::fs::read_to_string(checks.join("a.txt")).unwrap(),
+            "a\n"
+        );
+        // Without a time, it runs.
+        checkout.until(None);
+        let run = checkout.run(&only, &slow[..1]).unwrap();
+        assert!(run.failed().is_none(), "{run:?}");
     }
 
     #[test]
