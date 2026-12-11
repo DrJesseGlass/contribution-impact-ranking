@@ -170,6 +170,10 @@ enum Command {
         /// to. Defaults to data/<owner>-<name>-report.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// What `together --json --branch NAME --build` printed, a file
+        /// each: the page shows each plan's set built with its plan.
+        #[arg(long, num_args = 1..)]
+        built: Vec<PathBuf>,
     },
     /// Say what open work a branch, or an open pull request, relates to:
     /// those it is stacked on or under, duplicates, conflicts with, fixes
@@ -345,7 +349,8 @@ enum Command {
         allow_archive: bool,
     },
     /// Lists targets as JSON, for the daily workflow's matrix: each one's
-    /// TOML, slug (`owner-name`), repository, branch and board.
+    /// TOML, slug (`owner-name`), repository, branch and board, and the
+    /// lanes whose plans it builds.
     Targets {
         /// The targets' TOML files.
         #[arg(required = true)]
@@ -406,7 +411,8 @@ fn main() -> Result<ExitCode> {
             rev,
             db,
             out,
-        } => write_report(&target, &repo, &rev, db, out),
+            built,
+        } => write_report(&target, &repo, &rev, db, out, &built),
         Command::Related {
             target,
             repo,
@@ -870,9 +876,9 @@ fn merge_together(
         match json {
             true => {
                 eprintln!("{said}");
-                let made = Together {
+                let made = fork::Together {
                     plans: &plans,
-                    branch: Some(BranchMade {
+                    branch: Some(fork::BranchMade {
                         name: &name,
                         revision: &report.commit,
                         tip: &tip,
@@ -886,24 +892,6 @@ fn merge_together(
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// `together --json` with a branch: the plans, and the branch made.
-#[derive(serde::Serialize)]
-struct Together<'a> {
-    plans: &'a [together::Plan],
-    branch: Option<BranchMade<'a>>,
-}
-
-#[derive(serde::Serialize)]
-struct BranchMade<'a> {
-    name: &'a str,
-    revision: &'a str,
-    tip: &'a str,
-    /// What it merges, in its order: once built, without those left out.
-    merged: &'a [u64],
-    /// What building it found, with `--build`.
-    built: Option<&'a fork::Built>,
 }
 
 fn related(
@@ -953,7 +941,12 @@ fn write_report(
     rev: &str,
     db: Option<PathBuf>,
     out: Option<PathBuf>,
+    built: &[PathBuf],
 ) -> Result<ExitCode> {
+    // What was built is read before the report is.
+    let picked = (built.iter())
+        .map(|path| fork::Picked::read(path))
+        .collect::<Result<Vec<_>>>()?;
     let Built {
         mut report,
         items,
@@ -964,6 +957,7 @@ fn write_report(
     } = build_report(target, repo_path, rev, db, &[], None)?;
     let warned = report.warnings.len();
     together::put_in(&mut report, &work, &heads);
+    report.built = picked;
     for warning in &report.warnings[warned..] {
         eprintln!("warning: {warning}");
     }

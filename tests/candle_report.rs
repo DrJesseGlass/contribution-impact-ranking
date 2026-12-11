@@ -3253,6 +3253,110 @@ fn the_merge_together_tab_lists_each_plan() {
 }
 
 #[test]
+fn a_lane_s_set_built_shows_with_its_plan() {
+    let (mut report, _) = views();
+    let relations = Relations::new(&report);
+    report.together = vec![together::plan(
+        &report,
+        &relations,
+        &Scope::Lane(Lane::Standard, 12),
+    )];
+    let plain = report::html(&report, &views_of(&report)).unwrap();
+    assert!(!plain.contains("<h4>Built</h4>"));
+    assert!(!plain.contains("Each lane's set is built"));
+    let step = |name: &str, passed: bool, seconds: u64, output: &str| fork::StepRun {
+        name: name.into(),
+        passed,
+        seconds,
+        output: output.into(),
+    };
+    let passes = fork::Run {
+        steps: vec![step("check", true, 95, ""), step("test", true, 3725, "")],
+    };
+    let failed = step("test", false, 610, "error: <b>no</b>\n  \u{2192} here");
+    let mut picked = fork::Picked {
+        scope: "standard lane".into(),
+        branch: "picks-standard".into(),
+        revision: report.commit.clone(),
+        tip: "abc".into(),
+        merged: vec![3082, 3724],
+        built: fork::Built {
+            merged: vec![3082, 3724],
+            tip: "abc".into(),
+            run: passes,
+            left_out: vec![
+                fork::Broken {
+                    number: 3526,
+                    why: fork::Breaks::Fails {
+                        step: failed.clone(),
+                    },
+                },
+                fork::Broken {
+                    number: 4113,
+                    why: fork::Breaks::StackedOn { on: 3526 },
+                },
+                fork::Broken {
+                    number: 4082,
+                    why: fork::Breaks::Conflicts,
+                },
+            ],
+            revision: None,
+        },
+    };
+    // The plan's own block, which the page's script shows alone.
+    let plan_of = |report: &Report| {
+        let html = report::html(report, &views_of(report)).unwrap();
+        let start = html
+            .find("<div class=\"plan entry\" data-plan=\"standard lane\">")
+            .unwrap();
+        let end = start + html[start..].find("\n</div>\n").unwrap();
+        (html[start..end].to_string(), html)
+    };
+    report.built = vec![picked.clone()];
+    let (plan, html) = plan_of(&report);
+    assert!(html.is_ascii());
+    assert!(html.contains("Each lane's set is built and tested too, sandboxed"));
+    assert!(plan.contains(
+        "<h4>Built</h4>\n<p>As the branch <code>picks-standard</code>, merging 2 of them: \
+         <a href=\"#pr-3082\">#3082</a>, <a href=\"#pr-3724\">#3724</a>.</p>"
+    ));
+    assert!(plan.contains("<h4>Left out once built</h4>"));
+    assert!(plan.contains(
+        "; fails test, twice, once merged after those before it, which pass it; after 10 min, \
+         2 lines of what it printed</small><pre class=\"printed\">error: &lt;b&gt;no&lt;/b&gt;\n  \
+         &#x2192; here</pre></li>"
+    ));
+    assert!(plan.contains("; stacked on <a href=\"#pr-3526\">#3526</a>, which fails</small>"));
+    assert!(plan.contains("; its merge conflicts with those before it, without those above"));
+    assert!(plan.contains("<p>It passes check in 95 s, test in 62 min.</p>"));
+    // A revision that fails too, on a revision not the plan's.
+    picked.built.left_out.clear();
+    picked.built.run = fork::Run {
+        steps: vec![step("check", true, 5, ""), failed.clone()],
+    };
+    picked.built.revision = Some(fork::Run {
+        steps: vec![step("check", false, 7, "it fails")],
+    });
+    picked.revision = "0123456789abcdef".into();
+    report.built = vec![picked.clone()];
+    let (plan, _) = plan_of(&report);
+    assert!(plan.contains(", on 0123456789ab rather than the plan's revision, merging 2"));
+    assert!(!plan.contains("Left out once built"));
+    assert!(plan.contains(&format!(
+        "<p>The branch fails test, and {} (0123456789ab) itself fails check, a step before \
+         it, twice, so which merge fails the branch's step isn't known, and none is left out \
+         for it; after 7 s, 1 line of what it printed:</p>\n<pre class=\"printed\">it \
+         fails</pre>",
+        report.rev
+    )));
+    // Of another plan's scope, it isn't shown with this one.
+    picked.scope = "fast lane".into();
+    report.built = vec![picked];
+    let (plan, _) = plan_of(&report);
+    assert!(!plan.contains("<h4>Built</h4>"));
+}
+
+#[test]
 fn together_says_a_plan_in_text_and_json() {
     let report = report();
     let relations = Relations::new(&report);

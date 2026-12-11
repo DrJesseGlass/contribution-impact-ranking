@@ -101,6 +101,8 @@ pub struct Report {
     /// Which changes to merge together, of each lane's first few and each
     /// topic's: set by `report`, with git, after the report is built.
     pub together: Vec<crate::together::Plan>,
+    /// Plans' sets built (`report --built`), each shown with its plan.
+    pub built: Vec<crate::fork::Picked>,
 }
 
 /// The rules of the target's config that set a change's tier and lane, as
@@ -873,6 +875,7 @@ impl Report {
             clusters,
             rank_weights: *inputs.rank,
             together: Vec::new(),
+            built: Vec::new(),
             lanes,
             warnings: {
                 let mut warnings = warnings(gathered, inputs.rev);

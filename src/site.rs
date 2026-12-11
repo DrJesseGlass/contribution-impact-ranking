@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::order::Lane;
 
 /// A target, as the workflow's matrix takes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -29,6 +30,10 @@ pub struct Target {
     /// Its board's URL, or empty: an expression in a workflow reads a
     /// missing value as equal to an empty one.
     pub board: String,
+    /// The lanes whose plans the workflow builds, each in a job of its own:
+    /// each review lane, for a target with `[fork]` steps and a sandbox to
+    /// run them in; else none.
+    pub lanes: Vec<String>,
 }
 
 /// The targets of `files`, each a target's TOML, in the order given. Two
@@ -60,6 +65,12 @@ pub fn targets(files: &[PathBuf]) -> Result<Vec<Target>> {
                 .board
                 .as_ref()
                 .map_or(String::new(), |b| b.url.clone()),
+            lanes: match config.fork.steps.is_empty() || config.fork.sandbox.is_none() {
+                true => Vec::new(),
+                false => (Lane::REVIEW.iter())
+                    .map(|lane| lane.name().to_string())
+                    .collect(),
+            },
         });
     }
     Ok(found)
@@ -254,7 +265,9 @@ mod tests {
             dir.path(),
             "candle.toml",
             "owner = \"huggingface\"\nname = \"candle\"",
-            "[board]\nurl = \"https://github.com/users/someone/projects/2\"",
+            "[board]\nurl = \"https://github.com/users/someone/projects/2\"\n\
+             [fork.sandbox]\nimage = \"rust:1\"\n[[fork.steps]]\nname = \"check\"\n\
+             run = [\"cargo\", \"check\"]",
         );
         let lean = toml(
             dir.path(),
@@ -272,6 +285,7 @@ mod tests {
                     repository: "huggingface/candle".into(),
                     branch: "main".into(),
                     board: "https://github.com/users/someone/projects/2".into(),
+                    lanes: vec!["fast".into(), "standard".into(), "careful".into()],
                 },
                 Target {
                     target: lean.display().to_string(),
@@ -279,6 +293,7 @@ mod tests {
                     repository: "leanprover/lean4".into(),
                     branch: "master".into(),
                     board: String::new(),
+                    lanes: Vec::new(),
                 },
             ]
         );
@@ -286,6 +301,18 @@ mod tests {
         let json = serde_json::to_string(&found[1]).unwrap();
         assert!(json.contains("\"slug\":\"leanprover-lean4\""), "{json}");
         assert!(json.contains("\"board\":\"\""), "{json}");
+        assert!(json.contains("\"lanes\":[]"), "{json}");
+        // Steps without a sandbox aren't built in the workflow.
+        let unsandboxed = toml(
+            dir.path(),
+            "unsandboxed.toml",
+            "owner = \"o\"\nname = \"n\"",
+            "[[fork.steps]]\nname = \"check\"\nrun = [\"cargo\", \"check\"]",
+        );
+        assert_eq!(
+            targets(&[unsandboxed]).unwrap()[0].lanes,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -328,6 +355,10 @@ mod tests {
             candle.board,
             "https://github.com/users/DrJesseGlass/projects/2"
         );
+        // Candle's picks are built, sandboxed; those of targets without
+        // steps aren't.
+        assert_eq!(candle.lanes, ["fast", "standard", "careful"]);
+        assert!(found.iter().any(|t| t.lanes.is_empty()));
     }
 
     fn target(slug: &str, repository: &str) -> Target {
@@ -337,6 +368,7 @@ mod tests {
             repository: repository.into(),
             branch: "main".into(),
             board: String::new(),
+            lanes: Vec::new(),
         }
     }
 

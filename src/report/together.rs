@@ -226,7 +226,7 @@ pub fn built_text(built: &Built, report: &Report) -> String {
 
 /// When it failed, and how much of what it printed is quoted: from the
 /// line its `quote_from` matches, or its last.
-fn took(step: &StepRun) -> String {
+pub(super) fn took(step: &StepRun) -> String {
     let lines = step.output.lines().count();
     format!(
         "after {}, {lines} line{} of what it printed",
@@ -237,7 +237,7 @@ fn took(step: &StepRun) -> String {
 
 /// `seconds` as seconds under two minutes, else minutes to the nearest,
 /// under two hours of them, else hours and minutes.
-fn describe_seconds(seconds: u64) -> String {
+pub(super) fn describe_seconds(seconds: u64) -> String {
     let minutes = (seconds + 30) / 60;
     match (seconds, minutes) {
         (0..120, _) => format!("{seconds} s"),

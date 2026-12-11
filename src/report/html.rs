@@ -25,6 +25,7 @@ use crate::checks::{self, Check};
 use crate::codegraph::Language;
 use crate::conflicts::Conflict;
 use crate::fixes::How;
+use crate::fork::{Breaks, Picked};
 use crate::order::Lane;
 use crate::repeats::{Added, CodeCopy};
 use crate::scores::Tier;
@@ -1295,8 +1296,16 @@ fn together(out: &mut String, report: &Report) {
          together: no two in it conflict or look like the same work, and one stacked on others \
          comes after them.{waiting} Merge it from the top. The rest are left out, each with why, \
          and the open pull requests listed after it then need a rebase. Choose a topic above for \
-         its plan.</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
-        plans::FIRST
+         its plan.{built}</p>\n<div id=\"app-together\" class=\"app\" hidden></div>\n<div id=\"plans\">",
+        plans::FIRST,
+        built = match report.built.is_empty() {
+            true => "",
+            false => {
+                " Each lane's set is built and tested too, sandboxed, with the target's steps: a \
+                 pull request whose merge fails one, when those before it pass, is left out, with \
+                 what it printed."
+            }
+        }
     );
     if report.together.is_empty() {
         let _ = writeln!(
@@ -1371,7 +1380,100 @@ fn plan_html(out: &mut String, report: &Report, plan: &Plan) {
         }
         let _ = writeln!(out, "</ul>");
     }
+    if let Some(picked) = report.built.iter().find(|p| p.scope == plan.scope) {
+        built_html(out, report, picked);
+    }
     let _ = writeln!(out, "</div>");
+}
+
+/// How a plan's set did, built and tested: each pull request left out once
+/// built, with why and what it printed, and how the branch, or the revision
+/// itself, did.
+fn built_html(out: &mut String, report: &Report, picked: &Picked) {
+    use super::together::{describe_seconds, took};
+    let built = &picked.built;
+    let printed =
+        |step: &crate::fork::StepRun| format!("<pre class=\"printed\">{}</pre>", esc(&step.output));
+    let short = |commit: &str| commit.get(..12).unwrap_or(commit).to_string();
+    let on = match picked.revision == report.commit {
+        true => String::new(),
+        false => format!(
+            ", on {} rather than the plan's revision",
+            esc(&short(&picked.revision))
+        ),
+    };
+    let _ = writeln!(
+        out,
+        "<h4>Built</h4>\n<p>As the branch <code>{}</code>{on}, merging {} of them{}.</p>",
+        esc(&picked.branch),
+        built.merged.len(),
+        match built.merged.is_empty() {
+            true => String::new(),
+            false => format!(": {}", links(&built.merged)),
+        }
+    );
+    if !built.left_out.is_empty() {
+        let _ = writeln!(out, "<h4>Left out once built</h4>\n<ul>");
+        for broken in &built.left_out {
+            let (why, step) = match &broken.why {
+                Breaks::Fails { step } => (
+                    format!(
+                        "; fails {}, twice, once merged after those before it, which pass it; {}",
+                        esc(&step.name),
+                        took(step)
+                    ),
+                    Some(step),
+                ),
+                Breaks::Conflicts => (
+                    "; its merge conflicts with those before it, without those above".to_string(),
+                    None,
+                ),
+                Breaks::StackedOn { on } => {
+                    (format!("; stacked on {}, which fails", link(*on)), None)
+                }
+            };
+            let _ = writeln!(
+                out,
+                "<li>{}{}</li>",
+                member_with(report, broken.number, &why),
+                step.map(printed).unwrap_or_default()
+            );
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+    match (&built.revision, built.run.failed()) {
+        (Some(revision), Some(failed)) => {
+            let step = revision.failed().unwrap_or(failed);
+            let rev = format!("{} ({})", esc(&report.rev), esc(&short(&picked.revision)));
+            let fails = match step.name == failed.name {
+                true => format!("so does {rev} itself"),
+                false => format!("{rev} itself fails {}, a step before it", esc(&step.name)),
+            };
+            let _ = writeln!(
+                out,
+                "<p>The branch fails {}, and {fails}, twice, so which merge fails the branch's \
+                 step isn't known, and none is left out for it; {}:</p>\n{}",
+                esc(&failed.name),
+                took(step),
+                printed(step)
+            );
+        }
+        (None, Some(failed)) => {
+            let _ = writeln!(
+                out,
+                "<p>The branch fails {}; {}:</p>\n{}",
+                esc(&failed.name),
+                took(failed),
+                printed(failed)
+            );
+        }
+        (_, None) => {
+            let steps: Vec<String> = (built.run.steps.iter())
+                .map(|step| format!("{} in {}", esc(&step.name), describe_seconds(step.seconds)))
+                .collect();
+            let _ = writeln!(out, "<p>It passes {}.</p>", steps.join(", "));
+        }
+    }
 }
 
 /// What each check asks, and why.
@@ -2562,6 +2664,7 @@ table.fixes tbody.problem { border-top: 2px solid var(--bg); }
 td.bump p { margin: 0 0 4px; }
 a { color: var(--link); }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+pre.printed { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow: auto; max-height: 24em; margin: 4px 0 8px; }
 small { display: block; color: var(--muted); }
 small.note { margin-top: 2px; }
 ul.checks { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }

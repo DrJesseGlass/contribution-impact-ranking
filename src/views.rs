@@ -1480,6 +1480,7 @@ mod tests {
             clusters,
             rank_weights: Default::default(),
             together: Vec::new(),
+            built: Vec::new(),
             lanes,
             warnings: Vec::new(),
             one_review: 400.0,
