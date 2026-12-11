@@ -171,13 +171,17 @@ without them. A step the revision fails too leaves none out. The steps
 run the pull requests' code: build only a set you trust, or in a sandbox.
 
 The third (step 3) is that sandbox: with `--sandbox`, each commit's steps
-run with docker in a fresh container of the image the target's
-`[fork.sandbox]` names, made ready once a run by its setup (Candle's adds
-rustfmt and clippy to the latest stable Rust). The checkout, at `/work`,
-and a cache kept between runs, at `/cache`, are all a container can reach
-of the machine, and the tool runs git on the checkout only by its git
-directory in the clone, so nothing a pull request writes there, `.git`
-included, makes git run what it says. That is what lets the ranking's
+run with docker in a fresh container, as the checkout's owner, with no
+capabilities, and of the machine only the checkout. Its image is the one
+the target's `[fork.sandbox]` names, made ready once a run, before any
+pull request's code has run: by its setup (Candle's adds rustfmt and
+clippy to the latest stable Rust), then by the steps run on the revision,
+whose build each commit's container starts from, so nothing one pull
+request's code does reaches another's run. The steps go without the
+network once the sandbox's `fetch` is done, unless it says they keep it
+(Candle's do: a test downloads from the Hub). And the tool runs git on the
+checkout only by its git directory in the clone, so nothing a pull
+request writes there, `.git` included, makes git run what it says. That is what lets the ranking's
 picks, anyone's code, be built each day, as a test of the ranking: a pick
 that fails to build is one it got wrong.
 

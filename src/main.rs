@@ -267,10 +267,10 @@ enum Command {
         /// that is safe.
         #[arg(long, requires = "branch")]
         build: bool,
-        /// Run each commit's steps in a container, as the target's
+        /// Run each commit's steps in a fresh container, as the target's
         /// [fork.sandbox] says, with docker: with no access to this machine
-        /// but the checkout and a cache, for pull requests whose code isn't
-        /// trusted.
+        /// but the checkout, nor to what an earlier commit's steps did, for
+        /// pull requests whose code isn't trusted.
         #[arg(long, requires = "build")]
         sandbox: bool,
         /// Open pull requests to consider, instead of a lane's or topic's.
@@ -820,8 +820,11 @@ fn merge_together(
                     checkout.start(keep)?;
                 }
                 if let Some(contained) = &contained {
-                    eprintln!("Setting up {} to build in.", contained.image);
-                    checkout.sandbox(contained)?;
+                    eprintln!(
+                        "Setting up {} to build in, and building the revision in it.",
+                        contained.image
+                    );
+                    checkout.sandbox(contained, &report.commit, &steps)?;
                 }
                 eprintln!(
                     "Building the branch {name} in {}{}, with {}.",
