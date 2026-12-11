@@ -9,6 +9,7 @@ use contribution_impact_ranking::classify::Classifier;
 use contribution_impact_ranking::codegraph;
 use contribution_impact_ranking::config::{Config, Repository};
 use contribution_impact_ranking::fixtures::{Fixture, GitFixture, to_ascii_json};
+use contribution_impact_ranking::fork;
 use contribution_impact_ranking::github::{self, GitHub, Http};
 use contribution_impact_ranking::history;
 use contribution_impact_ranking::local;
@@ -258,6 +259,14 @@ enum Command {
         /// requests: the set it is made from.
         #[arg(long)]
         branch: Option<String>,
+        /// Build the branch: run the target's [fork] steps, its build and
+        /// tests, in a checkout of it beside the snapshot (a worktree of the
+        /// clone), and leave out each pull request whose merge first fails
+        /// one, with those stacked on it, making the branch again without
+        /// them. This runs the pull requests' code: build it only where
+        /// that is safe.
+        #[arg(long, requires = "branch")]
+        build: bool,
         /// Open pull requests to consider, instead of a lane's or topic's.
         numbers: Vec<u64>,
     },
@@ -422,6 +431,7 @@ fn main() -> Result<ExitCode> {
             first,
             json,
             branch,
+            build,
             numbers,
         } => {
             let scopes = match (lane, topic) {
@@ -444,6 +454,7 @@ fn main() -> Result<ExitCode> {
                 first,
                 json,
                 branch,
+                build,
             };
             merge_together(&target, &repo, &rev, db, run)
         }
@@ -683,6 +694,8 @@ struct TogetherRun {
     first: usize,
     json: bool,
     branch: Option<String>,
+    /// Whether to build the branch, with the target's [fork] steps.
+    build: bool,
 }
 
 fn merge_together(
@@ -697,11 +710,28 @@ fn merge_together(
         first,
         json,
         branch,
+        build,
     } = run;
-    // A branch that won't be made is said before the report is built.
+    // A branch that won't be made, or built, is said before the report is
+    // built. One is built beside the snapshot.
     if let Some(name) = &branch {
         repo::branch_to_make(repo_path, name)?;
     }
+    let (steps, keep, checks) = match build {
+        true => {
+            let config = Config::load(target)?;
+            if config.fork.steps.is_empty() {
+                bail!(
+                    "{} has no [fork] steps to build the branch with",
+                    target.display()
+                );
+            }
+            let db = (db.clone()).unwrap_or_else(|| default_db(&config.repository));
+            let fork = config.fork;
+            (fork.steps, fork.keep, db.with_extension("checks"))
+        }
+        false => (Vec::new(), None, PathBuf::new()),
+    };
     let built = build_report(target, repo_path, rev, db, &[], None)?;
     let report = &built.report;
     // None asked for: each lane that holds pull requests.
@@ -736,9 +766,11 @@ fn merge_together(
         plan.merge_with(report, &relations, &merges, &report.commit, &built.heads)?;
         plans.push(plan);
     }
-    match json {
-        true => println!("{}", to_ascii_json(&plans)?),
-        false => print!("{}", report::together_text(&plans, report)),
+    // With a branch, the JSON says it too, once made.
+    match (json, &branch) {
+        (true, None) => println!("{}", to_ascii_json(&plans)?),
+        (true, Some(_)) => {}
+        (false, _) => print!("{}", report::together_text(&plans, report)),
     }
     if let Some(name) = branch {
         // One scope was asked for: the branch is its plan's.
@@ -749,27 +781,94 @@ fn merge_together(
         if plan.merge.is_empty() {
             bail!("none of the set merges, so no branch {name} is made");
         }
-        let merges: Vec<(String, String)> = together::branch_order(report, &plan.merge)
-            .into_iter()
-            .map(|n| (built.heads[&n].clone(), report::merge_message(report, n)))
-            .collect();
-        let tip = built
-            .work
-            .make_branch(repo_path, &name, &report.commit, &merges)?;
-        let said = format!(
+        let order = together::branch_order(report, &plan.merge);
+        let make = |set: &[u64]| {
+            let merges: Vec<(String, String)> = (set.iter())
+                .map(|&n| (built.heads[&n].clone(), report::merge_message(report, n)))
+                .collect();
+            (built.work).make_branch(repo_path, &name, &report.commit, &merges)
+        };
+        let mut said = String::new();
+        let (merged, tip, branch) = match build {
+            true => {
+                let checkout = fork::Checkout::open(repo_path, &checks)?;
+                if let Some(keep) = &keep {
+                    checkout.start(keep)?;
+                }
+                eprintln!(
+                    "Building the branch {name} in {}, with {}.",
+                    checkout.dir().display(),
+                    steps
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let bases: HashMap<u64, Vec<u64>> = (report.stacks.iter())
+                    .map(|s| (s.number, s.bases.clone()))
+                    .collect();
+                let run = |commit: &str| checkout.run(commit, &steps);
+                let branch = fork::build(order, &bases, &report.commit, make, run)?;
+                said.push_str(&report::built_text(&branch, report));
+                (branch.merged.clone(), branch.tip.clone(), Some(branch))
+            }
+            false => match make(&order)? {
+                fork::Made::Commits(commits) => {
+                    let tip = commits.last().unwrap_or(&report.commit).clone();
+                    (order, tip, None)
+                }
+                fork::Made::Conflicts(place) => bail!(
+                    "#{} conflicts with those merged before it in the branch's order, so no \
+                     branch {name} is made",
+                    order[place]
+                ),
+            },
+        };
+        said.push_str(&format!(
             "Branch {name} at {}: {} pull request{} merged onto {rev} ({}).",
             &tip[..12],
-            merges.len(),
-            if merges.len() == 1 { "" } else { "s" },
+            merged.len(),
+            if merged.len() == 1 { "" } else { "s" },
             &report.commit[..12]
-        );
+        ));
         // On stdout after the text, or apart from the JSON.
         match json {
-            true => eprintln!("{said}"),
+            true => {
+                eprintln!("{said}");
+                let made = Together {
+                    plans: &plans,
+                    branch: Some(BranchMade {
+                        name: &name,
+                        revision: &report.commit,
+                        tip: &tip,
+                        merged: &merged,
+                        built: branch.as_ref(),
+                    }),
+                };
+                println!("{}", to_ascii_json(&made)?);
+            }
             false => println!("\n{said}"),
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `together --json` with a branch: the plans, and the branch made.
+#[derive(serde::Serialize)]
+struct Together<'a> {
+    plans: &'a [together::Plan],
+    branch: Option<BranchMade<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct BranchMade<'a> {
+    name: &'a str,
+    revision: &'a str,
+    tip: &'a str,
+    /// What it merges, in its order: once built, without those left out.
+    merged: &'a [u64],
+    /// What building it found, with `--build`.
+    built: Option<&'a fork::Built>,
 }
 
 fn related(

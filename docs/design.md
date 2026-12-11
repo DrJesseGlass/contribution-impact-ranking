@@ -640,7 +640,9 @@ the drawing, the plan is written out, as it is without script.
 
 With `--branch NAME`, `together` makes its plan's set a branch of the
 clone, a merge commit per pull request, by number, each after those it
-is stacked on: what a fork of the target holds (M5 step 1).
+is stacked on: what a fork of the target holds (M5 step 1). With
+`--build`, the branch must pass the target's `[fork]` steps, and a pull
+request whose merge first fails one is left out (M5 step 2).
 
 ## LLM use (optional, last)
 
@@ -742,7 +744,8 @@ Sections still to come, added by the step that first reads them:
 [hardware]       # M7: concrete machines, each mapped to a [machines] name
 "MacBook Air M1 8GB" = "aarch64"
 
-[fork]           # M4, M5: the target's fork
+[fork]           # M4, M5: the target's fork; its `keep` and `steps` are
+                 # read since M5 step 2 (see Candle's TOML)
 repository = "owner/lean4"
 fixes = "fix/{issue}"    # M4: its fix branches, which run each issue's example
 branch = "next"          # M5: the branch the set the report chooses is merged into
@@ -1016,9 +1019,12 @@ Plan:
 
 1. **A branch from a plan** (step 1): `together --branch NAME` makes its
    set a branch of the clone.
-2. **Built and tested.** The target's config says how to build and test
-   it; a set whose build fails is cut at the first merge that fails it,
-   which is left out with why, and merged again without it.
+2. **Built and tested** (step 2). The target's `[fork]` steps say how to
+   build and test it; a branch that fails one its revision passes is cut
+   at the first merge that fails it, which is left out with why, with
+   those stacked on it, and merged again without them. The steps run the
+   pull requests' code, so in CI they run in a job of their own, with no
+   secrets, apart from the job that pushes.
 3. **Published.** The target's `[fork]` (whose `fixes` are M4's) names
    the fork's repository and its `branch`; the daily workflow pushes the
    branch there, with a token that
@@ -1035,6 +1041,7 @@ Each step is one PR.
 | Step | Scope | Done when |
 |---|---|---|
 | 1 | A branch from a plan. `together --branch NAME`, with a lane, a topic or pull requests, makes the plan's set a branch of the clone: the revision with each pull request merged in, as a merge commit of the branch so far and its head, by number, each after those it is stacked on, so that one stacked on another merges from it. Its commits are the tool's (`contribution-impact-ranking`), each dated as the later of its parents, and each message is the pull request's number and title, in ASCII, with nothing that moves with the backlog, such as its place or score: so the same set on the same revision makes the same branch, and a day without change has nothing to push. Nor does a message link the pull request, or any issue its title names, by a URL or `#` and its number: pushed to a fork, a commit that does shows on the issue's timeline, again each day the revision moves. The work clone makes the commits, and the clone fetches them, with the tool named in the branch's reflog. Made again each time, a branch of the name is replaced only if the tool set it last, to where it still is, as its reflog says: so never one someone made, even from the tool's, nor one they moved since; and the one checked out only if it is already there, since git won't move it. A name git doesn't take as it is, a set none of which merges, and no set at all are refused, before the report is built | Of the 21 open pull requests of this repository's author in Candle, at 27c71477 (2026-12-03), 11 merge together as a branch in 9 to 13 s, 46 files and 6,902 lines added: 8 left out conflict with the revision, one is a draft and one the same work as one merged. By number, its tree is the one merging them in the plan's order makes. Made again, the branch is the same commit, checked out or not; a branch of the author's own is refused before the report is built, and one checked out isn't moved |
+| 2 | Built and tested. `together --branch NAME --build` runs the target's `[[fork.steps]]`, each a program and its arguments with a time limit, in a checkout of the branch: a worktree of the clone beside the snapshot (`<snapshot>.checks`, marked as the tool's in its own git directory, which neither cleaning nor checking out touches; anything else there, even a worktree of the clone someone added, with their work in it, is in the way, and said to be), kept between runs so that a build reuses what the last one built, and cleaned of what git doesn't ignore before each. `[fork] keep` names what git ignores that a run may reuse (Candle's `/target`); all else it ignores is removed as a run starts, so a `Cargo.lock` is resolved afresh each run, as CI resolves it, and kept to while bisecting. When the branch's last commit fails a step, its revision is run too, and again if it fails: if it fails that step, or one before it, which merge fails the branch's step can't be known, so the tool says so and leaves none out; a step it fails after that one hides nothing. Otherwise the first merge that fails is found by halves, as `git bisect` finds a commit, each commit run once, and the one found run again, so that a test that fails now and then isn't put down to a merge; its pull request is left out with the step and 40 lines of what it printed, from the first line the step's `quote_from` regex matches (Candle's: cargo's first error, or its tests' failures, which cargo's warnings may follow), or else its last, with those stacked on it, and the branch is made again without them, its commits before that merge the same, and run again. A merge that then conflicts, one that merged cleanly only after one left out, is left out too, with those stacked on it. A step stopped at its time limit is stopped with what it started (its process group); a program that isn't there is an error, not a failure of the branch's. With `--json`, the branch made and what building it found follow the plans. Candle's steps are what its CI runs on Linux: `cargo fmt --check`, `cargo check --workspace --all-targets`, clippy with `-D warnings`, the tests, and the doc tests. Building runs the pull requests' code, so `--build` is asked for, never implied, and is for sets one trusts, or a sandbox | In a scratch clone of Candle, the author's pull requests only: at today's main (27c71477) on rustc 1.94.1 the revision fails `check` itself (hf-hub 1.0 needs sysinfo 0.39.6, which needs rustc 1.95), and the tool says so and leaves none out. At main of 2026-08-23 (81f247a8), 10 of the author's 15 pull requests from before September merge together, and pass `check` in 86 s, the tests in 107 s and the doc tests in 15 s from nothing; with all five steps and the build kept, in 69 s. With a step added that fails once #3665's `RawInterleavedKvCacheF16` is in, #3665 is found by halves, #3668, stacked on it, is left out too, and the branch of the other 8 passes all six. On rustc 1.100.1, at today's main, 11 of the author's 21 merge together; #3450 and #3458 fail `check`, twice each, quoted from cargo's first error: their examples call `hf_hub::api::sync::Api`, which hf-hub 1.0, on main since they were opened, no longer has, though git merges them cleanly. The branch of the other 9 passes all five steps (with the build kept: fmt 1 s, check 14 s, clippy 15 s, tests 92 s, doc tests 18 s), and the JSON says so with the plan. A relative `--db`, from another directory, puts the checkout beside it |
 
 ### M6: Hugging Face and PyTorch
 

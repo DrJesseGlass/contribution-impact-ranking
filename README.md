@@ -161,6 +161,15 @@ cargo run --release -- together --target targets/huggingface-candle.toml \
     --repo ../candle --rev upstream/main --branch next 4207 4194 3666
 ```
 
+The second (step 2): with `--build`, the branch must pass the target's
+`[fork]` steps, run in a checkout of it beside the snapshot. Candle's are
+what its CI runs on Linux: format, check, clippy, tests and doc tests. A
+pull request whose merge first fails one, twice, found by halves as `git
+bisect` finds a commit, is left out with what the step printed, from its
+first error, with those stacked on it, and the branch is made again
+without them. A step the revision fails too leaves none out. The steps
+run the pull requests' code: build only a set you trust, or in a sandbox.
+
 ## Documents
 
 | Document | Contents |

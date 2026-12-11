@@ -8,6 +8,7 @@ pub mod config;
 pub mod conflicts;
 pub mod fixes;
 pub mod fixtures;
+pub mod fork;
 pub mod github;
 pub mod history;
 pub mod items;
